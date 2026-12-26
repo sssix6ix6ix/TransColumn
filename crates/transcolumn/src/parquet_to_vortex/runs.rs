@@ -1,4 +1,4 @@
-use crate::dictionary::Dictionary;
+use super::dictionary::Dictionary;
 use anyhow::{Context, Result, bail, ensure};
 use parquet::{
     basic::{ConvertedType, Encoding},

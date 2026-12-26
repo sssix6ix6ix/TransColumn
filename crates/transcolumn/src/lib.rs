@@ -1,9 +1,18 @@
 //! Physical Parquet transformations and Vortex to Parquet conversion.
 
 mod parquet;
+
+#[cfg(feature = "vortex")]
+pub mod parquet_to_vortex;
+#[cfg(feature = "vortex")]
 mod vortex_input;
 
+#[cfg(not(feature = "vortex"))]
+pub use parquet::convert;
+
+#[cfg(feature = "vortex")]
 use anyhow::{Context, Result};
+#[cfg(feature = "vortex")]
 use std::{fs::File, io::Read, path::Path};
 
 pub use parquet::{Compression, compact, merge, read_parquet_footer_for_arrow};
@@ -13,6 +22,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Write Parquet with the selected compression. Flat Vortex inputs are decoded
 /// through Arrow. Parquet inputs retain their page encodings.
+#[cfg(feature = "vortex")]
 pub fn convert(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,

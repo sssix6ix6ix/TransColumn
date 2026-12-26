@@ -1,6 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
+use arrow_array::{RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Schema, TimeUnit};
 use parquet::{
     arrow::ArrowWriter,
@@ -11,6 +12,7 @@ use tempfile::NamedTempFile;
 use vortex::{
     VortexSessionDefault,
     arrow::ArrowSessionExt,
+    dtype::DType,
     file::OpenOptionsSessionExt,
     io::{
         runtime::{BlockingRuntime, single::SingleThreadRuntime},
@@ -33,12 +35,7 @@ pub(super) fn convert(input: &Path, output: &Path, compression: Compression) -> 
         !file.dtype().is_nullable(),
         "nullable top-level Vortex rows are not supported"
     );
-    let (read_schema, schema) = flat_schema(
-        session
-            .arrow()
-            .to_arrow_schema(file.dtype())
-            .context("incompatible Vortex schema")?,
-    )?;
+    let (read_schema, schema) = flat_schema(arrow_schema(&session, file.dtype())?)?;
     let batches = file
         .scan()?
         .into_record_batch_reader(read_schema, &runtime)?;
@@ -57,7 +54,7 @@ pub(super) fn convert(input: &Path, output: &Path, compression: Compression) -> 
         .context("incompatible Parquet schema")?;
     for (index, batch) in batches.enumerate() {
         let batch = batch.with_context(|| format!("decoding Arrow batch {index}"))?;
-        writer.write(&batch)?;
+        write_batch(&mut writer, &batch)?;
     }
     let metadata = writer.close()?;
     ensure!(
@@ -68,6 +65,72 @@ pub(super) fn convert(input: &Path, output: &Path, compression: Compression) -> 
         .persist_noclobber(output)
         .with_context(|| format!("publishing {}", output.display()))?;
     Ok(())
+}
+
+// ArrowWriter estimates a group's remaining capacity from earlier rows.
+// Limit each write independently, even when a short first row is followed
+// by thousands of references to the same long value.
+fn write_batch(
+    writer: &mut ArrowWriter<impl std::io::Write + Send>,
+    batch: &RecordBatch,
+) -> Result<()> {
+    const WRITE_BYTES: u64 = 8 << 20;
+    let mut fixed = 0u64;
+    let mut views = Vec::new();
+    for column in batch.columns() {
+        fixed += match column.data_type() {
+            DataType::Utf8View => {
+                views.push(column.as_string_view().clone().to_binary_view());
+                4
+            }
+            DataType::BinaryView => {
+                views.push(column.as_binary_view().clone());
+                4
+            }
+            DataType::FixedSizeBinary(size) => u64::try_from(*size)?,
+            dtype => dtype.primitive_width().unwrap_or(1).max(4) as u64,
+        };
+    }
+    let mut lengths: Vec<_> = views.iter().map(|array| array.lengths()).collect();
+    let mut start = 0;
+    let mut bytes = 0;
+    for row in 0..batch.num_rows() {
+        let mut size = fixed;
+        for column in &mut lengths {
+            size += u64::from(column.next().context("missing view length")?);
+        }
+        // A single oversized row cannot be split across writes.
+        if row > start && bytes + size > WRITE_BYTES {
+            writer.write(&batch.slice(start, row - start))?;
+            start = row;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    if start == 0 {
+        writer.write(batch)?;
+    } else {
+        writer.write(&batch.slice(start, batch.num_rows() - start))?;
+    }
+    Ok(())
+}
+
+fn arrow_schema(session: &VortexSession, dtype: &DType) -> Result<Schema> {
+    let DType::Struct(fields, _) = dtype else {
+        anyhow::bail!("expected a top-level Vortex struct, got {dtype}");
+    };
+    let mut schema = Vec::with_capacity(fields.names().len());
+    for (name, dtype) in fields.names().iter().zip(fields.fields()) {
+        schema.push(
+            session
+                .arrow()
+                .to_arrow_field(name.as_ref(), &dtype)
+                .with_context(|| {
+                    format!("cannot preserve Vortex column {name} of type {dtype} in Parquet")
+                })?,
+        );
+    }
+    Ok(Schema::new(schema))
 }
 
 fn flat_schema(schema: Schema) -> Result<(Arc<Schema>, Arc<Schema>)> {
@@ -119,6 +182,19 @@ mod tests {
         buffer::{Buffer, ByteBuffer, ByteBufferMut},
         file::WriteOptionsSessionExt,
     };
+
+    #[test]
+    fn union_error_identifies_the_column() -> Result<()> {
+        use vortex::dtype::{Nullability::NonNullable, StructFields, UnionVariants};
+        let union = DType::Union(
+            UnionVariants::new(["flag"].into(), vec![DType::Bool(NonNullable)])?,
+            NonNullable,
+        );
+        let dtype = DType::Struct(StructFields::from_iter([("payload", union)]), NonNullable);
+        let err = arrow_schema(&VortexSession::default(), &dtype).unwrap_err();
+        assert!(err.to_string().contains("payload"), "{err:#}");
+        Ok(())
+    }
 
     #[test]
     fn scan_keeps_views_without_expanding_repeated_values() -> Result<()> {

@@ -114,30 +114,32 @@ def unsupported_vortex_columns(root):
 
     rank = pa.DictionaryArray.from_arrays(pa.array([2, 0, 2], pa.uint32()),
                                           pa.array(["low", "medium", "high"]), ordered=True)
-    for name, array in [
-        ("stamp", pa.array([1, None], pa.timestamp("s", tz="UTC"))),
-        ("clock", pa.array([1, None], pa.time32("s"))),
-        ("date", pa.array([86_400_000, None], pa.date64())),
-        ("span", pa.array([1, None], pa.duration("us"))),
-        ("rank", rank),
-    ]:
-        source, output = root / f"{name}.vortex", root / f"{name}.parquet"
+    for index, (name, dtype, array) in enumerate([
+        ("stamp", "Timestamp", pa.array([1, None], pa.timestamp("s", tz="UTC"))),
+        ("clock", "Time32", pa.array([1, None], pa.time32("s"))),
+        ("date", "Date64", pa.array([86_400_000, None], pa.date64())),
+        ("span", "Duration", pa.array([1, None], pa.duration("us"))),
+        ("rank", "Dictionary", rank),
+    ]):
+        source, output = root / f"invalid-{index}.vortex", root / f"invalid-{index}.parquet"
         vx.io.write(pa.table({name: array}), str(source), edition="unstable")
         result = subprocess.run([CLI, "convert", source, output, "--compression", "snappy"],
                                 capture_output=True, text=True)
-        if result.returncode != 1 or name not in result.stderr or output.exists():
+        diagnostic = f"cannot preserve Vortex column {name} of type {dtype}"
+        if result.returncode != 1 or diagnostic not in result.stderr or output.exists():
             raise ValueError(f"{name} must be rejected before publication: {result}")
 
 
 def zero_width_binary(root):
     import vortex as vx
 
-    source, output = root / "zero.vortex", root / "zero.parquet"
+    source, output = root / "width.vortex", root / "width.parquet"
     for data in ([b"", None, b""], []):
         vx.io.write(pa.table({"zero": pa.array(data, pa.binary(0))}), str(source), edition="preview")
         result = subprocess.run([CLI, "convert", source, output, "--compression", "snappy"],
                                 capture_output=True, text=True)
-        if result.returncode != 1 or "zero" not in result.stderr or output.exists():
+        diagnostic = "cannot preserve Vortex column zero of type FixedSizeBinary(0)"
+        if result.returncode != 1 or diagnostic not in result.stderr or output.exists():
             raise ValueError(f"zero-width binary must be rejected before publication: {result}")
         source.unlink()
 
@@ -155,9 +157,10 @@ def compact_vortex(root):
 def bounded_group_bytes(root):
     import vortex as vx
 
-    # Exceed the Parquet dictionary limit before a long string repeats.
-    values = pa.array([("hello world 123456789" * 195 + str(i)).encode() for i in range(512)])
-    codes = pa.array(list(range(512)) + [0] * (24576 - 512), pa.int32())
+    # A short first row underestimates the cost of the remainder of the batch.
+    # Exceed the dictionary limit before repeating a long binary view.
+    values = pa.array([b"x"] + [str(i).encode() + b"_" * 12288 for i in range(128)])
+    codes = pa.array(list(range(129)) + [1] * (8192 - 129), pa.int32())
     table = pa.table({"value": pa.DictionaryArray.from_arrays(codes, values)})
     source, output = root / "repeats.vortex", root / "repeats.parquet"
     vx.io.write(table, str(source))
