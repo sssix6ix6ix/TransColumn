@@ -132,37 +132,87 @@ def measure(command, output):
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, command)
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return dict(seconds=elapsed, peak_rss_bytes=rss, output_bytes=output.stat().st_size)
+    return dict(seconds=elapsed, cpu_seconds=usage.ru_utime + usage.ru_stime,
+                peak_rss_bytes=rss, output_bytes=output.stat().st_size)
+
+
+# Run both PyArrow paths in fresh processes so wait4 measures each separately.
+REWRITE = """
+import json
+import sys
+import pyarrow.parquet as pq
+
+_, source, output, mode, size, options = sys.argv
+with pq.ParquetFile(source) as reader:
+    with pq.ParquetWriter(output, reader.schema_arrow, **json.loads(options)) as writer:
+        if mode == "stream":
+            for batch in reader.iter_batches(batch_size=int(size), use_threads=False):
+                writer.write_batch(batch)
+        else:
+            writer.write_table(reader.read(use_threads=False), row_group_size=int(size))
+"""
+
+
+def encodings(path, codec):
+    meta = pq.read_metadata(path)
+    result = []
+    for i in range(meta.num_row_groups):
+        group = meta.row_group(i)
+        for j in range(group.num_columns):
+            column = group.column(j)
+            if column.compression != codec:
+                raise ValueError(f"{path}: expected {codec} in group {i}, column {j}")
+            result.append((i, column.path_in_schema, column.encodings, column.has_dictionary_page))
+    return result
 
 
 def benchmark(root, runs, rows):
-    source = root / "source.parquet"
     with duckdb.connect(config={"threads": 1}) as db:
-        db.sql(f"""select i, if(i%7=0,null,'town-'||(i%1000)) as city,
-                   hash(i) as value from range({rows}) t(i)""").write_parquet(
-                       str(source), compression="snappy", row_group_size=122880)
-    expected = pq.read_table(source)
+        data = db.sql(f"""select i, if(i%7=0,null,'town-'||(i%1000)) as city,
+                          hash(i) as value from range({rows}) t(i)""").to_arrow_table()
+    for version in ["1.0", "2.0"]:
+        for dictionary in [False, True]:
+            benchmark_case(root, runs, data, version, dictionary)
+
+
+def benchmark_case(root, runs, data, version, dictionary):
+    source = root / "source.parquet"
+    group_size = 122880
+    options = dict(data_page_version=version, use_dictionary=["city"] if dictionary else False)
+    pq.write_table(data, source, compression="snappy", row_group_size=group_size, **options)
+    check(source, data)
+    source_groups = groups(source)
+    original = encodings(source, "SNAPPY")
+    for group, column, _, has_dictionary in original:
+        if has_dictionary != (dictionary and column == "city"):
+            raise ValueError(f"unexpected dictionary in group {group}, column {column}")
+
     output = root / "bench.parquet"
+    target = dict(compression="zstd", compression_level=3, **options)
+    rewrite = [sys.executable, "-c", REWRITE, source, output]
+    settings = [str(group_size), json.dumps(target)]
     commands = {
-        "transcolumn": [CLI, "convert", source, output, "--compression", "zstd"],
-        "pyarrow": [sys.executable, "-c", """
-import sys
-import pyarrow.parquet as pq
-table = pq.ParquetFile(sys.argv[1]).read(use_threads=False)
-pq.write_table(table, sys.argv[2], compression='zstd', compression_level=3,
-               row_group_size=122880)
-""", source, output],
+        "transcolumn": [CLI, "convert", source, output, "--compression", target["compression"]],
+        "pyarrow": [*rewrite, "full", *settings],
+        "pyarrow_stream": [*rewrite, "stream", *settings],
     }
     results = {key: [] for key in commands}
     for i in range(runs + 1):
         for key in list(commands)[::(-1 if i % 2 else 1)]:
             sample = measure(commands[key], output)
-            if not pq.read_table(output).equals(expected):
-                raise ValueError(f"benchmark mismatch: {key}")
+            check(output, data)
+            if groups(output) != source_groups:
+                raise ValueError(f"changed row groups: {key}")
+            actual = encodings(output, "ZSTD")
+            if key == "transcolumn" and actual != original:
+                raise ValueError("TransColumn changed column encodings or dictionary pages")
             output.unlink()
             if i:
                 results[key].append(sample)
-    report(results, rows=rows, input_bytes=source.stat().st_size)
+    report(results, rows=data.num_rows, input_bytes=source.stat().st_size,
+           data_page_version=version, dictionary=dictionary,
+           row_group_size=group_size, compression=target["compression"],
+           compression_level=target["compression_level"])
 
 
 def report(results, **details):
