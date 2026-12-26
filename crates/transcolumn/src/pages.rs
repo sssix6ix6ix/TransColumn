@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use polars_parquet_format::{
-    ColumnMetaData, CompressionCodec as Codec, OffsetIndex, PageHeader, PageType,
+    CompressionCodec as Codec, OffsetIndex, PageType,
     thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
 };
 use std::fs::File;
 use std::io::{Read, Seek, Take, Write};
+
+use crate::format::{ColumnMetaData, PageHeader, ThriftValue};
 
 /// Parquet compression for dictionary and data pages.
 #[derive(Clone, Copy, Debug)]
@@ -89,8 +91,7 @@ fn payload(
 }
 
 fn read_page(data: &mut Take<impl Read>) -> Result<(PageHeader, Vec<u8>)> {
-    let header =
-        PageHeader::read_from_in_protocol(&mut TCompactInputProtocol::new(&mut *data, 16 << 20))?;
+    let header = PageHeader::read(&mut TCompactInputProtocol::new(&mut *data, 16 << 20))?;
     let len = u64::try_from(header.compressed_page_size)?;
     ensure!(len <= data.limit(), "truncated page");
     let mut bytes = Vec::new();
@@ -132,7 +133,7 @@ pub(super) fn rewrite(
         let (mut header, bytes) = read_page(data)?;
         let body = payload(&mut header, &bytes, meta.codec, target)?;
         let mut buf = Vec::new();
-        header.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut buf))?;
+        header.write(&mut TCompactOutputProtocol::new(&mut buf))?;
         let size = i64::try_from(buf.len() + body.len())?;
         if header.type_ == PageType::DICTIONARY_PAGE {
             ensure!(
@@ -184,22 +185,31 @@ pub(super) fn rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polars_parquet_format::{DataPageHeaderV2, Encoding};
+    use crate::format::DataPageHeaderV2;
+    use polars_parquet_format::Encoding;
 
     #[test]
     fn v2_uncompressed_values_in_compressed_chunk_and_crc() -> Result<()> {
         let bytes = [2, 0, 2, 1, 42, 0, 0, 0];
-        let v2 = DataPageHeaderV2::new(1, 0, 1, Encoding::PLAIN, 2, 2, false, None);
-        let mut header = PageHeader::new(
-            PageType::DATA_PAGE_V2,
-            8,
-            8,
-            Some(crc32fast::hash(&bytes) as i32),
-            None,
-            None,
-            None,
-            v2,
-        );
+        let mut header = PageHeader {
+            type_: PageType::DATA_PAGE_V2,
+            uncompressed_page_size: 8,
+            compressed_page_size: 8,
+            crc: Some(crc32fast::hash(&bytes) as i32),
+            data_page_header: None,
+            index_page_header: None,
+            dictionary_page_header: None,
+            data_page_header_v2: Some(DataPageHeaderV2 {
+                num_values: 1,
+                num_nulls: 0,
+                num_rows: 1,
+                encoding: Encoding::PLAIN,
+                definition_levels_byte_length: 2,
+                repetition_levels_byte_length: 2,
+                is_compressed: Some(false),
+                statistics: None,
+            }),
+        };
         let encoded = payload(&mut header, &bytes, Codec::ZSTD, Compression::Snappy)?;
         assert_eq!(&encoded[..4], &bytes[..4]);
         assert_eq!(header.crc, Some(crc32fast::hash(&encoded) as i32));
