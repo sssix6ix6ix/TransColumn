@@ -121,6 +121,15 @@ impl Runs {
             }
         }
         if width == 0 {
+            // Padding at a page boundary does not interrupt a sequence of
+            // implicit zeros. Only merge if no literal intervened.
+            if let Some(literals) = &self.dense
+                && self.before.last() == Some(&literals.len())
+                && self.codes.last() == Some(&0)
+            {
+                *self.ends.last_mut().context("missing zero run")? = end;
+                return Ok(());
+            }
             return self.run(end, 0);
         }
         // Parquet literals are LSB-first. Repack the validated numbers
@@ -281,6 +290,31 @@ fn finish(mut runs: Runs, pack: bool, limit: u64) -> Result<Plan> {
 mod tests {
     use super::*;
 
+    fn two_values() -> Runs {
+        Runs {
+            dictionary: vec!["a".into(), "b".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn adjacent_zero_width_pages_share_a_deferred_run() -> Result<()> {
+        let mut pages = two_values();
+        pages.page(&[1, 3, 1], 1)?;
+        for _ in 0..4096 {
+            pages.page(&[0, 3], 1)?;
+        }
+        assert_eq!(pages.ends.len(), 1);
+        assert_eq!(pages.before, [1]);
+        pages.page(&[1, 3, 1], 1)?;
+        pages.page(&[0, 3], 1)?;
+        let mut expected = vec![0; 4099];
+        expected[0] = 1;
+        expected[4097] = 1;
+        assert_eq!(pages.expand()?, expected);
+        Ok(())
+    }
+
     #[test]
     fn packed_segment_needs_space_for_buffer_descriptors() -> Result<()> {
         let mut pages = Runs {
@@ -299,10 +333,7 @@ mod tests {
 
     #[test]
     fn literal_offsets_skip_the_rle_prefix() -> Result<()> {
-        let mut pages = Runs {
-            dictionary: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
+        let mut pages = two_values();
         for i in 0..1024u32 {
             pages.page(&[1, 2, (i % 2) as u8], 1)?;
         }
@@ -319,10 +350,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn large_packed_group_only_needs_a_small_segment() -> Result<()> {
-        let mut pages = Runs {
-            dictionary: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
+        let mut pages = two_values();
         pages.page(&[1, 0xf0, 0xff, 0xff, 0xff, 7, 0, 3, 0x55], 1 << 30)?;
         assert_eq!(pages.dense.unwrap().len(), 8);
         Ok(())
@@ -330,10 +358,7 @@ mod tests {
 
     #[test]
     fn oversized_group_does_not_expand_repeated_strings_in_arrow() -> Result<()> {
-        let mut pages = Runs {
-            dictionary: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
+        let mut pages = two_values();
         pages.page(&[1, 0xec, 7, 0, 3, 0x55], 510)?;
         assert!(finish(pages, false, 2047).is_err());
         Ok(())
@@ -341,10 +366,7 @@ mod tests {
 
     #[test]
     fn oversized_u32_and_arrow_are_rejected_before_expansion() -> Result<()> {
-        let mut pages = Runs {
-            dictionary: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
+        let mut pages = two_values();
         pages.page(&[1, 0xee, 7, 0, 3, 0x55], 511)?;
         assert!(finish(pages, false, 2047).is_err());
         Ok(())
@@ -352,10 +374,7 @@ mod tests {
 
     #[test]
     fn short_runs_after_literals_use_dense_storage() -> Result<()> {
-        let mut pages = Runs {
-            dictionary: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
+        let mut pages = two_values();
         pages.page(&[1, 3, 0x55, 2, 0, 2, 1, 2, 0, 2, 1], 12)?;
         assert!(pages.ends.is_empty());
         assert_eq!(pages.expand()?, [1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1]);
@@ -390,10 +409,7 @@ mod tests {
 
     #[test]
     fn deferred_zeros_keep_their_position() -> Result<()> {
-        let mut pages = Runs {
-            dictionary: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
+        let mut pages = two_values();
         pages.page(&[0, 3], 2)?;
         pages.page(&[1, 3, 1], 1)?;
         pages.page(&[0, 3], 3)?;
@@ -404,10 +420,7 @@ mod tests {
 
     #[test]
     fn plain_fallback_releases_codes_but_still_validates() -> Result<()> {
-        let mut pages = Runs {
-            dictionary: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
+        let mut pages = two_values();
         pages.page(&[1, 16, 1], 8)?;
         pages.page(&[1, 3, 0x55], 8)?;
         pages.use_arrow("PLAIN");

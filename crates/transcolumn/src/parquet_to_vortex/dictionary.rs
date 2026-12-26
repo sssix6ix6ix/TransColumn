@@ -10,9 +10,11 @@ use vortex::{
             runend::RunEndArraySlotsExt,
         },
         serde::SerializeOptions,
+        session::ArraySessionExt,
     },
     arrow::ExecuteArrowExt,
     buffer::Buffer,
+    editions::{ComponentKind, EditionSessionExt},
     encodings::fastlanes::{BitPacked, BitPackedArrayExt, BitWidthsView},
     session::VortexSession,
 };
@@ -200,8 +202,20 @@ pub fn fits_segment(array: &ArrayRef, session: &VortexSession, limit: u64) -> Re
 }
 
 fn serialized_size(array: &ArrayRef, session: &VortexSession) -> Result<u64> {
+    // Match vortex-file's sorted table of enabled, registered encodings.
+    // An empty context gives the root index zero, which FlatBuffers omits.
+    let enabled = session.enabled_component_ids(ComponentKind::Array);
+    let mut ids = session.arrays().registry().read(|registry| {
+        registry
+            .keys()
+            .filter(|id| enabled.contains(id))
+            .copied()
+            .collect::<Vec<_>>()
+    });
+    ids.sort_unstable();
+    let context = ArrayContext::new(ids.clone()).with_allowed_ids(ids.into_iter().collect());
     let buffers = array.serialize_with_fallback(
-        &ArrayContext::empty(),
+        &context,
         session,
         &SerializeOptions {
             offset: 0,
@@ -214,6 +228,14 @@ fn serialized_size(array: &ArrayRef, session: &VortexSession) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_counts_the_writers_nonzero_encoding_index() {
+        let result = Dictionary::literals(vec!["x".repeat(16)], 976, None, 4095, || {
+            panic!("expanded codes before accounting for the writer's encoding table")
+        });
+        assert!(result.is_err());
+    }
 
     #[test]
     fn preflight_matches_full_segments_at_the_last_byte() -> Result<()> {
