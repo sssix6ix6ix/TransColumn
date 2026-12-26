@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use format::{FileMetaData, RowGroup, ThriftValue};
 use polars_parquet_format::{
-    KeyValue,
+    Encoding, KeyValue, Type,
     thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
 };
 use tempfile::NamedTempFile;
@@ -145,8 +145,19 @@ impl Part {
         &mut self,
         input: &mut Input,
         mut group: RowGroup,
+        created_by: Option<&str>,
         compression: Option<Compression>,
     ) -> Result<()> {
+        if self.footer.row_groups.is_empty() {
+            self.footer.created_by = created_by.map(str::to_owned);
+        } else if self.footer.created_by.as_deref() != created_by && writer_sensitive(&group) {
+            ensure!(
+                modern_writer(self.footer.created_by.as_deref()) && modern_writer(created_by),
+                "incompatible created_by for binary data: {:?} and {:?}",
+                self.footer.created_by,
+                created_by
+            );
+        }
         layout::write_group(input, self.file.as_file_mut(), &mut group, compression)?;
         group.ordinal = i16::try_from(self.footer.row_groups.len()).ok();
         self.bytes += group.total_compressed_size.context("missing group size")? as u64;
@@ -158,6 +169,58 @@ impl Part {
         self.footer.row_groups.push(group);
         Ok(())
     }
+}
+
+// Java readers use the file-level writer to decide whether to carry prefixes
+// between DELTA_BYTE_ARRAY pages (PARQUET-246) and trust binary bounds (PARQUET-251).
+fn writer_sensitive(group: &RowGroup) -> bool {
+    group
+        .columns
+        .iter()
+        .filter_map(|column| column.meta_data.as_ref())
+        .any(|meta| {
+            meta.encodings.contains(&Encoding::DELTA_BYTE_ARRAY)
+                || meta.encoding_stats.as_ref().is_some_and(|pages| {
+                    pages
+                        .iter()
+                        .any(|page| page.encoding == Encoding::DELTA_BYTE_ARRAY)
+                })
+                || (matches!(meta.type_, Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY)
+                    && meta
+                        .statistics
+                        .as_ref()
+                        .is_some_and(|s| s.min.is_some() || s.max.is_some()))
+        })
+}
+
+fn modern_writer(created_by: Option<&str>) -> bool {
+    let Some(name) = created_by else {
+        return false;
+    };
+    let name = name
+        .strip_suffix(')')
+        .and_then(|s| s.split_once(" (build "))
+        .filter(|(_, build)| !build.contains(')'))
+        .map_or(name, |(prefix, _)| prefix);
+    let Some((app, version)) = name.split_once(" version ") else {
+        return false;
+    };
+    if app.trim().is_empty() || name.contains(['(', ')', '\n', '\r']) {
+        return false;
+    }
+    if app.trim() != "parquet-mr" {
+        return !app.starts_with("parquet-mr");
+    }
+    // Unknown versions and prereleases must retain their original writer tag.
+    if !version.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        return false;
+    }
+    let mut parts = version.split('.').map(str::parse::<i32>);
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None)
+            if (major, minor, patch) >= (1, 8, 0)
+    )
 }
 
 fn same_key_value_metadata(left: Option<&[KeyValue]>, right: Option<&[KeyValue]>) -> bool {
@@ -215,13 +278,19 @@ fn transform(
         for group in groups {
             ensure!(group.columns.len() == columns, "invalid column count");
             let size = layout::compressed_size(&group)?;
-            if target.is_some_and(|limit| part.bytes > 0 && part.bytes.saturating_add(size) > limit)
+            if !part.footer.row_groups.is_empty()
+                && target.is_some_and(|limit| part.bytes.saturating_add(size) > limit)
             {
                 let previous = std::mem::replace(part, Part::new(parent, &template)?);
                 staged.push(previous.finish()?);
             }
-            part.append(&mut input, group, compression)
-                .with_context(|| format!("processing {}", path.display()))?;
+            part.append(
+                &mut input,
+                group,
+                template.created_by.as_deref(),
+                compression,
+            )
+            .with_context(|| format!("processing {}", path.display()))?;
         }
     }
     staged.push(current.context("missing input")?.finish()?);

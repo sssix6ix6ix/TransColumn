@@ -3,13 +3,13 @@ use std::io::{self, Seek, Write};
 
 use anyhow::{Context, Result, ensure};
 use polars_parquet_format::{
-    BloomFilterHeader, OffsetIndex,
+    BloomFilterHeader, OffsetIndex, PageType,
     thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
 };
 
 use crate::{
     Compression, Input,
-    format::{ColumnChunk, RowGroup},
+    format::{ColumnChunk, PageHeader, RowGroup, ThriftValue},
     pages,
 };
 
@@ -163,7 +163,26 @@ fn write_chunk(
     }
     let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
     let mut data = input.range(start, meta.total_compressed_size)?;
-    let end = start + meta.total_compressed_size;
+    let end = start
+        .checked_add(meta.total_compressed_size)
+        .context("column end overflow")?;
+    // Older writers use zero for the missing first data page. Verify that
+    // the whole chunk is one dictionary before relocating the offset to its end.
+    if meta.data_page_offset == 0 && meta.dictionary_page_offset.is_some() {
+        let header = PageHeader::read(&mut TCompactInputProtocol::new(&mut data, 16 << 20))?;
+        ensure!(
+            meta.num_values == 0
+                && index
+                    .as_ref()
+                    .is_none_or(|idx| idx.page_locations.is_empty())
+                && header.type_ == PageType::DICTIONARY_PAGE
+                && header.dictionary_page_header.is_some()
+                && u64::try_from(header.compressed_page_size)? == data.limit(),
+            "inconsistent dictionary-only chunk"
+        );
+        meta.data_page_offset = end;
+        data = input.range(start, meta.total_compressed_size)?;
+    }
     ensure!(
         (start..=end).contains(&meta.data_page_offset),
         "invalid data page offset"

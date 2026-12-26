@@ -1,7 +1,7 @@
 use anyhow::Result;
 use parquet::{
     basic::{ColumnOrder, Compression as Codec, Encoding, PageType},
-    data_type::{DoubleType, FloatType, Int32Type},
+    data_type::{ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type},
     file::{
         metadata::KeyValue,
         properties::{ReaderProperties, WriterProperties, WriterVersion},
@@ -17,6 +17,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use transcolumn::{Compression, compact, convert, merge};
+
+mod compatibility;
 
 fn fixture(path: &Path, v2: bool, dictionary: bool, base: i32, name: &str) -> Result<()> {
     let schema = parse_message_type(&format!("message test {{ OPTIONAL INT32 {name}; }}"))?;
@@ -287,6 +289,22 @@ fn empty_row_groups_survive_transforms() -> Result<()> {
 }
 
 #[test]
+fn compact_isolates_oversized_groups_next_to_empty_groups() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.parquet");
+    write_int_groups(&input, &[&[], &[42], &[]], None)?;
+    let parts = dir.path().join("parts");
+    compact(dir.path(), &parts, 1)?;
+    assert_eq!(fs::read_dir(&parts)?.count(), 3);
+    for (i, count) in [0, 1, 0].into_iter().enumerate() {
+        let reader = open(&parts.join(format!("part-{i:05}.parquet")))?;
+        assert_eq!(reader.num_row_groups(), 1);
+        assert_eq!(reader.metadata().row_group(0).num_rows(), count);
+    }
+    Ok(())
+}
+
+#[test]
 fn merge_and_compact_accept_reordered_key_value_metadata() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let a = dir.path().join("a.parquet");
@@ -373,34 +391,45 @@ fn errors_leave_sources_and_destination_intact() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn legacy_bloom_filter_without_length_is_relocated() -> Result<()> {
+fn edit_footer<T>(
+    path: &Path,
+    edit: impl FnOnce(&mut Vec<u8>, &mut polars_parquet_format::FileMetaData) -> Result<T>,
+) -> Result<T> {
     use polars_parquet_format::{
         FileMetaData,
         thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
     };
-    let dir = tempfile::tempdir()?;
-    let input = dir.path().join("input");
-    let output = dir.path().join("output");
-    fixture(&input, true, false, 42, "id")?;
-    let mut bytes = fs::read(&input)?;
+    let mut bytes = fs::read(path)?;
     let end = bytes.len() - 8;
     let size = u32::from_le_bytes(bytes[end..end + 4].try_into()?) as usize;
     let mut meta = FileMetaData::read_from_in_protocol(&mut TCompactInputProtocol::new(
         &bytes[end - size..end],
         1 << 20,
     ))?;
-    let col = meta.row_groups[0].columns[0].meta_data.as_mut().unwrap();
-    let offset = col.bloom_filter_offset.unwrap() as usize;
-    let len = col.bloom_filter_length.take().unwrap() as usize;
-    let expected = bytes[offset..offset + len].to_vec();
     bytes.truncate(end - size);
+    let result = edit(&mut bytes, &mut meta)?;
     let mut footer = Vec::new();
     meta.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut footer))?;
     bytes.extend(&footer);
     bytes.extend((footer.len() as u32).to_le_bytes());
     bytes.extend(b"PAR1");
-    fs::write(&input, bytes)?;
+    fs::write(path, bytes)?;
+    Ok(result)
+}
+
+#[test]
+fn legacy_bloom_filter_without_length_is_relocated() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    let output = dir.path().join("output");
+    fixture(&input, true, false, 42, "id")?;
+    let expected = edit_footer(&input, |bytes, meta| {
+        let col = meta.row_groups[0].columns[0].meta_data.as_mut().unwrap();
+        let offset = col.bloom_filter_offset.unwrap() as usize;
+        let len = col.bloom_filter_length.take().unwrap() as usize;
+        Ok(bytes[offset..offset + len].to_vec())
+    })?;
+    let len = expected.len();
     convert(&input, &output, Compression::Uncompressed)?;
     let file = open(&output)?;
     let column = file.metadata().row_group(0).column(0);
