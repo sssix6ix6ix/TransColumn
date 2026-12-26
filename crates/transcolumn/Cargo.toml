@@ -6,8 +6,6 @@ license.workspace = true
 description = "Library for transcoding physical representations of columnar data"
 
 [dependencies]
-# Read dictionary pages and column metadata for the run-end planner.
-parquet = { version = "60.3", default-features = false, features = ["snap", "lz4", "zstd", "crc"] }
 # Read and rewrite compact Thrift page headers, indexes and footers directly.
 polars-parquet-format = "0.1"
 # Detect virtual pandas RangeIndex descriptors in JSON metadata.
@@ -28,16 +26,27 @@ tempfile = "3"
 # Publish a complete compacted directory atomically without overwriting it.
 renamore = "0.3.2"
 
-[dev-dependencies]
-# Independent reader/writer. Preserve logical UUIDs without embedded Arrow schemas.
-parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types"] }
-# Build and persist the physical array in the run_end experiment.
-vortex = { version = "=0.99.0", default-features = false, features = ["files", "smol"] }
+# Read dictionary pages and metadata for the run-end planner.
+parquet = { version = "60.3", default-features = false, features = ["snap", "lz4", "zstd", "crc"] }
+# Compress Arrow columns and persist mixed physical arrays.
+vortex = { optional = true, version = "=0.99.0", default-features = false, features = ["files", "smol"] }
 # Compare the recovered run ends and dictionary codes with Arrow arrays.
-arrow-array = "60.3"
+arrow-array = { optional = true, version = "60.3" }
 # Check timestamp units and decimal scales against Parquet before using Arrow hints.
-arrow-schema = "60.3"
+arrow-schema = { optional = true, version = "60.3" }
+
+[features]
+vortex = ["dep:vortex", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema"]
+
+[dev-dependencies]
+# Independent Parquet reader/writer for tests and examples.
+parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types"] }
 
 [[example]]
+required-features = ["vortex"]
 name = "run_end"
 test = true
+
+[[example]]
+name = "vortex_bytes"
+required-features = ["vortex"]
