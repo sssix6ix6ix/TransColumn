@@ -1,7 +1,7 @@
 //! Experimental per-column Parquet to Vortex conversion for flat schemas.
+mod dictionary;
 mod runs;
 use anyhow::{Context, Result, ensure};
-use arrow_array::{StringViewArray, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
 use parquet::{
     arrow::{
@@ -21,13 +21,10 @@ use vortex::{
     VortexSessionDefault,
     array::{
         ArrayRef, IntoArray, VortexSessionExecute,
-        arrays::{
-            ChunkedArray, Dict, RunEnd, Struct, StructArray, dict::DictArraySlotsExt,
-            runend::RunEndArraySlotsExt, struct_::StructArrayExt,
-        },
+        arrays::{ChunkedArray, Struct, StructArray, struct_::StructArrayExt},
         stream::ArrayStreamExt,
     },
-    arrow::{ArrowSessionExt, ExecuteArrowExt},
+    arrow::ArrowSessionExt,
     buffer::ByteBufferMut,
     file::{OpenOptionsSessionExt, WriteOptionsSessionExt},
     io::{
@@ -109,6 +106,14 @@ fn join_batches(mut chunks: Vec<ArrayRef>, session: &VortexSession) -> Result<Ar
     Ok(column.into_array())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Auto,
+    Arrow,
+    U32,
+    Stock,
+}
+
 fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> Result<()> {
     let mut ctx = session.create_execution_ctx();
     let mut groups = restored.to_array_iterator();
@@ -116,48 +121,9 @@ fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> R
         let group = groups.next().context("missing group")??;
         let fields = group.as_opt::<Struct>().context("missing struct")?;
         for (i, p) in columns.iter().enumerate() {
-            let Plan::Direct(column) = p else { continue };
-            let field = fields.unmasked_field(i);
-            let encoded = if let Some(ends) = &column.ends {
-                let rle = field.as_opt::<RunEnd>().context("lost RunEnd")?;
-                let actual = rle.ends().clone().execute_arrow(None, &mut ctx)?;
-                ensure!(
-                    actual
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .context("expected UInt64")?
-                        .values()
-                        .as_ref()
-                        == &**ends,
-                    "run ends changed"
-                );
-                rle.values()
-            } else {
-                field
-            };
-            let dict = encoded.as_opt::<Dict>().context("lost Dict")?;
-            let codes = dict.codes().clone().execute_arrow(None, &mut ctx)?;
-            ensure!(
-                codes
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .context("expected UInt32")?
-                    .values()
-                    .as_ref()
-                    == &*column.codes,
-                "dictionary codes changed"
-            );
-            let values = dict.values().clone().execute_arrow(None, &mut ctx)?;
-            let strings = values
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .context("expected UTF-8 views")?;
-            ensure!(
-                strings
-                    .iter()
-                    .eq(column.dictionary.iter().map(|s| Some(s.as_str()))),
-                "dictionary changed"
-            );
+            if let Plan::Direct(dict) = p {
+                dict.verify(fields.unmasked_field(i), &mut ctx)?;
+            }
         }
     }
     ensure!(groups.next().is_none(), "extra group");
@@ -245,7 +211,7 @@ fn convert_group(
     props: &Arc<ReaderProperties>,
     session: &VortexSession,
     g: usize,
-    force: bool,
+    mode: Mode,
 ) -> Result<(ArrayRef, Vec<Plan>)> {
     let schema = metadata.schema();
     let mut ctx = session.create_execution_ctx();
@@ -260,22 +226,32 @@ fn convert_group(
     let rows = usize::try_from(meta.num_rows())?;
     let mut decisions = vec![];
     let mut projected = vec![];
+    let mut direct = vec![];
     for i in 0..meta.num_columns() {
-        let choice = if force {
+        let mut choice = if matches!(mode, Mode::Arrow | Mode::Stock) {
             Plan::Arrow("forced")
         } else {
-            plan(&group, i, session)?
+            plan(&group, i, mode != Mode::U32)?
         };
+        if let Plan::Direct(dict) = &choice {
+            let array = dict.array(&mut ctx)?;
+            if dictionary::fits_segment(&array, session, u64::from(u32::MAX))? {
+                direct.push(array);
+            } else {
+                choice = Plan::Arrow("dictionary segment too large");
+            }
+        }
         if matches!(choice, Plan::Arrow(_)) {
             projected.push(i)
         }
         decisions.push(choice);
     }
+    let mut direct = direct.into_iter();
     let mut decoded = fallback(source, metadata, session, g, &projected, rows)?.into_iter();
     let mut fields = vec![];
     for (i, p) in decisions.iter().enumerate() {
         let array = match p {
-            Plan::Direct(column) => column.array(&mut ctx)?,
+            Plan::Direct(_) => direct.next().context("missing dictionary column")?,
             Plan::Arrow(_) => decoded.next().context("missing Arrow column")?,
         };
         ensure!(array.len() == rows, "column length mismatch");
@@ -288,12 +264,14 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let input = args.next().context("expected INPUT.parquet")?;
     let output = args.next().context("expected OUTPUT.vortex")?;
-    let flag = args.next();
-    ensure!(
-        flag.as_deref().is_none_or(|f| f == "--arrow") && args.next().is_none(),
-        "expected INPUT OUTPUT [--arrow]"
-    );
-    let force = flag.is_some();
+    let mode = match args.next().as_deref() {
+        None => Mode::Auto,
+        Some("--arrow") => Mode::Arrow,
+        Some("--u32") => Mode::U32,
+        Some("--stock") => Mode::Stock,
+        Some(flag) => anyhow::bail!("unknown option {flag}"),
+    };
+    ensure!(args.next().is_none(), "unexpected argument");
     let runtime = SingleThreadRuntime::default();
     let session = VortexSession::default().with_handle(runtime.handle());
     let start = Instant::now();
@@ -311,7 +289,7 @@ fn main() -> Result<()> {
     let mut plans = vec![];
     let mut splits = vec![0u64];
     for g in 0..metadata.metadata().num_row_groups() {
-        let (group, decisions) = convert_group(&source, &metadata, &props, &session, g, force)?;
+        let (group, decisions) = convert_group(&source, &metadata, &props, &session, g, mode)?;
         let rows = group.len();
         groups.push(group);
         plans.push(decisions);
@@ -324,10 +302,11 @@ fn main() -> Result<()> {
     );
     let mut bytes = ByteBufferMut::empty();
     // The per-tree Vortex buffer limit applies independently to each field.
-    let column = Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
-    let writer = session
-        .write_options()
-        .with_strategy(Arc::new(StructStrategy::new(column.clone(), column)));
+    let mut writer = session.write_options();
+    if mode != Mode::Stock {
+        let column = Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+        writer = writer.with_strategy(Arc::new(StructStrategy::new(column.clone(), column)));
+    }
     runtime.block_on(writer.write(&mut bytes, array.to_array_stream()))?;
     let mut staged = tempfile::NamedTempFile::new_in(
         std::path::Path::new(&output)
@@ -336,7 +315,8 @@ fn main() -> Result<()> {
     )?;
     staged.write_all(&bytes)?;
     let elapsed = start.elapsed().as_secs_f64();
-    let file = session.open_options().open_buffer(bytes)?;
+    drop(bytes);
+    let file = runtime.block_on(session.open_options().open_path(staged.path()))?;
     let restored = runtime.block_on(
         file.scan()?
             .with_natural_splits(Arc::from(splits))
@@ -348,10 +328,7 @@ fn main() -> Result<()> {
     for (g, group) in plans.iter().enumerate() {
         for (i, p) in group.iter().enumerate() {
             let reason = match p {
-                Plan::Direct(column) => match &column.ends {
-                    Some(ends) => format!("RunEnd {}", ends.len()),
-                    None => "DictArray bit-packed".to_owned(),
-                },
+                Plan::Direct(dict) => dict.description(),
                 Plan::Arrow(reason) => format!("Arrow {reason}"),
             };
             println!("{g} {} {reason}", schema.field(i).name());
@@ -364,7 +341,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex::array::arrays::BoolArray;
+    use vortex::{array::arrays::BoolArray, arrow::ExecuteArrowExt};
 
     #[test]
     fn long_arrow_column_fits_vortex_buffer_limit() -> Result<()> {

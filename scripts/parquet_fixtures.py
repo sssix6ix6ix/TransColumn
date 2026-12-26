@@ -93,17 +93,17 @@ def generate(root):
     add_case("legacy_dictionary", [countries(["China"] * 100 + ["Japan"] * 100)],
              ["0 country RunEnd 2"], version="1.0")
     random.Random(42).shuffle(values)
-    add_case("shuffled", [countries(values)], ["0 country Arrow mixed RLE/bit-packed"])
+    add_case("shuffled", [countries(values)], ["0 country BitPacked 2"])
 
     # Each page ends in a partial group of eight. Code 0 changes across row groups.
     packed_schema = pa.schema([COUNTRY, pa.field("id", pa.int64(), False)])
     groups = [["Japan", "China"] * 78 + ["Japan"],
               ["Россия", "Japan", "", "España", "中国"] * 31]
     add_case(
-        "packed", [pa.record_batch([group, range(len(group))], schema=packed_schema)
+        "packed_pages", [pa.record_batch([group, range(len(group))], schema=packed_schema)
                    for group in groups],
-        ["0 country DictArray bit-packed", "0 id Arrow non-UTF8",
-         "1 country DictArray bit-packed", "1 id Arrow non-UTF8"],
+        ["0 country BitPacked 1", "0 id Arrow non-UTF8",
+         "1 country BitPacked 3", "1 id Arrow non-UTF8"],
         max_rows_per_page=37, write_batch_size=37, data_page_version="2.0",
     )
 
@@ -122,7 +122,7 @@ def generate(root):
     add_case(
         "mixed", mixed.to_batches(max_chunksize=4096),
         ["0 country RunEnd 2", "0 note Arrow nullable", "0 id Arrow non-UTF8",
-         "1 country Arrow mixed RLE/bit-packed", "1 note Arrow nullable", "1 id Arrow non-UTF8"],
+         "1 country BitPacked 2", "1 note Arrow nullable", "1 id Arrow non-UTF8"],
         data_page_version="2.0",
     )
 
