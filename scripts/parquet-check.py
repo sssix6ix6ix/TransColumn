@@ -130,6 +130,34 @@ def unsupported_vortex_columns(root):
             raise ValueError(f"{name} must be rejected before publication: {result}")
 
 
+def invalid_vortex_values(root):
+    from decimal import Decimal
+    import vortex as vx
+
+    def reject(name, table, old, new, diagnostic):
+        source, output = root / f"{name}.vortex", root / f"{name}.parquet"
+        vx.io.write(table, str(source))
+        data = source.read_bytes()
+        if old not in data:
+            raise ValueError(f"{name}: missing fixture bytes")
+        source.write_bytes(data.replace(old, new, 1))
+        result = subprocess.run([CLI, "convert", source, output, "--compression", "snappy"],
+                                capture_output=True, text=True)
+        if result.returncode != 1 or diagnostic not in result.stderr or output.exists():
+            raise ValueError(f"{name}: expected rejection without publication: {result}")
+
+    reject("duplicate", pa.table({"fld1": [1, 2, 3], "fld2": [4, 5, 6]}),
+           b"fld2", b"fld1", "duplicate Vortex column fld1")
+    for dtype, bits in [(pa.decimal128(19), 72), (pa.decimal256(39), 144)]:
+        # Force full-width storage. The high bit would be lost in Parquet's
+        # shorter fixed-width representation for this declared precision.
+        value = 95 * 10 ** (dtype.precision - 2) + 123456789
+        prices = pa.array([Decimal(1), Decimal(value), Decimal(-value), None], dtype)
+        reject(f"decimal{dtype.precision}", pa.table({"price": prices}),
+               value.to_bytes(dtype.byte_width, "little"),
+               ((1 << bits) + 1).to_bytes(dtype.byte_width, "little"), "decimal precision")
+
+
 def zero_width_binary(root):
     import vortex as vx
 
@@ -182,6 +210,7 @@ def vortex_interoperability(root):
     import vortex as vx
 
     unsupported_vortex_columns(root)
+    invalid_vortex_values(root)
     zero_width_binary(root)
     compact_vortex(root)
     bounded_group_bytes(root)
