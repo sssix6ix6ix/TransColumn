@@ -1,0 +1,170 @@
+use std::fs::File;
+use std::io::{self, Seek, Write};
+
+use anyhow::{Context, Result, ensure};
+use polars_parquet_format::{
+    BloomFilterHeader, ColumnChunk, OffsetIndex, RowGroup,
+    thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
+};
+
+use crate::{Compression, Input, pages};
+
+pub(super) fn compressed_size(group: &RowGroup) -> Result<u64> {
+    group.columns.iter().try_fold(0u64, |sum, c| {
+        let size = c
+            .meta_data
+            .as_ref()
+            .context("missing column metadata")?
+            .total_compressed_size;
+        sum.checked_add(u64::try_from(size)?)
+            .context("group size overflow")
+    })
+}
+
+pub(super) fn write_group(
+    input: &mut Input,
+    out: &mut File,
+    group: &mut RowGroup,
+    compression: Option<Compression>,
+) -> Result<()> {
+    group.file_offset = Some(out.stream_position()?.try_into()?);
+    group.total_byte_size = 0;
+    let mut indexes = Vec::new();
+    for (i, column) in group.columns.iter_mut().enumerate() {
+        let index =
+            write_chunk(input, out, column, compression).with_context(|| format!("column {i}"))?;
+        indexes.push(index);
+        let size = column.meta_data.as_ref().unwrap().total_uncompressed_size;
+        group.total_byte_size = group
+            .total_byte_size
+            .checked_add(size)
+            .context("group size overflow")?;
+    }
+    group.total_compressed_size = Some(compressed_size(group)?.try_into()?);
+    // Keep column chunks contiguous, then relocate their auxiliary structures.
+    for (column, index) in group.columns.iter_mut().zip(indexes) {
+        if let Some(index) = index {
+            column.offset_index_offset = Some(out.stream_position()?.try_into()?);
+            let mut buf = Vec::new();
+            index.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut buf))?;
+            column.offset_index_length = Some(buf.len().try_into()?);
+            out.write_all(&buf)?;
+        }
+        relocate(
+            input,
+            out,
+            &mut column.column_index_offset,
+            column.column_index_length,
+        )?;
+        let meta = column.meta_data.as_mut().unwrap();
+        if let (Some(offset), None) = (meta.bloom_filter_offset, meta.bloom_filter_length) {
+            // Older writers store the bitset length only in the filter header.
+            let available = i64::try_from(input.end)?
+                .checked_sub(offset)
+                .context("invalid Bloom filter offset")?;
+            let mut range = input.range(offset, available)?;
+            let header = BloomFilterHeader::read_from_in_protocol(
+                &mut TCompactInputProtocol::new(&mut range, 1 << 20),
+            )?;
+            ensure!(header.num_bytes >= 0, "invalid Bloom filter length");
+            let header_len = available - range.limit() as i64;
+            meta.bloom_filter_length = Some((header_len + i64::from(header.num_bytes)).try_into()?);
+        }
+        relocate(
+            input,
+            out,
+            &mut meta.bloom_filter_offset,
+            meta.bloom_filter_length,
+        )?;
+    }
+    Ok(())
+}
+
+fn relocate(
+    input: &mut Input,
+    out: &mut File,
+    offset: &mut Option<i64>,
+    len: Option<i32>,
+) -> Result<()> {
+    ensure!(
+        offset.is_some() == len.is_some(),
+        "incomplete auxiliary range"
+    );
+    if let (Some(start), Some(len)) = (offset, len) {
+        let mut data = input.range(*start, len.into())?;
+        *start = out.stream_position()?.try_into()?;
+        ensure!(
+            io::copy(&mut data, out)? == len as u64,
+            "truncated auxiliary data"
+        );
+    }
+    Ok(())
+}
+
+fn read_index(input: &mut Input, column: &ColumnChunk) -> Result<Option<OffsetIndex>> {
+    ensure!(
+        column.offset_index_offset.is_some() == column.offset_index_length.is_some(),
+        "incomplete offset index"
+    );
+    let Some(offset) = column.offset_index_offset else {
+        return Ok(None);
+    };
+    let mut bytes = input.range(offset, column.offset_index_length.unwrap().into())?;
+    let index =
+        OffsetIndex::read_from_in_protocol(&mut TCompactInputProtocol::new(&mut bytes, 128 << 20))?;
+    ensure!(bytes.limit() == 0, "invalid offset index size");
+    Ok(Some(index))
+}
+
+fn write_chunk(
+    input: &mut Input,
+    out: &mut File,
+    column: &mut ColumnChunk,
+    compression: Option<Compression>,
+) -> Result<Option<OffsetIndex>> {
+    ensure!(
+        column.file_path.is_none()
+            && column.crypto_metadata.is_none()
+            && column.encrypted_column_metadata.is_none(),
+        "external or encrypted column"
+    );
+    let mut index = read_index(input, column)?;
+    let meta = column
+        .meta_data
+        .as_mut()
+        .context("missing column metadata")?;
+    ensure!(
+        meta.index_page_offset.is_none() && meta.total_uncompressed_size >= 0,
+        "unsupported index page or invalid size"
+    );
+    let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+    let mut data = input.range(start, meta.total_compressed_size)?;
+    let end = start + meta.total_compressed_size;
+    ensure!(
+        (start..=end).contains(&meta.data_page_offset),
+        "invalid data page offset"
+    );
+    let dest = i64::try_from(out.stream_position()?)?;
+    column.file_offset = 0; // Deprecated pointer to separately serialized metadata.
+    if let Some(codec) = compression.filter(|c| c.id() != meta.codec) {
+        pages::rewrite(&mut data, out, meta, index.as_mut(), codec)?;
+    } else {
+        let shift = |offset: i64| -> Result<i64> {
+            ensure!((start..=end).contains(&offset), "invalid page location");
+            dest.checked_add(offset - start)
+                .context("page offset overflow")
+        };
+        meta.data_page_offset = shift(meta.data_page_offset)?;
+        if let Some(index) = &mut index {
+            for page in &mut index.page_locations {
+                page.offset = shift(page.offset)?;
+            }
+        }
+        ensure!(
+            io::copy(&mut data, out)? == meta.total_compressed_size as u64,
+            "truncated column"
+        );
+    }
+    meta.dictionary_page_offset = meta.dictionary_page_offset.map(|_| dest);
+    Ok(index)
+}

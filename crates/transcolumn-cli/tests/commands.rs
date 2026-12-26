@@ -1,0 +1,81 @@
+use parquet::{
+    data_type::Int32Type,
+    file::{
+        reader::{FileReader, SerializedFileReader},
+        writer::SerializedFileWriter,
+    },
+    schema::parser::parse_message_type,
+};
+use std::{fs::File, path::Path, process::Command};
+
+fn run(dir: &Path, args: &[&str]) -> bool {
+    Command::new(env!("CARGO_BIN_EXE_transcolumn"))
+        .current_dir(dir)
+        .args(args)
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn commands_transform_local_files() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let schema = parse_message_type("message example { REQUIRED INT32 id; }")?;
+    let mut writer = SerializedFileWriter::new(
+        File::create(root.join("a.parquet"))?,
+        schema.into(),
+        Default::default(),
+    )?;
+    let mut group = writer.next_row_group()?;
+    let mut column = group.next_column()?.unwrap();
+    column
+        .typed::<Int32Type>()
+        .write_batch(&[1, 2], None, None)?;
+    column.close()?;
+    group.close()?;
+    writer.close()?;
+    assert!(run(
+        root,
+        &[
+            "convert",
+            "a.parquet",
+            "b.parquet",
+            "--compression",
+            "snappy"
+        ]
+    ));
+    assert!(run(
+        root,
+        &["merge", "a.parquet", "b.parquet", "-o", "merged.pq"]
+    ));
+    assert!(run(root, &["compact", ".", "--target-file-size", "512MB"]));
+    for name in ["merged.pq", "compacted/part-00000.parquet"] {
+        let file = SerializedFileReader::new(File::open(root.join(name))?)?;
+        assert_eq!(file.num_row_groups(), 2);
+        let rows = file.get_row_iter(None)?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[..2], rows[2..]);
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_options() {
+    for args in [
+        &["compact", ".", "--target-file-size", "0MB"][..],
+        &[
+            "compact",
+            ".",
+            "--target-file-size",
+            "18446744073709551615GB",
+        ],
+        &["convert", "a", "b", "--compression", "gzip"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_transcolumn"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+    }
+}
