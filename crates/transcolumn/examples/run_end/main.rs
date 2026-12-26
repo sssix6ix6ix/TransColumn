@@ -264,7 +264,7 @@ fn convert_group(
         let choice = if force {
             Plan::Arrow("forced")
         } else {
-            plan(&group, i)?
+            plan(&group, i, session)?
         };
         if matches!(choice, Plan::Arrow(_)) {
             projected.push(i)

@@ -7,10 +7,12 @@ use parquet::{
 use std::io::Read;
 use vortex::{
     array::{
-        ArrayRef, ExecutionCtx, IntoArray,
+        ArrayContext, ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute,
         arrays::{DictArray, RunEnd, VarBinViewArray},
+        serde::SerializeOptions,
     },
     buffer::Buffer,
+    session::VortexSession,
 };
 
 pub enum Plan {
@@ -186,14 +188,9 @@ impl DictionaryPages {
         codes
     }
 
-    fn finish(self) -> Plan {
-        // A flat segment also contains alignment padding and array metadata.
-        self.finish_with_limit(u64::from(u32::MAX) - (16 << 20))
-    }
-
-    fn finish_with_limit(mut self, limit: u64) -> Plan {
+    fn finish_at_limit(mut self, session: &VortexSession, limit: u64) -> Result<Plan> {
         if let Some(reason) = self.fallback {
-            return Plan::Arrow(reason);
+            return Ok(Plan::Arrow(reason));
         }
         // Each view occupies 16 bytes. Longer strings use an external buffer.
         let views: u64 = self
@@ -207,18 +204,35 @@ impl DictionaryPages {
             self.ends.len() as u64 * 12
         };
         if views + indices > limit {
-            return Plan::Arrow("dictionary segment too large");
+            return Ok(Plan::Arrow("dictionary segment too large"));
         }
         let (codes, ends) = if !self.ends.is_empty() {
             (self.run_codes, Some(self.ends))
         } else {
             (self.packed_codes(), None)
         };
-        Plan::Direct(DictionaryColumn {
+        let column = DictionaryColumn {
             dictionary: self.dictionary,
             codes: Buffer::from(codes),
             ends: ends.map(Buffer::from),
-        })
+        };
+        // For borderline sizes include the actual Vortex header and padding.
+        // Serialization references the same buffers as the array.
+        if views + indices > limit.saturating_sub(16 << 20) {
+            let array = column.array(&mut session.create_execution_ctx())?;
+            let buffers = array.serialize_with_fallback(
+                &ArrayContext::empty(),
+                session,
+                &SerializeOptions {
+                    offset: 0,
+                    include_padding: true,
+                },
+            )?;
+            if buffers.iter().map(|b| b.len() as u64).sum::<u64>() > limit {
+                return Ok(Plan::Arrow("dictionary segment too large"));
+            }
+        }
+        Ok(Plan::Direct(column))
     }
 }
 
@@ -240,7 +254,7 @@ impl DictionaryColumn {
     }
 }
 
-pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
+pub fn plan(group: &dyn RowGroupReader, i: usize, session: &VortexSession) -> Result<Plan> {
     let meta = group.metadata();
     let chunk = meta.column(i);
     let col = chunk.column_descr();
@@ -285,12 +299,34 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
         }
     }
     ensure!(count == meta.num_rows(), "page row count mismatch");
-    Ok(indices.finish())
+    indices.finish_at_limit(session, u64::from(u32::MAX))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vortex::VortexSessionDefault;
+
+    impl DictionaryPages {
+        fn finish(self) -> Plan {
+            self.finish_at_limit(&VortexSession::default(), u64::from(u32::MAX))
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn compact_runs_fit_even_without_the_estimated_headroom() {
+        let mut pages = DictionaryPages::default();
+        pages.dictionary(b"\x01\0\0\0a", 1).unwrap();
+        pages.page(&[0, 0x80, 0x80, 1], 8192).unwrap();
+        // 8 KiB fits a single run, but cannot hold 8192 expanded strings.
+        assert!(matches!(
+            pages
+                .finish_at_limit(&VortexSession::default(), 8192)
+                .unwrap(),
+            Plan::Direct(_)
+        ));
+    }
 
     #[test]
     fn short_zero_width_page_does_not_expand() {
@@ -323,7 +359,12 @@ mod tests {
         pages.dictionary(b"\x01\0\0\0a\x01\0\0\0b", 2).unwrap();
         pages.page(&[1, 3, 0x55], 8).unwrap();
         // The views and the codes each occupy 32 bytes.
-        assert!(matches!(pages.finish_with_limit(63), Plan::Arrow(_)));
+        assert!(matches!(
+            pages
+                .finish_at_limit(&VortexSession::default(), 63)
+                .unwrap(),
+            Plan::Arrow(_)
+        ));
     }
 
     #[test]
