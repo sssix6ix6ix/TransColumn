@@ -15,6 +15,7 @@ pub enum Plan {
 #[derive(Default)]
 struct Runs {
     dictionary: Vec<String>,
+    saw_rle: bool,
     fallback: Option<&'static str>,
     // Store only explicit literals until the entire chunk has been validated.
     dense: Option<Vec<u32>>,
@@ -191,6 +192,7 @@ impl Runs {
                 (code as usize) < self.dictionary.len() && u64::from(code) < (1u64 << width),
                 "invalid dictionary code"
             );
+            self.saw_rle = true;
             position += length;
             if let Some(literals) = &mut self.dense {
                 check_buffer_size::<u32>(position)?;
@@ -294,7 +296,7 @@ fn finish(mut runs: Runs, pack: bool, limit: u64) -> Result<Plan> {
     );
     let dict = if runs.dense.is_some() {
         let codes = runs.expand()?;
-        Dictionary::literals(runs.dictionary, codes, pack)?
+        Dictionary::literals(runs.dictionary, codes, pack, runs.saw_rle)?
     } else {
         Dictionary::runs(runs.dictionary, runs.ends, runs.codes)
     };
@@ -406,6 +408,44 @@ mod tests {
         assert_eq!(pages.ends.capacity(), 0);
         assert!(pages.page(&[2, 3, 2, 0], 8).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn interleaves_runs_and_packed_codes_across_pages() {
+        let mut pages = Runs {
+            dictionary: vec!["a".into(), "b".into(), "c".into()],
+            ..Default::default()
+        };
+        pages.page(&[1, 4, 1], 2).unwrap();
+        pages.page(&[1, 3, 0b0101_0101, 6, 0, 3, 0xfe], 13).unwrap();
+        pages.page(&[2, 4, 2, 3, 0b11_01_00_10, 0xff], 5).unwrap();
+        assert!(pages.saw_rle);
+        assert_eq!(
+            &pages.expand().unwrap(),
+            &[1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 2, 2, 2, 0, 1]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_dictionary_pages() {
+        for (page, rows, reason) in [
+            (&[2, 4, 1, 3, 0][..], 3, "short bit-packed block"),
+            (&[2, 4, 1, 3, 2, 0], 3, "invalid packed dictionary code"),
+            (&[2, 3, 0, 0, 16, 3], 16, "invalid dictionary code"),
+            (&[1, 3, 0, 4, 1], 9, "invalid run length"),
+            (&[1, 4, 0, 3, 0], 11, "short page"),
+            (&[1, 4, 0, 3, 0, 2, 1], 5, "invalid run length"),
+            (&[2, 3, 0], 1, "short bit-packed block"),
+            (&[2, 3, 2, 0], 8, "invalid packed dictionary code"),
+            (&[2, 3, 0, 0], 9, "short page"),
+            (&[2, 5, 0, 0, 0, 0], 8, "invalid packed length"),
+        ] {
+            let mut pages = Runs {
+                dictionary: vec!["one".into(), "two".into()],
+                ..Default::default()
+            };
+            assert_eq!(pages.page(page, rows).unwrap_err().to_string(), reason);
+        }
     }
 
     #[test]

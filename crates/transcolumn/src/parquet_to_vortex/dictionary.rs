@@ -26,6 +26,7 @@ pub struct Dictionary {
     values: Vec<String>,
     codes: Buffer<u32>,
     layout: Layout,
+    mixed: bool,
 }
 
 impl Dictionary {
@@ -34,10 +35,11 @@ impl Dictionary {
             values,
             codes: codes.into(),
             layout: Layout::RunEnd(ends.into()),
+            mixed: false,
         }
     }
 
-    pub fn literals(values: Vec<String>, codes: Vec<u32>, pack: bool) -> Result<Self> {
+    pub fn literals(values: Vec<String>, codes: Vec<u32>, pack: bool, mixed: bool) -> Result<Self> {
         let max = codes.iter().copied().max().context("empty packed column")?;
         let width = (u32::BITS - max.leading_zeros()).max(1) as u8;
         let layout = if pack {
@@ -49,15 +51,20 @@ impl Dictionary {
             values,
             codes: codes.into(),
             layout,
+            mixed,
         })
     }
 
     pub fn description(&self) -> String {
-        match &self.layout {
+        let mut description = match &self.layout {
             Layout::RunEnd(ends) => format!("RunEnd {}", ends.len()),
             Layout::BitPacked(width) => format!("BitPacked {width}"),
             Layout::U32 => "Dict u32".to_string(),
+        };
+        if self.mixed {
+            description.push_str(" mixed RLE/bit-packed");
         }
+        description
     }
 
     pub fn array(&self, ctx: &mut ExecutionCtx) -> Result<ArrayRef> {
@@ -166,6 +173,7 @@ mod tests {
         let dict = Dictionary::literals(
             vec!["a".into(), "b".into()],
             vec![0, 1, 0, 1, 0, 1, 0, 1],
+            false,
             false,
         )?;
         let array = dict.array(&mut session.create_execution_ctx())?;

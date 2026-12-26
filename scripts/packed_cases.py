@@ -49,6 +49,7 @@ def packed_cases(binary, root, check):
 
     plain = [f"{i} country Dict u32" for i in range(len(groups))]
     for flags, paths in [([], decisions), (["--u32"], plain)]:
+        paths[-1] += " mixed RLE/bit-packed"
         lines = subprocess.check_output([binary, source, output, *flags], text=True).splitlines()
         if lines[:-1] != paths:
             raise ValueError(f"expected {paths}, got {lines}")

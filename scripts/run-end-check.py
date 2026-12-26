@@ -343,7 +343,10 @@ def benchmark(binary, root, runs):
             for i in range(runs + 1):
                 for mode in list(samples)[::(-1 if i % 2 else 1)]:
                     decisions, elapsed = convert(binary, source, output, mode == "arrow")
-                    if mode == "auto" and sum("BitPacked" in d for d in decisions) != packed:
+                    if mode == "auto" and decisions != [
+                        f"{g} country BitPacked 1 mixed RLE/bit-packed" if g < packed
+                        else f"{g} country RunEnd {n // length}" for g in range(4)
+                    ]:
                         raise ValueError(decisions)
                     check(output, expected)
                     if i:
@@ -351,6 +354,7 @@ def benchmark(binary, root, runs):
                     output.unlink()
             medians = {k: statistics.median(v) for k, v in samples.items()}
             print(json.dumps(dict(rows=n*4, run_length=length, packed_share=packed/4,
+                                  mixed_share=packed/4, fallback_share=0,
                                   seconds=samples, median=medians,
                                   speedup=medians["arrow"]/medians["auto"])), flush=True)
 
@@ -383,8 +387,8 @@ def packed_benchmark(binary, baseline, root, runs):
     if not expected.equals(table):
         raise ValueError("benchmark input changed")
     modes = [
-        ("packed", [binary, source, output], "BitPacked 1"),
-        ("u32", [binary, source, output, "--u32"], "Dict u32"),
+        ("packed", [binary, source, output], "BitPacked 1 mixed RLE/bit-packed"),
+        ("u32", [binary, source, output, "--u32"], "Dict u32 mixed RLE/bit-packed"),
         ("baseline", [baseline, source, output], "Arrow bit-packed"),
         ("stock", [binary, source, output, "--stock"], "Arrow forced"),
     ]
