@@ -15,21 +15,25 @@ pub(super) struct Writer {
 impl Writer {
     pub(super) fn parse(created_by: Option<&str>) -> Self {
         let name = created_by.unwrap_or_default();
-        let name = name
+        // Arrow splits at the literal version marker first. Without one,
+        // even a trailing "(build ...)" is part of the application name.
+        let (app, version) = name.split_once(" version ").unwrap_or((name, ""));
+        let mr = app.trim_ascii() == "parquet-mr";
+        let cpp = app.trim_ascii() == "parquet-cpp";
+        let number = arrow_version(version);
+        let legacy_binary_stats = mr && number < (1, 8, 0);
+        let java_version = version
             .strip_suffix(')')
             .and_then(|s| s.split_once(" (build "))
             .filter(|(_, build)| !build.contains(')'))
-            .map_or(name, |(prefix, _)| prefix);
-        let (app, version) = name.split_once(" version ").unwrap_or((name, ""));
-        let mr = app.trim() == "parquet-mr";
-        let cpp = app.trim() == "parquet-cpp";
-        let number = arrow_version(version);
-        let legacy_binary_stats = mr && number < (1, 8, 0);
+            .map_or(version, |(prefix, _)| prefix);
         let modern_java = !app.trim().is_empty()
-            && !version.is_empty()
-            && !name.contains(['(', ')', '\n', '\r'])
+            && !java_version.is_empty()
+            && !app.contains(['(', ')', '\n', '\r'])
+            && !java_version.contains(['(', ')', '\n', '\r'])
             && if mr {
-                !legacy_binary_stats && version == format!("{}.{}.{}", number.0, number.1, number.2)
+                !legacy_binary_stats
+                    && java_version == format!("{}.{}.{}", number.0, number.1, number.2)
             } else {
                 !app.starts_with("parquet-mr")
             };

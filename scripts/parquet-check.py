@@ -81,17 +81,23 @@ def interoperability(root):
         print(writer, "OK", len(sizes), "groups,", len(parts), "parts", flush=True)
 
 
-def set_cpp_writer(path, version):
-    # Keep the Thrift string length unchanged when simulating the old writer.
+def set_cpp_writer(path, name):
+    # These short tags have a one-byte Thrift length. Update the footer length
+    # too, so no padding changes the writer name that the reader sees.
     original = pq.read_metadata(path).created_by.encode()
-    tag = f"parquet-cpp version {version}".encode().ljust(len(original))
+    tag = f"parquet-cpp {name}".encode()
     data = path.read_bytes()
-    if data.count(original) != 1 or len(original) != len(tag):
+    length = int.from_bytes(data[-8:-4], "little")
+    footer = data[-8-length:-8]
+    if max(len(original), len(tag)) >= 128 or footer.count(original) != 1:
         raise ValueError("unexpected fixture writer tag")
-    path.write_bytes(data.replace(original, tag))
+    footer = footer.replace(bytes([len(original)]) + original, bytes([len(tag)]) + tag)
+    path.write_bytes(data[:-8-length] + footer + len(footer).to_bytes(4, "little") + b"PAR1")
+    if pq.read_metadata(path).created_by.encode() != tag:
+        raise ValueError("fixture writer tag did not change")
 
 
-def check_legacy_writer(root, version=None):
+def check_legacy_writer(root, version=None, legacy="version 1.5.1"):
     directory = root / "writer-versions"
     directory.mkdir(parents=True)
     old, new = directory / "a.parquet", directory / "b.parquet"
@@ -101,7 +107,7 @@ def check_legacy_writer(root, version=None):
     for path, page_version in [(old, "1.0"), (new, "2.0")]:
         pq.write_table(table, path, compression="snappy", store_schema=False,
                        data_page_version=page_version, use_dictionary=version is None)
-    set_cpp_writer(old, "1.5.1")
+    set_cpp_writer(old, legacy)
     if version is not None:
         set_cpp_writer(new, version)
     for path in (old, new):
@@ -171,8 +177,10 @@ if __name__ == "__main__":
         parser.error("expected positive rows and nonnegative runs")
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
-        for version in [None, "2", "2.0", "2.0.0", "2.0.0.1"]:
+        for version in [None, "version 2", "version 2.0", "version 2.0.0", "version 2.0.0.1",
+                        "(build abc)"]:
             check_legacy_writer(Path(tmp) / str(version), version)
+        check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
         if args.runs:
             benchmark(Path(tmp), args.runs, args.rows)
