@@ -592,14 +592,14 @@ fn flat_column_value_counts_must_match_the_group() -> Result<()> {
 }
 
 #[test]
-fn v1_index_cannot_point_to_rows_outside_the_group() -> Result<()> {
+fn v1_index_must_point_to_the_actual_first_row_of_each_page() -> Result<()> {
     use polars_parquet_format::{
         OffsetIndex,
         thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
     };
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("input.parquet");
-    for row in [0, 24] {
+    for row in [0, 7, 24] {
         fixture(&input, false, false, 1, "id")?;
         edit_footer(&input, |bytes, meta| {
             let col = &meta.row_groups[0].columns[0];
@@ -616,6 +616,22 @@ fn v1_index_cannot_point_to_rows_outside_the_group() -> Result<()> {
             Ok(())
         })?;
         reject_invalid_chunks(&input)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn large_files_have_consistent_row_group_ordinals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    let output = dir.path().join("converted");
+    let count = i16::MAX as usize + 2;
+    write_int_groups(&input, &vec![&[][..]; count], None)?;
+    convert(&input, &output, Compression::Zstd)?;
+    let reader = SerializedFileReader::new(File::open(output)?)?;
+    assert_eq!(reader.num_row_groups(), count);
+    for (i, group) in reader.metadata().row_groups().iter().enumerate() {
+        assert_eq!(group.ordinal(), Some(i as i32));
     }
     Ok(())
 }

@@ -141,6 +141,7 @@ impl<R: Read> Read for HeaderReader<'_, R> {
 struct Counts {
     values: i64,
     rows: Option<i64>,
+    one_value_per_row: bool,
     pages: usize,
     dictionary: bool,
 }
@@ -199,14 +200,16 @@ impl Counts {
     }
 
     fn add_data_page(&mut self, header: &PageHeader) -> Result<()> {
-        let count = match header.type_ {
+        let (count, page_rows) = match header.type_ {
             PageType::DATA_PAGE => {
-                self.rows = None; // V1 has no row count.
-                header
+                let values = header
                     .data_page_header
                     .as_ref()
                     .context("missing V1 header")?
-                    .num_values
+                    .num_values;
+                // V1 counts NULLs too. Only repeated values can make the
+                // number of rows unknowable without decoding levels.
+                (values, self.one_value_per_row.then_some(values))
             }
             PageType::DATA_PAGE_V2 => {
                 let v2 = header
@@ -218,16 +221,18 @@ impl Counts {
                         && (0..=v2.num_values).contains(&v2.num_rows),
                     "invalid V2 counts"
                 );
-                if let Some(rows) = &mut self.rows {
-                    *rows = rows
-                        .checked_add(v2.num_rows.into())
-                        .context("page row count overflow")?;
-                }
-                v2.num_values
+                (v2.num_values, Some(v2.num_rows))
             }
             _ => bail!("unsupported page type {:?}", header.type_),
         };
         ensure!(count >= 0, "negative page value count");
+        self.rows = match (self.rows, page_rows) {
+            (Some(rows), Some(n)) => Some(
+                rows.checked_add(n.into())
+                    .context("page row count overflow")?,
+            ),
+            _ => None,
+        };
         self.values = self
             .values
             .checked_add(count.into())
@@ -252,6 +257,7 @@ pub(super) fn transfer(
     let mut source = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
     let mut counts = Counts {
         rows: Some(0),
+        one_value_per_row: meta.num_values == rows,
         ..Default::default()
     };
     let mut raw_size = 0i64;

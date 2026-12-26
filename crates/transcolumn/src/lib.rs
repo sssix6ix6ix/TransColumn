@@ -149,6 +149,12 @@ impl Part {
         if self.footer.num_rows != self.source_rows {
             metadata::check_row_count_change(self.footer.key_value_metadata.as_deref())?;
         }
+        // Arrow can reconstruct missing ordinals only if the entire file omits them.
+        let groups = &mut self.footer.row_groups;
+        let ordinals_fit = groups.len() <= i16::MAX as usize + 1;
+        for (i, group) in groups.iter_mut().enumerate() {
+            group.ordinal = ordinals_fit.then_some(i as i16);
+        }
         layout::finish_indexes(
             &mut self.indexes,
             self.file.as_file_mut(),
@@ -189,7 +195,6 @@ impl Part {
             &mut group,
             compression,
         )?;
-        group.ordinal = i16::try_from(self.footer.row_groups.len()).ok();
         self.bytes += group.total_compressed_size.context("missing group size")? as u64;
         self.footer.num_rows = self
             .footer
