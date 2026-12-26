@@ -3,7 +3,7 @@ use std::{path::PathBuf, process::ExitCode};
 use transcolumn::Compression;
 
 #[derive(Parser)]
-#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet files while preserving page encodings")]
+#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet and Arrow IPC files")]
 struct Cli {
     /// Report operation time in seconds, excluding startup and argument parsing.
     #[arg(long, global = true)]
@@ -21,6 +21,10 @@ enum Command {
         #[arg(long, value_enum, ignore_case = true)]
         compression: Codec,
     },
+    /// Encode Arrow IPC file batches as Parquet row groups.
+    IpcToParquet { input: PathBuf, output: PathBuf },
+    /// Decode flat Parquet row groups into an Arrow IPC file.
+    ParquetToIpc { input: PathBuf, output: PathBuf },
     /// Copy row groups into one file in argument order.
     Merge {
         #[arg(required = true)]
@@ -103,6 +107,8 @@ fn main() -> ExitCode {
             output,
             compression,
         } => transcolumn::convert(input, output, compression.into()),
+        Command::IpcToParquet { input, output } => transcolumn::ipc_to_parquet(input, output),
+        Command::ParquetToIpc { input, output } => transcolumn::parquet_to_ipc(input, output),
         Command::Merge { inputs, output } => transcolumn::merge(&inputs, output),
         Command::Compact {
             input,

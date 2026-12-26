@@ -26,8 +26,10 @@ tempfile = "3"
 # Publish a complete compacted directory atomically without overwriting it.
 renamore = "0.3.2"
 
-# Decode projected columns, including logical UUIDs without embedded Arrow schemas.
+# Decode projected columns for Vortex and read/write Parquet record batches for IPC.
 parquet = { optional = true, version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
+# Read Arrow IPC files (including compressed batches) and write the file footer.
+arrow-ipc = { optional = true, version = "60.3", features = ["lz4", "zstd"] }
 # Compress Arrow columns and persist mixed physical arrays.
 vortex = { optional = true, version = "=0.99.0", default-features = false, features = ["files", "smol"] }
 # Compare the recovered run ends and dictionary codes with Arrow arrays.
@@ -36,6 +38,7 @@ arrow-array = { optional = true, version = "60.3" }
 arrow-schema = { optional = true, version = "60.3" }
 
 [features]
+ipc = ["dep:arrow-ipc", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 
 [dev-dependencies]
