@@ -1,6 +1,7 @@
-//! Physical Parquet transformations without decoding column values.
+//! Physical Parquet transformations and experimental run-end planning.
 
 mod parquet;
+pub mod run_end;
 
 pub use parquet::{Compression, compact, convert, merge, read_parquet_footer_for_arrow};
 

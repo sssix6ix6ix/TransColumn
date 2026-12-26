@@ -1,4 +1,4 @@
-use crate::dictionary::Dictionary;
+//! Plan flat Parquet row groups independently, retaining validated dictionary data.
 use anyhow::{Context, Result, bail, ensure};
 use parquet::{
     basic::{ConvertedType, Encoding},
@@ -7,13 +7,88 @@ use parquet::{
 };
 use std::io::Read;
 
-pub enum Plan {
-    Direct(Dictionary),
+/// How to handle columns that cannot be represented by pure runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Policy {
+    /// Validate literal indices but leave decoding the column to Arrow.
+    #[default]
+    RunEndOrArrow,
+    /// Retain dense indices for consumers that can write a dictionary directly.
+    PreserveDictionary,
+    /// Bypass page inspection and project every column through Arrow.
+    ForceArrow,
+}
+
+/// Strategy and validated data for one column in one row group.
+#[derive(Debug)]
+pub enum ColumnPlan {
+    /// Exclusive row ends and one dictionary index per run.
+    RunEnd {
+        values: Vec<String>,
+        ends: Vec<u64>,
+        codes: Vec<u32>,
+    },
+    /// One dictionary index per row, only with [`Policy::PreserveDictionary`].
+    Dictionary {
+        values: Vec<String>,
+        codes: Vec<u32>,
+    },
+    /// Read this column through Arrow for the given reason.
     Arrow(&'static str),
+}
+
+impl ColumnPlan {
+    /// Explain the selected strategy without inspecting the pages again.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::RunEnd { .. } => "pure RLE",
+            Self::Dictionary { .. } => "bit-packed indices",
+            Self::Arrow(reason) => reason,
+        }
+    }
+}
+
+/// Column plans in schema order for one flat row group.
+#[derive(Debug)]
+pub struct RowGroupPlan {
+    pub columns: Vec<ColumnPlan>,
+}
+
+impl RowGroupPlan {
+    /// Root column indices for the Arrow projection, in schema order.
+    pub fn arrow_columns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, plan)| matches!(plan, ColumnPlan::Arrow(_)).then_some(i))
+    }
+}
+
+/// Inspect a nonempty flat row group. Invalid dictionary indices in inspected
+/// pages are errors even after another block has required Arrow fallback.
+pub fn plan_group(group: &dyn RowGroupReader, policy: Policy) -> Result<RowGroupPlan> {
+    let meta = group.metadata();
+    ensure!(
+        meta.num_rows() > 0 && meta.num_columns() > 0,
+        "empty row group"
+    );
+    ensure!(
+        meta.schema_descr()
+            .columns()
+            .iter()
+            .all(|col| { col.path().parts().len() == 1 && col.max_rep_level() == 0 }),
+        "expected flat schema"
+    );
+    let columns = (0..meta.num_columns())
+        .map(|i| plan_column(group, i, policy).with_context(|| format!("column {i}")))
+        .collect::<Result<_>>()?;
+    Ok(RowGroupPlan { columns })
 }
 
 #[derive(Default)]
 struct Runs {
+    arrow_on_literals: bool,
+    fallback: Option<&'static str>,
     dictionary: Vec<String>,
     dense: Option<Vec<u32>>,
     ends: Vec<u64>,
@@ -67,10 +142,18 @@ impl Runs {
 
     fn literals(&mut self, position: u64, width: u8, data: &[u8], used: usize) -> Result<()> {
         let dictionary_len = self.dictionary.len();
-        let codes = self.dense_codes(position)?;
-        codes.try_reserve(used)?;
-        // Parquet literals are LSB-first. Repack the validated numbers
-        // with Vortex's encoder, which transposes 1024-element blocks.
+        if self.arrow_on_literals {
+            self.fallback.get_or_insert("bit-packed indices");
+        }
+        let mut output = if self.fallback.is_none() {
+            let codes = self.dense_codes(position)?;
+            codes.try_reserve(used)?;
+            Some(codes)
+        } else {
+            None
+        };
+        // Parquet literals are LSB-first. Validate even when Arrow will
+        // decode this column and we don't need to retain the indices.
         let mut bits = 0u64;
         let mut available = 0;
         let mut input = data.iter();
@@ -84,7 +167,9 @@ impl Runs {
                 (id as usize) < dictionary_len,
                 "invalid packed dictionary code"
             );
-            codes.push(id);
+            if let Some(codes) = &mut output {
+                codes.push(id);
+            }
             bits >>= width;
             available -= width;
         }
@@ -128,6 +213,9 @@ impl Runs {
                 "invalid dictionary code"
             );
             position += length;
+            if self.fallback.is_some() {
+                continue;
+            }
             if let Some(codes) = &mut self.dense {
                 codes.try_reserve(length as usize)?;
                 codes.resize(usize::try_from(position)?, code);
@@ -142,25 +230,30 @@ impl Runs {
     }
 }
 
-pub fn plan(group: &dyn RowGroupReader, i: usize, pack: bool) -> Result<Plan> {
+fn plan_column(group: &dyn RowGroupReader, i: usize, policy: Policy) -> Result<ColumnPlan> {
+    if policy == Policy::ForceArrow {
+        return Ok(ColumnPlan::Arrow("forced"));
+    }
     let meta = group.metadata();
     let chunk = meta.column(i);
     let col = chunk.column_descr();
     if col.max_def_level() != 0 {
-        return Ok(Plan::Arrow("nullable"));
+        return Ok(ColumnPlan::Arrow("nullable"));
     }
     if col.converted_type() != ConvertedType::UTF8 {
-        return Ok(Plan::Arrow("non-UTF8"));
+        return Ok(ColumnPlan::Arrow("non-UTF8"));
     }
     if !chunk
         .encodings()
         .any(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY))
     {
-        return Ok(Plan::Arrow("no dictionary"));
+        return Ok(ColumnPlan::Arrow("no dictionary"));
     }
-    let mut runs = Runs::default();
+    let mut runs = Runs {
+        arrow_on_literals: policy == Policy::RunEndOrArrow,
+        ..Default::default()
+    };
     let mut pages = group.get_column_page_reader(i)?;
-    let mut fallback = None;
     let mut count = 0i64;
     while let Some(page) = pages.get_next_page()? {
         if let Page::DictionaryPage {
@@ -185,17 +278,22 @@ pub fn plan(group: &dyn RowGroupReader, i: usize, pack: bool) -> Result<Plan> {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 runs.page(page.buffer(), page.num_values())?;
             }
-            Encoding::PLAIN => fallback = Some("PLAIN"),
-            _ => fallback = Some("other encoding"),
+            Encoding::PLAIN => runs.fallback = Some("PLAIN"),
+            _ => runs.fallback = Some("other encoding"),
         }
     }
     ensure!(count == meta.num_rows(), "page row count mismatch");
-    Ok(match fallback {
-        Some(reason) => Plan::Arrow(reason),
-        None => Plan::Direct(match runs.dense {
-            Some(codes) => Dictionary::literals(runs.dictionary, codes, pack)?,
-            None => Dictionary::runs(runs.dictionary, runs.ends, runs.codes),
-        }),
+    if let Some(reason) = runs.fallback {
+        return Ok(ColumnPlan::Arrow(reason));
+    }
+    let values = runs.dictionary;
+    Ok(match runs.dense {
+        Some(codes) => ColumnPlan::Dictionary { values, codes },
+        None => ColumnPlan::RunEnd {
+            values,
+            ends: runs.ends,
+            codes: runs.codes,
+        },
     })
 }
 

@@ -1,8 +1,8 @@
 //! Experimental per-column Parquet to Vortex conversion for flat schemas.
 mod dictionary;
-mod runs;
 use anyhow::{Context, Result, ensure};
 use arrow_schema::DataType;
+use dictionary::Dictionary;
 use parquet::{
     arrow::{
         ProjectionMask,
@@ -15,8 +15,8 @@ use parquet::{
         serialized_reader::SerializedRowGroupReader,
     },
 };
-use runs::{Plan, plan};
 use std::{fs::File, io::Write, sync::Arc, time::Instant};
+use transcolumn::run_end::{ColumnPlan, Policy, plan_group};
 use vortex::{
     VortexSessionDefault,
     array::{
@@ -114,14 +114,19 @@ enum Mode {
     Stock,
 }
 
-fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> Result<()> {
+enum OutputColumn {
+    Direct(Dictionary),
+    Arrow(&'static str),
+}
+
+fn verify(restored: ArrayRef, plans: &[Vec<OutputColumn>], session: &VortexSession) -> Result<()> {
     let mut ctx = session.create_execution_ctx();
     let mut groups = restored.to_array_iterator();
     for columns in plans {
         let group = groups.next().context("missing group")??;
         let fields = group.as_opt::<Struct>().context("missing struct")?;
         for (i, p) in columns.iter().enumerate() {
-            if let Plan::Direct(dict) = p {
+            if let OutputColumn::Direct(dict) = p {
                 dict.verify(fields.unmasked_field(i), &mut ctx)?;
             }
         }
@@ -212,7 +217,7 @@ fn convert_group(
     session: &VortexSession,
     g: usize,
     mode: Mode,
-) -> Result<(ArrayRef, Vec<Plan>)> {
+) -> Result<(ArrayRef, Vec<OutputColumn>)> {
     let schema = metadata.schema();
     let mut ctx = session.create_execution_ctx();
     let file = metadata.metadata();
@@ -224,26 +229,32 @@ fn convert_group(
         Arc::clone(props),
     )?;
     let rows = usize::try_from(meta.num_rows())?;
-    let mut decisions = vec![];
-    let mut projected = vec![];
-    for i in 0..meta.num_columns() {
-        let choice = if matches!(mode, Mode::Arrow | Mode::Stock) {
-            Plan::Arrow("forced")
-        } else {
-            plan(&group, i, mode != Mode::U32)?
-        };
-        if matches!(choice, Plan::Arrow(_)) {
-            projected.push(i)
-        }
-        decisions.push(choice);
-    }
+    let policy = match mode {
+        Mode::Arrow | Mode::Stock => Policy::ForceArrow,
+        Mode::Auto | Mode::U32 => Policy::PreserveDictionary,
+    };
+    let plan = plan_group(&group, policy)?;
+    let projected: Vec<_> = plan.arrow_columns().collect();
     let mut decoded = fallback(source, metadata, session, g, &projected, rows)?.into_iter();
     let mut fields = vec![];
-    for (i, p) in decisions.iter().enumerate() {
-        let array = match p {
-            Plan::Direct(dict) => dict.array(&mut ctx)?,
-            Plan::Arrow(_) => decoded.next().context("missing Arrow column")?,
+    let mut decisions = vec![];
+    for (i, column) in plan.columns.into_iter().enumerate() {
+        let output = match column {
+            ColumnPlan::RunEnd {
+                values,
+                ends,
+                codes,
+            } => OutputColumn::Direct(Dictionary::runs(values, ends, codes)),
+            ColumnPlan::Dictionary { values, codes } => {
+                OutputColumn::Direct(Dictionary::literals(values, codes, mode != Mode::U32)?)
+            }
+            ColumnPlan::Arrow(reason) => OutputColumn::Arrow(reason),
         };
+        let array = match &output {
+            OutputColumn::Direct(dict) => dict.array(&mut ctx)?,
+            OutputColumn::Arrow(_) => decoded.next().context("missing Arrow column")?,
+        };
+        decisions.push(output);
         ensure!(array.len() == rows, "column length mismatch");
         fields.push((schema.field(i).name().as_str(), array));
     }
@@ -318,8 +329,8 @@ fn main() -> Result<()> {
     for (g, group) in plans.iter().enumerate() {
         for (i, p) in group.iter().enumerate() {
             let reason = match p {
-                Plan::Direct(dict) => dict.description(),
-                Plan::Arrow(reason) => format!("Arrow {reason}"),
+                OutputColumn::Direct(dict) => dict.description(),
+                OutputColumn::Arrow(reason) => format!("Arrow {reason}"),
             };
             println!("{g} {} {reason}", schema.field(i).name());
         }
