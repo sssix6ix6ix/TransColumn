@@ -529,7 +529,6 @@ fn snappy_v2_page_with_only_nulls_can_have_no_value_bytes() -> Result<()> {
 fn indexed_page_extending_past_the_chunk_is_never_copied() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("input.parquet");
-    let output = dir.path().join("out");
     write_int_groups(&input, &[&[42]], None)?;
     edit_footer(&input, |_, meta| {
         let col = &mut meta.row_groups[0].columns[0];
@@ -538,11 +537,122 @@ fn indexed_page_extending_past_the_chunk_is_never_copied() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(rows(&input)?[0].get_int(0)?, 42);
-    assert!(merge(&[&input], &output).is_err());
+    reject_invalid_chunks(&input)
+}
+
+fn reject_invalid_chunks(input: &Path) -> Result<()> {
+    let dir = input.parent().unwrap();
+    let output = dir.join("out");
+    assert!(merge(&[input], &output).is_err());
     assert!(!output.exists());
-    assert!(convert(&input, &output, Compression::Snappy).is_err());
+    for codec in [Compression::Snappy, Compression::Zstd] {
+        assert!(convert(input, &output, codec).is_err());
+        assert!(!output.exists());
+    }
+    assert!(compact(dir, &output, 1).is_err());
     assert!(!output.exists());
-    assert!(compact(dir.path(), &output, 1).is_err());
-    assert!(!output.exists());
+    Ok(())
+}
+
+#[test]
+fn unindexed_chunks_must_contain_whole_pages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.parquet");
+    for cut_header in [true, false] {
+        write_int_groups(&input, &[&[42]], None)?;
+        edit_footer(&input, |_, meta| {
+            let col = &mut meta.row_groups[0].columns[0];
+            col.column_index_offset = None;
+            col.column_index_length = None;
+            col.offset_index_offset = None;
+            col.offset_index_length = None;
+            let len = &mut col.meta_data.as_mut().unwrap().total_compressed_size;
+            *len = if cut_header { 1 } else { *len - 1 };
+            Ok(())
+        })?;
+        reject_invalid_chunks(&input)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn flat_column_value_counts_must_match_the_group() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.parquet");
+    for (values, rows) in [(&[42][..], 2), (&[], 1), (&[42, 43][..], 1)] {
+        write_int_groups(&input, &[values], None)?;
+        edit_footer(&input, |_, meta| {
+            meta.num_rows = rows;
+            meta.row_groups[0].num_rows = rows;
+            Ok(())
+        })?;
+        reject_invalid_chunks(&input)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn v1_index_must_point_to_the_actual_first_row_of_each_page() -> Result<()> {
+    use polars_parquet_format::{
+        OffsetIndex,
+        thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
+    };
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.parquet");
+    for row in [0, 7, 24] {
+        fixture(&input, false, false, 1, "id")?;
+        edit_footer(&input, |bytes, meta| {
+            let col = &meta.row_groups[0].columns[0];
+            let start = col.offset_index_offset.unwrap() as usize;
+            let end = start + col.offset_index_length.unwrap() as usize;
+            let mut index = OffsetIndex::read_from_in_protocol(&mut TCompactInputProtocol::new(
+                &bytes[start..end],
+                1 << 20,
+            ))?;
+            index.page_locations[1].first_row_index = row;
+            let mut buf = Vec::new();
+            index.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut buf))?;
+            bytes[start..end].copy_from_slice(&buf);
+            Ok(())
+        })?;
+        reject_invalid_chunks(&input)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn large_files_have_consistent_row_group_ordinals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    let output = dir.path().join("converted");
+    let count = i16::MAX as usize + 2;
+    write_int_groups(&input, &vec![&[][..]; count], None)?;
+    convert(&input, &output, Compression::Zstd)?;
+    let reader = SerializedFileReader::new(File::open(output)?)?;
+    assert_eq!(reader.num_row_groups(), count);
+    for (i, group) in reader.metadata().row_groups().iter().enumerate() {
+        assert_eq!(group.ordinal(), Some(i as i32));
+    }
+    Ok(())
+}
+
+#[test]
+fn auxiliary_lengths_must_cover_the_whole_index_or_bloom_filter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.parquet");
+    for (filter, change) in [(true, -16), (true, 1), (false, -1), (false, 1)] {
+        fixture(&input, true, true, 0, "id")?;
+        edit_footer(&input, |_, meta| {
+            let col = &mut meta.row_groups[0].columns[0];
+            let length = if filter {
+                &mut col.meta_data.as_mut().unwrap().bloom_filter_length
+            } else {
+                &mut col.column_index_length
+            };
+            *length.as_mut().unwrap() += change;
+            Ok(())
+        })?;
+        reject_invalid_chunks(&input)?;
+    }
     Ok(())
 }

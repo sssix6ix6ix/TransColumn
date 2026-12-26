@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use polars_parquet_format::{CompressionCodec, ConvertedType, Encoding, PageType, Type};
+use polars_parquet_format::{CompressionCodec, ConvertedType, Encoding, Type};
 
 use crate::format::{ColumnMetaData, FileMetaData, LogicalType, RowGroup, SchemaElement};
 
@@ -15,33 +15,25 @@ pub(super) struct Writer {
 impl Writer {
     pub(super) fn parse(created_by: Option<&str>) -> Self {
         let name = created_by.unwrap_or_default();
-        let name = name
+        // Arrow splits at the literal version marker first. Without one,
+        // even a trailing "(build ...)" is part of the application name.
+        let (app, version) = name.split_once(" version ").unwrap_or((name, ""));
+        let mr = app.trim_ascii() == "parquet-mr";
+        let cpp = app.trim_ascii() == "parquet-cpp";
+        let number = arrow_version(version);
+        let legacy_binary_stats = mr && number < (1, 8, 0);
+        let java_version = version
             .strip_suffix(')')
             .and_then(|s| s.split_once(" (build "))
             .filter(|(_, build)| !build.contains(')'))
-            .map_or(name, |(prefix, _)| prefix);
-        let (app, version) = name.split_once(" version ").unwrap_or((name, ""));
-        let mr = app.trim() == "parquet-mr";
-        let cpp = app.trim() == "parquet-cpp";
-        let numeric = version
-            .trim_start()
-            .split(|c: char| !c.is_ascii_digit() && c != '.')
-            .next()
-            .unwrap_or_default();
-        let mut parts = numeric.split('.').map(str::parse::<i32>);
-        let parsed = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => {
-                Some((major, minor, patch))
-            }
-            _ => None,
-        };
-        let number = parsed.unwrap_or_default();
-        let legacy_binary_stats = mr && number < (1, 8, 0);
+            .map_or(version, |(prefix, _)| prefix);
         let modern_java = !app.trim().is_empty()
-            && !version.is_empty()
-            && !name.contains(['(', ')', '\n', '\r'])
+            && !java_version.is_empty()
+            && !app.contains(['(', ')', '\n', '\r'])
+            && !java_version.contains(['(', ')', '\n', '\r'])
             && if mr {
-                !legacy_binary_stats && version == numeric
+                !legacy_binary_stats
+                    && java_version == format!("{}.{}.{}", number.0, number.1, number.2)
             } else {
                 !app.starts_with("parquet-mr")
             };
@@ -77,14 +69,9 @@ impl Writer {
             let Some(meta) = &column.meta_data else {
                 return false;
             };
-            // ARROW-10353: these readers disregard is_compressed in V2 headers.
-            if self.legacy_v2 != dest.legacy_v2
-                && meta.codec != CompressionCodec::UNCOMPRESSED
-                && meta.encoding_stats.as_ref().is_none_or(|stats| {
-                    !stats.iter().any(|s| s.page_type == PageType::DATA_PAGE)
-                        || stats.iter().any(|s| s.page_type == PageType::DATA_PAGE_V2)
-                })
-            {
+            // ARROW-10353: old readers disregard is_compressed in V2 headers.
+            // PyArrow may report DATA_PAGE for V2 in encoding_stats.
+            if self.legacy_v2 != dest.legacy_v2 && meta.codec != CompressionCodec::UNCOMPRESSED {
                 return false;
             }
             let binary = matches!(meta.type_, Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY);
@@ -99,6 +86,29 @@ impl Writer {
                         || !(binary || unsigned_or_unknown(field))))
         })
     }
+}
+
+// Arrow retains already parsed components and defaults omitted ones to zero.
+// Only the patch component can have a suffix without a separating dot.
+fn arrow_version(text: &str) -> (i32, i32, i32) {
+    let text = text.split_once(" (").map_or(text, |(version, _)| version);
+    let mut parts = text.trim_ascii().splitn(3, '.');
+    let mut number = [0; 3];
+    for (i, slot) in number.iter_mut().enumerate() {
+        let Some(mut part) = parts.next() else { break };
+        if i == 2 {
+            part = part
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or_default();
+        }
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            break;
+        }
+        let Ok(value) = part.parse() else { break };
+        *slot = value;
+    }
+    number.into()
 }
 
 fn java_sensitive(meta: &ColumnMetaData, binary: bool) -> bool {

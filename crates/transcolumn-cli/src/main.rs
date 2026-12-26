@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, process::ExitCode};
 use transcolumn::Compression;
 
@@ -6,7 +6,7 @@ use transcolumn::Compression;
 #[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet files while preserving page encodings")]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -83,7 +83,16 @@ fn parse_size(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    let Some(command) = Cli::parse().command else {
+        return match Cli::command().print_help() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("transcolumn: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    };
+    let result = match command {
         Command::Convert {
             input,
             output,

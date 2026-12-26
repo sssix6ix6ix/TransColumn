@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use polars_parquet_format::{
-    CompressionCodec as Codec, OffsetIndex, PageType,
+    CompressionCodec as Codec, OffsetIndex, PageLocation, PageType,
     thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
 };
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{Read, Seek, Take, Write};
+use std::io::{self, BufWriter, Read, Seek, Take, Write};
 
-use crate::format::{ColumnMetaData, PageHeader, ThriftValue};
+use crate::format::{ColumnMetaData, PageHeader, RecordingReader, ThriftValue};
 
 /// Parquet compression for dictionary and data pages.
 #[derive(Clone, Copy, Debug)]
@@ -27,9 +28,10 @@ impl Compression {
         }
     }
 
-    fn encode(self, bytes: &[u8]) -> Result<Vec<u8>> {
+    fn encode(self, values: Cow<'_, [u8]>) -> Result<Vec<u8>> {
+        let bytes = values.as_ref();
         Ok(match self {
-            Self::Uncompressed => bytes.to_vec(),
+            Self::Uncompressed => values.into_owned(),
             Self::Snappy => snap::raw::Encoder::new().compress_vec(bytes)?,
             Self::Lz4Raw => lz4_flex::block::compress(bytes),
             Self::Zstd => zstd::bulk::compress(bytes, 3)?,
@@ -37,13 +39,16 @@ impl Compression {
     }
 }
 
-fn decode(codec: Codec, bytes: &[u8], size: usize) -> Result<Vec<u8>> {
+fn decode(codec: Codec, bytes: &[u8], size: usize) -> Result<Cow<'_, [u8]>> {
     // parquet-mr can omit the compressed stream entirely for an all-null page.
     if bytes.is_empty() && size == 0 {
-        return Ok(Vec::new());
+        return Ok(Cow::Borrowed(bytes));
     }
     let decoded = match codec {
-        Codec::UNCOMPRESSED => bytes.to_vec(),
+        Codec::UNCOMPRESSED => {
+            ensure!(bytes.len() == size, "incorrect uncompressed page size");
+            return Ok(Cow::Borrowed(bytes));
+        }
         Codec::SNAPPY => {
             ensure!(
                 snap::raw::decompress_len(bytes)? == size,
@@ -56,138 +61,269 @@ fn decode(codec: Codec, bytes: &[u8], size: usize) -> Result<Vec<u8>> {
         _ => bail!("unsupported source compression {codec:?}"),
     };
     ensure!(decoded.len() == size, "incorrect uncompressed page size");
-    Ok(decoded)
+    Ok(Cow::Owned(decoded))
 }
 
-fn payload(
+struct Body<'a> {
+    levels: &'a [u8],
+    values: Vec<u8>,
+}
+
+impl Body<'_> {
+    fn write_to(&self, out: &mut impl Write) -> Result<()> {
+        out.write_all(self.levels)?;
+        out.write_all(&self.values)?;
+        Ok(())
+    }
+}
+
+fn payload<'a>(
     header: &mut PageHeader,
-    bytes: &[u8],
+    bytes: &'a [u8],
     mut source: Codec,
     target: Compression,
-) -> Result<Vec<u8>> {
+) -> Result<Body<'a>> {
     if let Some(crc) = header.crc {
         ensure!(crc32fast::hash(bytes) == crc as u32, "page CRC mismatch");
     }
     let size = usize::try_from(header.uncompressed_page_size)?;
-    let mut prefix = 0;
-    if header.type_ == PageType::DATA_PAGE_V2 {
-        let v2 = header
-            .data_page_header_v2
-            .as_mut()
-            .context("missing V2 header")?;
-        prefix = usize::try_from(v2.repetition_levels_byte_length)?
-            + usize::try_from(v2.definition_levels_byte_length)?;
-        ensure!(
-            prefix <= bytes.len() && prefix <= size,
-            "invalid V2 level lengths"
-        );
+    let prefix = level_length(header)?;
+    if let Some(v2) = &mut header.data_page_header_v2 {
         if !v2.is_compressed.unwrap_or(true) {
             source = Codec::UNCOMPRESSED;
         }
         v2.is_compressed = Some(target.id() != Codec::UNCOMPRESSED);
     }
-    let values = decode(source, &bytes[prefix..], size - prefix)?;
-    let mut result = bytes[..prefix].to_vec();
-    result.extend(target.encode(&values)?);
-    header.compressed_page_size = result.len().try_into()?;
-    header.crc = header.crc.map(|_| crc32fast::hash(&result) as i32);
-    Ok(result)
+    let (levels, encoded) = bytes
+        .split_at_checked(prefix)
+        .context("invalid V2 prefix")?;
+    let values = target.encode(decode(source, encoded, size - prefix)?)?;
+    header.compressed_page_size = (levels.len() + values.len()).try_into()?;
+    if let Some(crc) = &mut header.crc {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(levels);
+        hasher.update(&values);
+        *crc = hasher.finalize() as i32;
+    }
+    Ok(Body { levels, values })
 }
 
-fn read_page(data: &mut Take<impl Read>) -> Result<(PageHeader, Vec<u8>)> {
-    let header = PageHeader::read(&mut TCompactInputProtocol::new(&mut *data, 16 << 20))?;
-    let len = u64::try_from(header.compressed_page_size)?;
-    ensure!(len <= data.limit(), "truncated page");
-    let mut bytes = Vec::new();
-    (&mut *data).take(len).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 == len, "short page");
-    Ok((header, bytes))
+fn level_length(header: &PageHeader) -> Result<usize> {
+    let Some(v2) = &header.data_page_header_v2 else {
+        return Ok(0);
+    };
+    let prefix = usize::try_from(v2.repetition_levels_byte_length)?
+        + usize::try_from(v2.definition_levels_byte_length)?;
+    ensure!(
+        prefix <= usize::try_from(header.compressed_page_size)?
+            && prefix <= usize::try_from(header.uncompressed_page_size)?,
+        "invalid V2 level lengths"
+    );
+    Ok(prefix)
 }
 
-fn data_values(header: &PageHeader) -> Result<i32> {
-    match header.type_ {
-        PageType::DATA_PAGE => Ok(header
-            .data_page_header
-            .as_ref()
-            .context("missing V1 header")?
-            .num_values),
-        PageType::DATA_PAGE_V2 => Ok(header
-            .data_page_header_v2
-            .as_ref()
-            .context("missing V2 header")?
-            .num_values),
-        _ => bail!("unsupported page type {:?}", header.type_),
+#[derive(Default)]
+struct Counts {
+    values: i64,
+    rows: Option<i64>,
+    one_value_per_row: bool,
+    pages: usize,
+    dictionary: bool,
+}
+
+impl Counts {
+    fn check_page<'a>(
+        &mut self,
+        header: &PageHeader,
+        index: Option<&'a mut OffsetIndex>,
+        meta: &mut ColumnMetaData,
+        source: i64,
+        size: i64,
+        position: i64,
+    ) -> Result<Option<&'a mut PageLocation>> {
+        if header.type_ == PageType::DICTIONARY_PAGE {
+            ensure!(
+                self.pages == 0
+                    && !self.dictionary
+                    && header
+                        .dictionary_page_header
+                        .as_ref()
+                        .is_some_and(|d| d.num_values >= 0)
+                    && meta.dictionary_page_offset == Some(source),
+                "invalid dictionary page"
+            );
+            self.dictionary = true;
+            return Ok(None);
+        }
+        if self.pages == 0 {
+            ensure!(
+                meta.data_page_offset == source,
+                "invalid first data page offset"
+            );
+            meta.data_page_offset = position;
+        }
+        let mut location = None;
+        if let Some(idx) = index {
+            let page = idx
+                .page_locations
+                .get_mut(self.pages)
+                .context("short offset index")?;
+            ensure!(
+                page.offset == source && i64::from(page.compressed_page_size) == size,
+                "indexed page does not match page header"
+            );
+            if let Some(first_row) = self.rows {
+                ensure!(
+                    page.first_row_index == first_row,
+                    "incorrect first row in page index"
+                );
+            }
+            location = Some(page);
+        }
+        self.add_data_page(header)?;
+        Ok(location)
+    }
+
+    fn add_data_page(&mut self, header: &PageHeader) -> Result<()> {
+        let (count, page_rows) = match header.type_ {
+            PageType::DATA_PAGE => {
+                let values = header
+                    .data_page_header
+                    .as_ref()
+                    .context("missing V1 header")?
+                    .num_values;
+                // V1 counts NULLs too. Only repeated values can make the
+                // number of rows unknowable without decoding levels.
+                (values, self.one_value_per_row.then_some(values))
+            }
+            PageType::DATA_PAGE_V2 => {
+                let v2 = header
+                    .data_page_header_v2
+                    .as_ref()
+                    .context("missing V2 header")?;
+                ensure!(
+                    (0..=v2.num_values).contains(&v2.num_nulls)
+                        && (0..=v2.num_values).contains(&v2.num_rows),
+                    "invalid V2 counts"
+                );
+                (v2.num_values, Some(v2.num_rows))
+            }
+            _ => bail!("unsupported page type {:?}", header.type_),
+        };
+        ensure!(count >= 0, "negative page value count");
+        self.rows = match (self.rows, page_rows) {
+            (Some(rows), Some(n)) => Some(
+                rows.checked_add(n.into())
+                    .context("page row count overflow")?,
+            ),
+            _ => None,
+        };
+        self.values = self
+            .values
+            .checked_add(count.into())
+            .context("value count overflow")?;
+        self.pages += 1;
+        Ok(())
     }
 }
 
-pub(super) fn rewrite(
+pub(super) fn transfer(
     data: &mut Take<impl Read>,
     out: &mut File,
     meta: &mut ColumnMetaData,
     mut index: Option<&mut OffsetIndex>,
-    target: Compression,
+    target: Option<Compression>,
     legacy_v2: bool,
+    rows: i64,
 ) -> Result<()> {
     let start = i64::try_from(out.stream_position()?)?;
+    let mut out = BufWriter::new(out);
     let mut position = start;
-    let mut pages = 0;
-    let mut values = 0i64;
-    let mut dictionary = false;
+    let mut source = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+    let mut counts = Counts {
+        rows: Some(0),
+        one_value_per_row: meta.num_values == rows,
+        ..Default::default()
+    };
     let mut raw_size = 0i64;
+    let mut buf = Vec::new();
+    let mut bytes = Vec::new();
     while data.limit() > 0 {
-        let (mut header, bytes) = read_page(data)?;
-        if legacy_v2 && let Some(v2) = &mut header.data_page_header_v2 {
-            // ARROW-10353: old parquet-cpp wrote false even for compressed pages.
-            v2.is_compressed = Some(true);
-        }
-        let body = payload(&mut header, &bytes, meta.codec, target)?;
-        let mut buf = Vec::new();
-        header.write(&mut TCompactOutputProtocol::new(&mut buf))?;
-        let size = i64::try_from(buf.len() + body.len())?;
-        if header.type_ == PageType::DICTIONARY_PAGE {
-            ensure!(
-                position == start && header.dictionary_page_header.is_some(),
-                "invalid dictionary page"
-            );
-            dictionary = true;
+        buf.clear();
+        let reader = RecordingReader {
+            input: &mut *data,
+            bytes: &mut buf,
+        };
+        let mut header = PageHeader::read(&mut TCompactInputProtocol::new(reader, 16 << 20))?;
+        let len = u64::try_from(header.compressed_page_size)?;
+        ensure!(
+            len <= data.limit() && header.uncompressed_page_size >= 0,
+            "invalid page length"
+        );
+        let size = i64::try_from(buf.len())? + i64::from(header.compressed_page_size);
+        let location =
+            counts.check_page(&header, index.as_deref_mut(), meta, source, size, position)?;
+        source = source
+            .checked_add(size)
+            .context("source page offset overflow")?;
+        if let Some(codec) = target {
+            bytes.clear();
+            (&mut *data).take(len).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 == len, "short page");
+            if legacy_v2 && let Some(v2) = &mut header.data_page_header_v2 {
+                // ARROW-10353: old parquet-cpp wrote false even for compressed pages.
+                v2.is_compressed = Some(true);
+            }
+            let body = payload(&mut header, &bytes, meta.codec, codec)?;
+            buf.clear();
+            header.write(&mut TCompactOutputProtocol::new(&mut buf))?;
+            out.write_all(&buf)?;
+            body.write_to(&mut out)?;
         } else {
-            let count = data_values(&header)?;
-            ensure!(count >= 0, "negative page value count");
-            values = values
-                .checked_add(count.into())
-                .context("value count overflow")?;
-            if pages == 0 {
-                meta.data_page_offset = position;
-            }
-            if let Some(idx) = &mut index {
-                let location = idx
-                    .page_locations
-                    .get_mut(pages)
-                    .context("short offset index")?;
-                location.offset = position;
-                location.compressed_page_size = size.try_into()?;
-            }
-            pages += 1;
+            level_length(&header)?;
+            out.write_all(&buf)?;
+            ensure!(
+                io::copy(&mut (&mut *data).take(len), &mut out)? == len,
+                "truncated page"
+            );
         }
-        out.write_all(&buf)?;
-        out.write_all(&body)?;
-        position += size;
-        raw_size += buf.len() as i64 + i64::from(header.uncompressed_page_size);
+        let header_len = i64::try_from(buf.len())?;
+        let written = header_len + i64::from(header.compressed_page_size);
+        if let Some(page) = location {
+            page.offset = position;
+            page.compressed_page_size = written.try_into()?;
+        }
+        position = position
+            .checked_add(written)
+            .context("page offset overflow")?;
+        raw_size = raw_size
+            .checked_add(header_len + i64::from(header.uncompressed_page_size))
+            .context("uncompressed column size overflow")?;
     }
     ensure!(
-        dictionary == meta.dictionary_page_offset.is_some() && values == meta.num_values,
+        counts.dictionary == meta.dictionary_page_offset.is_some()
+            && counts.values == meta.num_values
+            && counts.rows.is_none_or(|n| n == rows),
         "inconsistent column pages"
     );
     ensure!(
-        index.is_none_or(|idx| idx.page_locations.len() == pages),
+        index.is_none_or(|idx| idx.page_locations.len() == counts.pages),
         "incorrect page index length"
     );
-    if pages == 0 {
+    if counts.pages == 0 {
+        // Older writers use zero when a dictionary has no following data pages.
+        ensure!(
+            meta.data_page_offset == 0 || meta.data_page_offset == source,
+            "invalid dictionary-only data offset"
+        );
         meta.data_page_offset = position;
     }
-    meta.codec = target.id();
+    if let Some(codec) = target {
+        meta.codec = codec.id();
+    }
     meta.total_compressed_size = position - start;
     meta.total_uncompressed_size = raw_size;
+    out.flush()?;
     Ok(())
 }
 
@@ -196,6 +332,26 @@ mod tests {
     use super::*;
     use crate::format::DataPageHeaderV2;
     use polars_parquet_format::Encoding;
+
+    #[test]
+    fn uncompressed_output_reuses_the_decode_buffer() -> Result<()> {
+        let values = vec![42; 1 << 20];
+        let address = values.as_ptr();
+        let output = Compression::Uncompressed.encode(Cow::Owned(values))?;
+        assert_eq!(output.as_ptr(), address);
+        Ok(())
+    }
+
+    fn encoded_body(
+        header: &mut PageHeader,
+        data: &[u8],
+        source: Codec,
+        target: Compression,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        payload(header, data, source, target)?.write_to(&mut bytes)?;
+        Ok(bytes)
+    }
 
     #[test]
     fn v2_uncompressed_values_in_compressed_chunk_and_crc() -> Result<()> {
@@ -219,7 +375,7 @@ mod tests {
                 statistics: None,
             }),
         };
-        let encoded = payload(&mut header, &bytes, Codec::ZSTD, Compression::Snappy)?;
+        let encoded = encoded_body(&mut header, &bytes, Codec::ZSTD, Compression::Snappy)?;
         assert_eq!(&encoded[..4], &bytes[..4]);
         assert_eq!(header.crc, Some(crc32fast::hash(&encoded) as i32));
         assert_eq!(
@@ -229,7 +385,7 @@ mod tests {
         let mut damaged = encoded.clone();
         damaged[0] ^= 1;
         assert!(
-            payload(
+            encoded_body(
                 &mut header,
                 &damaged,
                 Codec::SNAPPY,
@@ -238,7 +394,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            payload(
+            encoded_body(
                 &mut header,
                 &encoded,
                 Codec::SNAPPY,
