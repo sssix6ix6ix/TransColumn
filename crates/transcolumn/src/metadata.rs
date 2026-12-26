@@ -58,7 +58,7 @@ pub(super) fn check_columns(file: &FileMetaData) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_row_count_change(entries: Option<&[KeyValue]>) -> Result<()> {
+pub(super) fn check_no_virtual_index(entries: Option<&[KeyValue]>) -> Result<()> {
     for entry in entries.unwrap_or_default() {
         let Some(value) = &entry.value else { continue };
         match entry.key.as_slice() {
@@ -76,7 +76,7 @@ fn check_pandas(value: &[u8]) -> Result<()> {
     if let Some(columns) = pandas["index_columns"].as_array() {
         ensure!(
             !columns.iter().any(|column| column["kind"] == "range"),
-            "cannot change the row range of a virtual pandas RangeIndex"
+            "cannot preserve a virtual pandas RangeIndex"
         );
     }
     Ok(())

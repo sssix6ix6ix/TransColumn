@@ -2,10 +2,12 @@
 mod runs;
 use anyhow::{Context, Result, ensure};
 use arrow_array::{UInt32Array, UInt64Array};
+use arrow_schema::DataType;
 use parquet::{
     arrow::{
         ProjectionMask,
         arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
+        parquet_to_arrow_schema,
     },
     basic::{ConvertedType, LogicalType, Type},
     file::{
@@ -32,7 +34,10 @@ use vortex::{
         runtime::{BlockingRuntime, single::SingleThreadRuntime},
         session::RuntimeSessionExt,
     },
-    layout::layouts::{chunked::writer::ChunkedLayoutStrategy, flat::writer::FlatLayoutStrategy},
+    layout::layouts::{
+        chunked::writer::ChunkedLayoutStrategy, flat::writer::FlatLayoutStrategy,
+        struct_::StructStrategy,
+    },
     session::VortexSession,
 };
 
@@ -133,6 +138,21 @@ fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> R
     Ok(())
 }
 
+// An IPC hint can change the Arrow interpretation without changing the bytes.
+// Check the inferred type against the same Parquet schema without hints.
+fn compatible_type(native: &DataType, inferred: &DataType) -> bool {
+    use DataType::*;
+    match (native, inferred) {
+        (_, Dictionary(_, values)) => compatible_type(native, values),
+        (Timestamp(unit, _), Timestamp(other, _)) => unit == other,
+        (
+            Decimal128(p, s),
+            Decimal32(q, t) | Decimal64(q, t) | Decimal128(q, t) | Decimal256(q, t),
+        ) => p == q && s == t,
+        _ => true,
+    }
+}
+
 fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
     let file = metadata.metadata();
     let fields = metadata.schema().fields();
@@ -147,11 +167,9 @@ fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
             "expected nonempty flat groups"
         );
     }
-    for (col, field) in metadata.parquet_schema().columns().iter().zip(fields) {
-        ensure!(
-            col.path().parts().len() == 1 && col.max_rep_level() == 0,
-            "expected flat columns"
-        );
+    let native = parquet_to_arrow_schema(metadata.parquet_schema(), None)?;
+    for (i, col) in metadata.parquet_schema().columns().iter().enumerate() {
+        let field = &fields[i];
         // INT96 can silently wrap when converted to a nanosecond timestamp.
         ensure!(
             col.physical_type() != Type::INT96,
@@ -172,6 +190,13 @@ fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
         if let Some(name) = field.extension_type_name() {
             ensure!(name == "arrow.uuid", "unsupported Arrow extension {name}");
         }
+        let original = native.field(i);
+        ensure!(
+            original.extension_type_name() == field.extension_type_name()
+                && compatible_type(original.data_type(), field.data_type()),
+            "conflicting Arrow schema for {}",
+            field.name()
+        );
     }
     Ok(())
 }
@@ -260,11 +285,11 @@ fn main() -> Result<()> {
         "file row count mismatch"
     );
     let mut bytes = ByteBufferMut::empty();
+    // The per-tree Vortex buffer limit applies independently to each field.
+    let column = Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
     let writer = session
         .write_options()
-        .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
-            FlatLayoutStrategy::default(),
-        )));
+        .with_strategy(Arc::new(StructStrategy::new(column.clone(), column)));
     runtime.block_on(writer.write(&mut bytes, array.to_array_stream()))?;
     let mut staged = tempfile::NamedTempFile::new_in(
         std::path::Path::new(&output)
