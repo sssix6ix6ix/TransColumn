@@ -40,12 +40,18 @@ cargo build --release
 
 ## Проверка совместимости и бенчмарк v0.1
 
-На Linux или macOS с Python 3.12 выполните из корня проекта
+В GitHub Actions отдельная задача `Parquet compatibility (DuckDB and PyArrow)` проверяет `convert`, `merge` и `compact` на Ubuntu для pull request и push в `main`. Для повторения проверки на Linux или macOS с Python 3.12 выполните из корня проекта
 
 ```sh
 python3.12 -m venv /tmp/transcolumn-check
-/tmp/transcolumn-check/bin/python -m pip install duckdb==2.0.1 pyarrow==27.0.0
-cargo build --release --locked
+/tmp/transcolumn-check/bin/python -m pip install -r scripts/parquet-check-requirements.txt
+cargo build --release --locked --bin transcolumn
+/tmp/transcolumn-check/bin/python scripts/parquet-check.py
+```
+
+Для запуска бенчмарка вместе с проверкой укажите число повторений и строк.
+
+```sh
 /tmp/transcolumn-check/bin/python scripts/parquet-check.py --runs 5 --rows 1000000
 ```
 
