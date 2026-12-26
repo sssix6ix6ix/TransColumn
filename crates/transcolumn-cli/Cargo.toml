@@ -1,0 +1,13 @@
+[package]
+name = "transcolumn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for TransColumn"
+
+[[bin]]
+name = "transcolumn"
+path = "src/main.rs"
+
+[dependencies]
+transcolumn = { path = "../transcolumn" }

@@ -1,0 +1,8 @@
+[rules]
+transcolumn = []
+transcolumn-cli = ["transcolumn"]
+
+[options]
+strict = true
+check_dev_deps = true
+unmatched_config_entries = "error"

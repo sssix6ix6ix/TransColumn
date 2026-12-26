@@ -1,0 +1,31 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    name: Workspace checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .check-tools
+          key: check-tools-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/setup-checks.sh') }}
+
+      - name: Install check tools
+        run: ./scripts/setup-checks.sh
+
+      - name: Check workspace
+        run: ./scripts/check.sh

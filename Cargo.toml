@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/transcolumn", "crates/transcolumn-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Keep these allowlists in sync with depgraph-rules.toml. Fallow checks manifest
+# declarations, including dependencies that are absent from Cargo's resolve graph.
+[[workspace.metadata.fallow.boundaries.crates]]
+rule = "library-dependencies"
+from = ["transcolumn"]
+deny = ["*"]
+
+[[workspace.metadata.fallow.boundaries.crates]]
+rule = "cli-dependencies"
+from = ["transcolumn-cli"]
+deny = ["*"]
+allow = ["transcolumn"]
