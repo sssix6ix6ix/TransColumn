@@ -5,6 +5,9 @@ use transcolumn::Compression;
 #[derive(Parser)]
 #[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet files while preserving page encodings")]
 struct Cli {
+    /// Report operation time in seconds, excluding startup and argument parsing.
+    #[arg(long, global = true)]
+    timing: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -83,7 +86,9 @@ fn parse_size(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    let cli = Cli::parse();
+    let start = std::time::Instant::now();
+    let result = match cli.command {
         Command::Convert {
             input,
             output,
@@ -102,6 +107,9 @@ fn main() -> ExitCode {
     if let Err(error) = result {
         eprintln!("transcolumn: {error:#}");
         return ExitCode::FAILURE;
+    }
+    if cli.timing {
+        println!("{}", start.elapsed().as_secs_f64());
     }
     ExitCode::SUCCESS
 }

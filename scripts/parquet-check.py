@@ -81,14 +81,15 @@ def interoperability(root):
 
 def measure(command, output):
     start = time.perf_counter()
-    with subprocess.Popen(command) as child:
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
         elapsed = time.perf_counter() - start
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, command)
+        conversion = float(child.stdout.read())
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return dict(seconds=elapsed, peak_rss_bytes=rss, output_bytes=output.stat().st_size)
+    return dict(seconds=elapsed, conversion_seconds=conversion, peak_rss_bytes=rss, output_bytes=output.stat().st_size)
 
 
 def benchmark(root, runs, rows):
@@ -100,13 +101,15 @@ def benchmark(root, runs, rows):
     expected = pq.read_table(source)
     output = root / "bench.parquet"
     commands = {
-        "transcolumn": [CLI, "convert", source, output, "--compression", "zstd"],
+        "transcolumn": [CLI, "convert", source, output, "--compression", "zstd", "--timing"],
         "pyarrow": [sys.executable, "-c", """
-import sys
+import sys, time
 import pyarrow.parquet as pq
+start = time.perf_counter()
 table = pq.ParquetFile(sys.argv[1]).read(use_threads=False)
 pq.write_table(table, sys.argv[2], compression='zstd', compression_level=3,
                row_group_size=122880)
+print(time.perf_counter() - start)
 """, source, output],
     }
     results = {key: [] for key in commands}

@@ -29,3 +29,9 @@ jobs:
 
       - name: Check workspace
         run: ./scripts/check.sh
+
+      - name: Verify Parquet to Vortex round trip
+        run: |
+          python3 -m venv "$RUNNER_TEMP/vortex-check"
+          "$RUNNER_TEMP/vortex-check/bin/python" -m pip install pyarrow==27.0.0 vortex-data==0.99.0
+          "$RUNNER_TEMP/vortex-check/bin/python" scripts/run-end-check.py
