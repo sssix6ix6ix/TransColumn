@@ -126,14 +126,6 @@ impl Runs {
 pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
     let meta = group.metadata();
     let col = meta.column(i).column_descr();
-    ensure!(
-        col.path().parts().len() == 1 && col.max_rep_level() == 0,
-        "expected flat columns"
-    );
-    ensure!(
-        meta.column(i).num_values() == meta.num_rows(),
-        "column row count mismatch"
-    );
     if col.max_def_level() != 0 {
         return Ok(Plan::Arrow("nullable"));
     }
@@ -153,7 +145,7 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
         } = page
         {
             ensure!(
-                encoding == Encoding::PLAIN && count == 0,
+                matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) && count == 0,
                 "unexpected dictionary"
             );
             runs.dictionary(&buf, num_values)?;
@@ -178,7 +170,7 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
             );
         }
         match page.encoding() {
-            Encoding::RLE_DICTIONARY => {
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 if runs.page(page.buffer(), page.num_values())? {
                     fallback = Some("bit-packed")
                 }

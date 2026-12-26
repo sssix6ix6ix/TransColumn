@@ -7,7 +7,8 @@ use parquet::{
         ProjectionMask,
         arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
     },
-    file::reader::{FileReader, SerializedFileReader},
+    basic::Type,
+    file::{properties::ReaderProperties, serialized_reader::SerializedRowGroupReader},
 };
 use runs::{Plan, plan};
 use std::{fs::File, io::Write, sync::Arc, time::Instant};
@@ -100,29 +101,72 @@ fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> R
     Ok(())
 }
 
+fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
+    let file = metadata.metadata();
+    let fields = metadata.schema().fields();
+    ensure!(
+        file.num_row_groups() > 0 && !fields.is_empty(),
+        "empty input"
+    );
+    let mut total = 0i64;
+    for group in file.row_groups() {
+        let rows = group.num_rows();
+        ensure!(
+            rows > 0 && group.num_columns() == fields.len(),
+            "expected nonempty flat groups"
+        );
+        total = total.checked_add(rows).context("row count overflow")?;
+        for column in group.columns() {
+            let col = column.column_descr();
+            ensure!(
+                column.file_path().is_none(),
+                "external column not supported"
+            );
+            ensure!(
+                col.path().parts().len() == 1 && col.max_rep_level() == 0,
+                "expected flat columns"
+            );
+            ensure!(column.num_values() == rows, "column row count mismatch");
+            // INT96 can silently wrap when converted to a nanosecond timestamp.
+            ensure!(
+                column.column_type() != Type::INT96,
+                "INT96 timestamps are not supported"
+            );
+        }
+    }
+    ensure!(
+        file.file_metadata().num_rows() == total,
+        "file row count mismatch"
+    );
+    Ok(())
+}
+
 fn convert_group(
-    source: &File,
-    reader: &SerializedFileReader<File>,
+    source: &Arc<File>,
     metadata: &ArrowReaderMetadata,
+    props: &Arc<ReaderProperties>,
     session: &VortexSession,
     g: usize,
     force: bool,
 ) -> Result<(ArrayRef, Vec<Plan>)> {
     let schema = metadata.schema();
     let mut ctx = session.create_execution_ctx();
-    let group = reader.get_row_group(g)?;
-    let rows = usize::try_from(group.metadata().num_rows())?;
-    ensure!(
-        rows > 0 && group.num_columns() == schema.fields().len(),
-        "expected nonempty flat groups"
-    );
+    let file = metadata.metadata();
+    let meta = file.row_group(g);
+    let group = SerializedRowGroupReader::new(
+        Arc::clone(source),
+        meta,
+        file.page_index_for_row_group(g),
+        Arc::clone(props),
+    )?;
+    let rows = usize::try_from(meta.num_rows())?;
     let mut decisions = vec![];
     let mut projected = vec![];
-    for i in 0..group.num_columns() {
+    for i in 0..meta.num_columns() {
         let choice = if force {
             Plan::Arrow("forced")
         } else {
-            plan(group.as_ref(), i)?
+            plan(&group, i)?
         };
         if matches!(choice, Plan::Arrow(_)) {
             projected.push(i)
@@ -155,16 +199,17 @@ fn main() -> Result<()> {
     let runtime = SingleThreadRuntime::default();
     let session = VortexSession::default().with_handle(runtime.handle());
     let start = Instant::now();
-    let source = File::open(input)?;
-    let reader = SerializedFileReader::new(source.try_clone()?)?;
-    let metadata = ArrowReaderMetadata::load(&source, Default::default())?;
+    let source = Arc::new(File::open(input)?);
+    let metadata = ArrowReaderMetadata::load(source.as_ref(), Default::default())?;
+    validate_input(&metadata)?;
     let schema = metadata.schema();
     let dtype = session.arrow().from_arrow_schema(schema)?;
+    let props = Arc::new(ReaderProperties::builder().build());
     let mut groups = vec![];
     let mut plans = vec![];
     let mut splits = vec![0u64];
-    for g in 0..reader.num_row_groups() {
-        let (group, decisions) = convert_group(&source, &reader, &metadata, &session, g, force)?;
+    for g in 0..metadata.metadata().num_row_groups() {
+        let (group, decisions) = convert_group(&source, &metadata, &props, &session, g, force)?;
         let rows = group.len();
         groups.push(group);
         plans.push(decisions);
@@ -172,7 +217,7 @@ fn main() -> Result<()> {
     }
     let array = ChunkedArray::try_new(groups, dtype)?.into_array();
     ensure!(
-        i64::try_from(array.len())? == reader.metadata().file_metadata().num_rows(),
+        i64::try_from(array.len())? == metadata.metadata().file_metadata().num_rows(),
         "file row count mismatch"
     );
     let mut bytes = ByteBufferMut::empty();

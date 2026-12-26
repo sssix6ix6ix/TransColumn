@@ -1,8 +1,11 @@
 """Generate deterministic Parquet inputs and Arrow IPC references for run_end."""
 import argparse
+import ctypes
 import json
+import os
 from pathlib import Path
 import random
+import sys
 import tempfile
 
 import pyarrow as pa
@@ -14,6 +17,29 @@ COUNTRY = pa.field("country", pa.string(), nullable=False)
 
 def countries(values):
     return pa.record_batch([values], schema=pa.schema([COUNTRY]))
+
+
+def publish(staged, output):
+    """Atomically publish a complete set without replacing even an empty directory."""
+    if os.name == "nt":
+        staged.rename(output)  # Windows rename already fails if output exists.
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(staged), os.fsencode(output)
+    if sys.platform == "darwin":
+        rename = libc.renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        result = rename(src, dst, 4)  # RENAME_EXCL
+    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+        rename = libc.renameat2
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                           ctypes.c_char_p, ctypes.c_uint]
+        result = rename(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise NotImplementedError("exclusive directory rename is unavailable")
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(output))
 
 
 def write_case(root, name, batches, **options):
@@ -48,6 +74,8 @@ def generate(root):
 
     values = ["China"] * 2048 + ["Japan"] * 1024 + ["Russia"] * 1024
     add_case("sorted", [countries(values)], ["0 country RunEnd 3"])
+    add_case("legacy_dictionary", [countries(["China"] * 100 + ["Japan"] * 100)],
+             ["0 country RunEnd 2"], version="1.0")
     random.Random(42).shuffle(values)
     add_case("shuffled", [countries(values)], ["0 country Arrow bit-packed"])
 
@@ -93,6 +121,8 @@ if __name__ == "__main__":
         parser.error(f"destination already exists: {args.output}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
-        generate(Path(tmp))
-        Path(tmp).rename(args.output)
+        staged = Path(tmp) / "fixtures"
+        staged.mkdir()
+        generate(staged)
+        publish(staged, args.output)
     print(args.output / "manifest.json")

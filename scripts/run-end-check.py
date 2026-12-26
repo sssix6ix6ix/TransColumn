@@ -1,5 +1,6 @@
 """Verify joint Arrow/RLE conversion and benchmark against forced Arrow."""
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 import statistics
@@ -10,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import vortex as vx
 
-from parquet_fixtures import generate
+from parquet_fixtures import countries, generate, publish
 
 
 def convert(binary, source, output, force=False):
@@ -41,6 +42,74 @@ def probe(binary, root):
         with pa.ipc.open_file(root / f"{name}.arrow") as reference:
             check(output, reference.read_all())
         print(name, *decisions, sep="\n", flush=True)
+
+
+def expect_rejection(binary, source, error):
+    output = source.with_suffix(".vortex")
+    for flags in ([], ["--arrow"]):
+        run = subprocess.run([binary, source, output, *flags], capture_output=True, text=True)
+        if run.returncode == 0 or error not in run.stderr or output.exists():
+            raise ValueError(f"{source.name} {flags}: expected {error}, got {run!r}")
+
+
+def external_column(binary, root):
+    # Both files place equally long chunks at the same offset. Ignoring file_path
+    # would silently substitute China for Japan in the second group.
+    source = root / "external.parquet"
+    other = root / "other.parquet"
+    for path, country in [(source, "China"), (other, "Japan")]:
+        pq.write_table(pa.Table.from_batches([countries([country] * 100)]), path)
+    metadata = pq.read_metadata(source)
+    second = pq.read_metadata(other)
+    second.set_file_path(other.name)
+    metadata.append_row_groups(second)
+    sink = pa.BufferOutputStream()
+    metadata.write_metadata_file(sink)
+    data = source.read_bytes()
+    size = int.from_bytes(data[-8:-4], "little")
+    source.write_bytes(data[:-8-size] + sink.getvalue().to_pybytes()[4:])
+    expect_rejection(binary, source, "external column")
+
+
+def int96_dates(binary, root):
+    dates = pa.table({"date": [datetime(1600, 1, 1), datetime(2500, 1, 1)]})
+    source = root / "int96.parquet"
+    pq.write_table(dates, source, use_deprecated_int96_timestamps=True, store_schema=False)
+    expect_rejection(binary, source, "INT96")
+
+
+def wrong_count(binary, root):
+    source = root / "wrong-count.parquet"
+    pq.write_table(pa.table({"id": pa.array([42, 43, 44], type=pa.int32())}), source,
+                   compression="snappy", use_dictionary=False, store_schema=False)
+    data = source.read_bytes()
+    # Compact Thrift path ["id"], codec SNAPPY, num_values=3. Change only the count.
+    marker = bytes.fromhex("19 18 02 69 64 15 02 16 06")
+    if data.count(marker) != 1:
+        raise ValueError("unexpected column metadata")
+    source.write_bytes(data.replace(marker, marker[:-1] + bytes([4])))
+    meta = pq.read_metadata(source)
+    if meta.num_rows != 3 or meta.row_group(0).column(0).num_values != 2:
+        raise ValueError("invalid test fixture")
+    expect_rejection(binary, source, "column row count mismatch")
+
+
+def check_publication(root):
+    staged, destination = root / "staged", root / "collision"
+    staged.mkdir()
+    (staged / "ready").touch()
+    destination.mkdir()
+    before = destination.stat()
+    try:
+        publish(staged, destination)
+    except FileExistsError:
+        if before.st_ino != destination.stat().st_ino or any(destination.iterdir()):
+            raise ValueError("changed existing directory")
+    else:
+        raise ValueError("replaced existing directory")
+    publish(staged, root / "published")
+    if not (root / "published" / "ready").is_file():
+        raise ValueError("missing fixture set")
 
 
 def benchmark(binary, root, runs):
@@ -85,6 +154,11 @@ if __name__ == "__main__":
     binary = next(e["executable"] for e in events if e.get("executable")
                   and e["target"]["name"] == "run_end")
     with tempfile.TemporaryDirectory() as directory:
-        probe(binary, Path(directory))
+        root = Path(directory)
+        probe(binary, root)
+        external_column(binary, root)
+        int96_dates(binary, root)
+        wrong_count(binary, root)
+        check_publication(root)
         if args.runs:
             benchmark(binary, Path(directory), args.runs)
