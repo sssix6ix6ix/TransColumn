@@ -118,21 +118,94 @@ pq.write_table(table, sys.argv[2], compression='zstd', compression_level=3,
             output.unlink()
             if i:
                 results[key].append(sample)
+    report(results, rows=rows, input_bytes=source.stat().st_size)
+
+
+def report(results, **details):
     for name, samples in results.items():
         median = {key: statistics.median(s[key] for s in samples) for key in samples[0]}
-        print(json.dumps(dict(tool=name, rows=rows, input_bytes=source.stat().st_size,
-                              median=median, samples=samples)))
+        print(json.dumps(dict(tool=name, **details, median=median, samples=samples)), flush=True)
+
+
+def check_groups(path, group_rows, expected):
+    meta = pq.read_metadata(path)
+    if meta.num_rows != len(expected):
+        raise ValueError(f"unexpected row count: {path}")
+    for i in range(meta.num_row_groups):
+        group = meta.row_group(i)
+        if group.num_rows != group_rows:
+            raise ValueError(f"unexpected group boundaries: {path}")
+        if any(group.column(j).compression != "SNAPPY" for j in range(group.num_columns)):
+            raise ValueError(f"unexpected codec: {path}")
+    if not pq.read_table(path).equals(expected):
+        raise ValueError(f"unexpected schema, values or row order: {path}")
+
+
+def benchmark_groups(root, runs, group_rows):
+    directory = root / str(group_rows)
+    directory.mkdir()
+    sources = [directory / f"{i}.parquet" for i in range(4)]
+    rows_per_file = 262144
+    with duckdb.connect(config={"threads": 1}) as db:
+        data = db.sql(f"""
+            select i, if(i%7=0,null,i%1000) as category, (hash(i) >> 1)::BIGINT as payload
+            from range({rows_per_file * len(sources)}) t(i)
+        """).to_arrow_table()
+    for i, source in enumerate(sources):
+        table = data.slice(i * rows_per_file, rows_per_file)
+        pq.write_table(table, source, compression="snappy", row_group_size=group_rows)
+        check_groups(source, group_rows, table)
+
+    output = root / "merged.parquet"
+    parts = root / "parts"
+    commands = {
+        "merge": [CLI, "merge", *sources, "-o", output],
+        "compact": [CLI, "compact", directory, "-o", parts, "--target-file-size", "512MB"],
+        "duckdb": [sys.executable, "-c", """
+import sys
+import duckdb
+with duckdb.connect(config={"threads": 1}) as db:
+    db.read_parquet(sys.argv[3:]).write_parquet(
+        sys.argv[1], compression="snappy", row_group_size=int(sys.argv[2]))
+""", output, str(group_rows), *sources],
+        "parquet-rs": [CLI.parent / "examples/parquet_rewrite", output, *sources],
+    }
+    results = {key: [] for key in commands}
+    order = list(commands)
+    for i in range(runs + 1):
+        for key in order:
+            path = parts / "part-00000.parquet" if key == "compact" else output
+            sample = measure(commands[key], path)
+            check_groups(path, group_rows, data)
+            path.unlink()
+            if key == "compact":
+                parts.rmdir()
+            if i:
+                results[key].append(sample)
+        order = order[1:] + order[:1]
+    report(results, rows=len(data), files=len(sources), group_rows=group_rows,
+           codec="snappy", input_bytes=sum(p.stat().st_size for p in sources))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=int, default=0)
-    parser.add_argument("--rows", type=int, default=1_000_000)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runs", type=int, default=0)
+    mode.add_argument("--group-runs", type=int, default=0, help="benchmark whole row groups")
+    parser.add_argument("--rows", type=int, help="convert benchmark rows (default 1000000)")
     args = parser.parse_args()
-    if args.rows < 1 or args.runs < 0:
+    if args.group_runs and args.rows is not None:
+        parser.error("--group-runs uses a fixed row count")
+    if args.rows is None:
+        args.rows = 1_000_000
+    if args.rows < 1 or min(args.runs, args.group_runs) < 0:
         parser.error("expected positive rows and nonnegative runs")
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
-        interoperability(Path(tmp))
+        if args.group_runs:
+            for size in (8192, 131072):
+                benchmark_groups(Path(tmp), args.group_runs, size)
+        else:
+            interoperability(Path(tmp))
         if args.runs:
             benchmark(Path(tmp), args.runs, args.rows)
