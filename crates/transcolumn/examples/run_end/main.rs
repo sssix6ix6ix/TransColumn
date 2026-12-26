@@ -238,7 +238,7 @@ fn convert_group(
             if dictionary::fits_segment(&array, session, u64::from(u32::MAX))? {
                 direct.push(array);
             } else {
-                choice = Plan::Arrow("dictionary segment too large");
+                choice = runs::oversized_plan(rows as u64, u64::from(u32::MAX))?;
             }
         }
         if matches!(choice, Plan::Arrow(_)) {

@@ -39,7 +39,7 @@ fn header(bytes: &mut &[u8]) -> Result<u32> {
 }
 
 fn check_buffer_size<T>(len: u64) -> Result<()> {
-    let limit = u64::from(u32::MAX).min(isize::MAX as u64);
+    let limit = isize::MAX as u64;
     ensure!(
         len <= limit / size_of::<T>() as u64,
         "dictionary buffer too large"
@@ -192,8 +192,15 @@ impl Runs {
                 "invalid dictionary code"
             );
             position += length;
-            if self.dense.is_some() {
+            if let Some(literals) = &mut self.dense {
                 check_buffer_size::<u32>(position)?;
+                // Keep short runs inline when that costs no more than the
+                // deferred end, code and literal offset.
+                if length <= 4 {
+                    literals.try_reserve(length as usize)?;
+                    literals.resize(literals.len() + length as usize, code);
+                    continue;
+                }
             }
             self.run(position, code)?;
         }
@@ -250,8 +257,44 @@ pub fn plan(group: &dyn RowGroupReader, i: usize, pack: bool) -> Result<Plan> {
         }
     }
     ensure!(count == meta.num_rows(), "page row count mismatch");
+    finish(runs, pack, u64::from(u32::MAX))
+}
+
+pub fn oversized_plan(rows: u64, limit: u64) -> Result<Plan> {
+    // Even an empty UTF-8 string needs an i32 offset. The final offset
+    // and all Arrow batches share the same flat Vortex segment.
+    ensure!(rows < limit / 4, "dictionary and Arrow segments too large");
+    Ok(Plan::Arrow("dictionary segment too large"))
+}
+
+fn finish(mut runs: Runs, pack: bool, limit: u64) -> Result<Plan> {
     if let Some(reason) = runs.fallback {
         return Ok(Plan::Arrow(reason));
+    }
+    // Bound the serialized representation independently of the temporary
+    // u32 vector. A packed index can be much smaller than four bytes.
+    let views: u64 = runs
+        .dictionary
+        .iter()
+        .map(|s| 16 + if s.len() > 12 { s.len() as u64 } else { 0 })
+        .sum();
+    let indices = match &runs.dense {
+        None => runs.ends.len() as u64 * 12,
+        Some(_) if !pack => runs.position * 4,
+        Some(literals) if runs.position * 4 >= limit.saturating_sub(views) => {
+            let max = literals
+                .iter()
+                .chain(&runs.codes)
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let width = (u32::BITS - max.leading_zeros()).max(1);
+            runs.position.div_ceil(1024) * 128 * u64::from(width)
+        }
+        Some(_) => 0, // The unpacked codes already fit. Check the array after encoding.
+    };
+    if indices > limit.saturating_sub(views) || views > limit {
+        return oversized_plan(runs.position, limit);
     }
     let dict = if runs.dense.is_some() {
         let codes = runs.expand()?;
@@ -266,6 +309,41 @@ pub fn plan(group: &dyn RowGroupReader, i: usize, pack: bool) -> Result<Plan> {
 mod tests {
     use super::*;
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn large_packed_group_only_needs_a_small_segment() -> Result<()> {
+        let mut pages = Runs {
+            dictionary: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        pages.page(&[1, 0xf0, 0xff, 0xff, 0xff, 7, 0, 3, 0x55], 1 << 30)?;
+        assert_eq!(pages.dense.unwrap().len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_u32_and_arrow_are_rejected_before_expansion() -> Result<()> {
+        let mut pages = Runs {
+            dictionary: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        pages.page(&[1, 0xee, 7, 0, 3, 0x55], 511)?;
+        assert!(finish(pages, false, 2047).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn short_runs_after_literals_use_dense_storage() -> Result<()> {
+        let mut pages = Runs {
+            dictionary: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        pages.page(&[1, 3, 0x55, 2, 0, 2, 1, 2, 0, 2, 1], 12)?;
+        assert!(pages.ends.is_empty());
+        assert_eq!(pages.expand()?, [1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1]);
+        Ok(())
+    }
+
     #[test]
     fn oversized_run_is_rejected_before_reading_codes() {
         let mut pages = Runs {
@@ -276,12 +354,9 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "invalid packed length");
         let zero_width = pages.page(&[0, 0x81, 0x80, 0x80, 0x80, 2], i32::MAX as u32);
         assert_eq!(zero_width.unwrap_err().to_string(), "invalid packed length");
-        let too_large = pages.page(&[0, 0x81, 0x80, 0x80, 0x80, 1], 1 << 30);
-        assert_eq!(
-            too_large.unwrap_err().to_string(),
-            "dictionary buffer too large"
-        );
-        assert_eq!(pages.dense.map_or(0, |v| v.capacity()), 0);
+        let too_large = isize::MAX as u64 / 4 + 1;
+        assert!(check_buffer_size::<u32>(too_large).is_err());
+        assert!(pages.dense.is_none());
     }
 
     #[test]
