@@ -1,4 +1,4 @@
-use crate::format::{FileMetaData, KeyValue};
+use super::format::{FileMetaData, KeyValue};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use polars_arrow_format::ipc::{MessageHeaderRef, MessageRef, planus::ReadAsRoot};
@@ -111,4 +111,30 @@ fn check_arrow_schema(value: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn compatible(left: &FileMetaData, right: &FileMetaData) -> bool {
+    left.schema == right.schema
+        && left.column_orders == right.column_orders
+        && same_key_value_metadata(
+            left.key_value_metadata.as_deref(),
+            right.key_value_metadata.as_deref(),
+        )
+}
+
+fn same_key_value_metadata(left: Option<&[KeyValue]>, right: Option<&[KeyValue]>) -> bool {
+    let left = left.unwrap_or_default();
+    let right = right.unwrap_or_default();
+    if left == right {
+        return true;
+    }
+    if left.len() != right.len() {
+        return false;
+    }
+    // Keep the relative order of repeated keys for readers that use their last value.
+    let mut left: Vec<_> = left.iter().collect();
+    let mut right: Vec<_> = right.iter().collect();
+    left.sort_by(|a, b| a.key.cmp(&b.key));
+    right.sort_by(|a, b| a.key.cmp(&b.key));
+    left == right
 }
