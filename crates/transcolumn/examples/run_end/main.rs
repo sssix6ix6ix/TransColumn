@@ -1,13 +1,17 @@
 //! Experimental per-column Parquet to Vortex conversion for flat schemas.
 mod runs;
 use anyhow::{Context, Result, ensure};
-use arrow_array::{StringViewArray, UInt32Array};
+use arrow_array::{StringViewArray, UInt32Array, UInt64Array};
 use parquet::{
     arrow::{
         ProjectionMask,
         arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
     },
-    file::reader::{FileReader, SerializedFileReader},
+    basic::{ConvertedType, LogicalType, Type},
+    file::{
+        metadata::ParquetMetaDataReader, properties::ReaderProperties,
+        serialized_reader::SerializedRowGroupReader,
+    },
 };
 use runs::{Layout, Plan, plan};
 use std::{fs::File, io::Write, sync::Arc, time::Instant};
@@ -46,45 +50,47 @@ fn fallback(
     let builder =
         ParquetRecordBatchReaderBuilder::new_with_metadata(input.try_clone()?, metadata.clone());
     let projection = ProjectionMask::roots(builder.parquet_schema(), cols.iter().copied());
-    let mut reader = builder
+    let reader = builder
         .with_projection(projection)
         .with_row_groups(vec![g])
-        .with_batch_size(rows)
+        .with_batch_size(rows.min(8192))
         .build()?;
-    let batch = reader.next().context("missing Arrow rows")??;
-    ensure!(
-        batch.num_rows() == rows && reader.next().is_none(),
-        "Arrow row count mismatch"
-    );
-    batch
-        .columns()
-        .iter()
-        .zip(batch.schema().fields())
-        .map(|(array, field)| {
-            Ok(session
-                .arrow()
-                .from_arrow_array(array.clone(), field.as_ref())?)
-        })
-        .collect()
+    // Keep batches separate so that Arrow's offsets and allocations are local
+    // to a batch, even when the row group is very large.
+    let mut columns = vec![Vec::new(); cols.len()];
+    let mut remaining = rows;
+    for batch in reader {
+        let batch = batch?;
+        remaining = remaining
+            .checked_sub(batch.num_rows())
+            .context("Arrow row count mismatch")?;
+        let schema = batch.schema();
+        ensure!(
+            batch.num_columns() == cols.len(),
+            "Arrow column count mismatch"
+        );
+        for (i, chunks) in columns.iter_mut().enumerate() {
+            chunks.push(
+                session
+                    .arrow()
+                    .from_arrow_array(batch.column(i).clone(), schema.field(i))?,
+            );
+        }
+    }
+    ensure!(remaining == 0, "Arrow row count mismatch");
+    columns.into_iter().map(join_batches).collect()
 }
 
-fn verify_indices(
-    child: &ArrayRef,
-    expected: &[u32],
-    ctx: &mut vortex::array::ExecutionCtx,
-) -> Result<()> {
-    let actual = child.clone().execute_arrow(None, ctx)?;
-    ensure!(
-        actual
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .context("expected UInt32")?
-            .values()
-            .as_ref()
-            == expected,
-        "physical indices changed"
-    );
-    Ok(())
+fn join_batches(mut chunks: Vec<ArrayRef>) -> Result<ArrayRef> {
+    if chunks.len() == 1 {
+        return Ok(chunks.remove(0));
+    }
+    let dtype = chunks
+        .first()
+        .context("missing Arrow rows")?
+        .dtype()
+        .clone();
+    Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
 }
 
 fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> Result<()> {
@@ -98,13 +104,33 @@ fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> R
             let field = fields.unmasked_field(i);
             let encoded = if let Layout::Runs(ends) = &column.layout {
                 let rle = field.as_opt::<RunEnd>().context("lost RunEnd")?;
-                verify_indices(rle.ends(), ends, &mut ctx)?;
+                let actual = rle.ends().clone().execute_arrow(None, &mut ctx)?;
+                ensure!(
+                    actual
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .context("expected UInt64")?
+                        .values()
+                        .as_ref()
+                        == &**ends,
+                    "run ends changed"
+                );
                 rle.values()
             } else {
                 field
             };
             let dict = encoded.as_opt::<Dict>().context("lost Dict")?;
-            verify_indices(dict.codes(), &column.codes, &mut ctx)?;
+            let codes = dict.codes().clone().execute_arrow(None, &mut ctx)?;
+            ensure!(
+                codes
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .context("expected UInt32")?
+                    .values()
+                    .as_ref()
+                    == &*column.codes,
+                "dictionary codes changed"
+            );
             let values = dict.values().clone().execute_arrow(None, &mut ctx)?;
             let strings = values
                 .as_any()
@@ -122,29 +148,75 @@ fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> R
     Ok(())
 }
 
+fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
+    let file = metadata.metadata();
+    let fields = metadata.schema().fields();
+    ensure!(
+        file.num_row_groups() > 0 && !fields.is_empty(),
+        "empty input"
+    );
+    for group in file.row_groups() {
+        let rows = group.num_rows();
+        ensure!(
+            rows > 0 && group.num_columns() == fields.len(),
+            "expected nonempty flat groups"
+        );
+    }
+    for (col, field) in metadata.parquet_schema().columns().iter().zip(fields) {
+        ensure!(
+            col.path().parts().len() == 1 && col.max_rep_level() == 0,
+            "expected flat columns"
+        );
+        // INT96 can silently wrap when converted to a nanosecond timestamp.
+        ensure!(
+            col.physical_type() != Type::INT96,
+            "INT96 timestamps are not supported"
+        );
+        // These annotations would otherwise be lost when reading the storage type.
+        ensure!(
+            !matches!(
+                col.converted_type(),
+                ConvertedType::JSON | ConvertedType::BSON | ConvertedType::ENUM
+            ) && !matches!(
+                col.logical_type_ref(),
+                Some(LogicalType::Geometry(_) | LogicalType::Geography(_))
+            ),
+            "unsupported logical type for {} (JSON, BSON, ENUM or geospatial)",
+            field.name()
+        );
+        if let Some(name) = field.extension_type_name() {
+            ensure!(name == "arrow.uuid", "unsupported Arrow extension {name}");
+        }
+    }
+    Ok(())
+}
+
 fn convert_group(
-    source: &File,
-    reader: &SerializedFileReader<File>,
+    source: &Arc<File>,
     metadata: &ArrowReaderMetadata,
+    props: &Arc<ReaderProperties>,
     session: &VortexSession,
     g: usize,
     force: bool,
 ) -> Result<(ArrayRef, Vec<Plan>)> {
     let schema = metadata.schema();
     let mut ctx = session.create_execution_ctx();
-    let group = reader.get_row_group(g)?;
-    let rows = usize::try_from(group.metadata().num_rows())?;
-    ensure!(
-        rows > 0 && group.num_columns() == schema.fields().len(),
-        "expected nonempty flat groups"
-    );
+    let file = metadata.metadata();
+    let meta = file.row_group(g);
+    let group = SerializedRowGroupReader::new(
+        Arc::clone(source),
+        meta,
+        file.page_index_for_row_group(g),
+        Arc::clone(props),
+    )?;
+    let rows = usize::try_from(meta.num_rows())?;
     let mut decisions = vec![];
     let mut projected = vec![];
-    for i in 0..group.num_columns() {
+    for i in 0..meta.num_columns() {
         let choice = if force {
             Plan::Arrow("forced")
         } else {
-            plan(group.as_ref(), i)?
+            plan(&group, i)?
         };
         if matches!(choice, Plan::Arrow(_)) {
             projected.push(i)
@@ -177,16 +249,21 @@ fn main() -> Result<()> {
     let runtime = SingleThreadRuntime::default();
     let session = VortexSession::default().with_handle(runtime.handle());
     let start = Instant::now();
-    let source = File::open(input)?;
-    let reader = SerializedFileReader::new(source.try_clone()?)?;
-    let metadata = ArrowReaderMetadata::load(&source, Default::default())?;
+    let mut file = File::open(input)?;
+    let parquet = ParquetMetaDataReader::decode_metadata(
+        &transcolumn::read_parquet_footer_for_arrow(&mut file)?,
+    )?;
+    let source = Arc::new(file);
+    let metadata = ArrowReaderMetadata::try_new(Arc::new(parquet), Default::default())?;
+    validate_input(&metadata)?;
     let schema = metadata.schema();
     let dtype = session.arrow().from_arrow_schema(schema)?;
+    let props = Arc::new(ReaderProperties::builder().build());
     let mut groups = vec![];
     let mut plans = vec![];
     let mut splits = vec![0u64];
-    for g in 0..reader.num_row_groups() {
-        let (group, decisions) = convert_group(&source, &reader, &metadata, &session, g, force)?;
+    for g in 0..metadata.metadata().num_row_groups() {
+        let (group, decisions) = convert_group(&source, &metadata, &props, &session, g, force)?;
         let rows = group.len();
         groups.push(group);
         plans.push(decisions);
@@ -194,7 +271,7 @@ fn main() -> Result<()> {
     }
     let array = ChunkedArray::try_new(groups, dtype)?.into_array();
     ensure!(
-        i64::try_from(array.len())? == reader.metadata().file_metadata().num_rows(),
+        i64::try_from(array.len())? == metadata.metadata().file_metadata().num_rows(),
         "file row count mismatch"
     );
     let mut bytes = ByteBufferMut::empty();

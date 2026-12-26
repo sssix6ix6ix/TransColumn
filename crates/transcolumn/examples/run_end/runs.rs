@@ -22,12 +22,12 @@ struct DictionaryPages {
     packed: Vec<u32>,
     dictionary: Vec<String>,
     runs: Vec<Run>,
-    position: u32,
+    position: u64,
 }
 
 struct Run {
-    start: u32,
-    end: u32,
+    start: u64,
+    end: u64,
     code: u32,
 }
 
@@ -65,17 +65,16 @@ impl DictionaryPages {
         let width = *bytes.split_off_first().context("missing byte")?;
         ensure!(width <= 32, "invalid bit width");
         let mut position = self.position;
-        let end = position.checked_add(count).context("too many rows")?;
+        let end = position
+            .checked_add(u64::from(count))
+            .context("too many rows")?;
         while !bytes.is_empty() {
             let tag = header(&mut bytes)?;
             if tag & 1 != 0 {
                 let groups = tag >> 1;
-                let n = groups.checked_mul(8).context("packed length overflow")?;
+                let n = u64::from(groups) * 8;
                 let remaining = end - position;
-                ensure!(
-                    groups > 0 && n <= remaining.saturating_add(7),
-                    "invalid packed length"
-                );
+                ensure!(groups > 0 && n <= remaining + 7, "invalid packed length");
                 let data = bytes
                     .split_off(..groups as usize * width as usize)
                     .context("short bit-packed block")?;
@@ -96,7 +95,7 @@ impl DictionaryPages {
                 position += used;
                 continue;
             }
-            let length = tag >> 1;
+            let length = u64::from(tag >> 1);
             ensure!(length > 0 && length <= end - position, "invalid run length");
             let mut word = [0; 4];
             bytes.read_exact(&mut word[..usize::from(width.div_ceil(8))])?;
@@ -117,7 +116,7 @@ impl DictionaryPages {
         Ok(())
     }
 
-    fn finish(self) -> Plan {
+    fn finish(self) -> Result<Plan> {
         let (codes, layout) = if self.packed.is_empty() {
             let (codes, ends): (Vec<_>, Vec<_>) =
                 self.runs.into_iter().map(|run| (run.code, run.end)).unzip();
@@ -126,25 +125,30 @@ impl DictionaryPages {
             (self.packed, Layout::Packed)
         } else {
             // Packed codes fill the gaps between absolute run offsets across pages.
-            let mut codes = Vec::with_capacity(self.position as usize);
+            let mut codes = Vec::new();
+            codes.try_reserve_exact(usize::try_from(self.position)?)?;
             let mut packed = self.packed.into_iter();
             for run in self.runs {
-                codes.extend(packed.by_ref().take(run.start as usize - codes.len()));
-                codes.resize(run.end as usize, run.code);
+                codes.extend(
+                    packed
+                        .by_ref()
+                        .take(usize::try_from(run.start)? - codes.len()),
+                );
+                codes.resize(usize::try_from(run.end)?, run.code);
             }
             codes.extend(packed);
             (codes, Layout::Mixed)
         };
-        Plan::Direct(DictionaryColumn {
+        Ok(Plan::Direct(DictionaryColumn {
             dictionary: self.dictionary,
             codes: Buffer::from(codes),
             layout,
-        })
+        }))
     }
 }
 
 pub enum Layout {
-    Runs(Buffer<u32>),
+    Runs(Buffer<u64>),
     Packed,
     Mixed,
 }
@@ -168,20 +172,19 @@ impl DictionaryColumn {
 
 pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
     let meta = group.metadata();
-    let col = meta.column(i).column_descr();
-    ensure!(
-        col.path().parts().len() == 1 && col.max_rep_level() == 0,
-        "expected flat columns"
-    );
-    ensure!(
-        meta.column(i).num_values() == meta.num_rows(),
-        "column row count mismatch"
-    );
+    let chunk = meta.column(i);
+    let col = chunk.column_descr();
     if col.max_def_level() != 0 {
         return Ok(Plan::Arrow("nullable"));
     }
     if col.converted_type() != ConvertedType::UTF8 {
         return Ok(Plan::Arrow("non-UTF8"));
+    }
+    if !chunk
+        .encodings()
+        .any(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY))
+    {
+        return Ok(Plan::Arrow("no dictionary"));
     }
     let mut indices = DictionaryPages::default();
     let mut pages = group.get_column_page_reader(i)?;
@@ -196,7 +199,7 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
         } = page
         {
             ensure!(
-                encoding == Encoding::PLAIN && count == 0,
+                matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) && count == 0,
                 "unexpected dictionary"
             );
             indices.dictionary(&buf, num_values)?;
@@ -222,7 +225,7 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
             );
         }
         match page.encoding() {
-            Encoding::RLE_DICTIONARY => {
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 indices.page(page.buffer(), page.num_values())?;
             }
             Encoding::PLAIN => fallback = Some("PLAIN"),
@@ -232,13 +235,36 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
     ensure!(count == meta.num_rows(), "page row count mismatch");
     Ok(match fallback {
         Some(reason) => Plan::Arrow(reason),
-        None => indices.finish(),
+        None => indices.finish()?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_ends_span_more_than_u32_rows() {
+        let mut pages = DictionaryPages {
+            dictionary: vec!["single".into()],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            pages
+                .page(&[0, 0xfe, 0xff, 0xff, 0xff, 0x0f], i32::MAX as u32)
+                .unwrap();
+        }
+        pages.page(&[0, 4], 2).unwrap();
+        let Plan::Direct(column) = pages.finish().unwrap() else {
+            panic!("unexpected fallback")
+        };
+        assert_eq!(&*column.codes, &[0; 3]);
+        let Layout::Runs(ends) = column.layout else {
+            panic!("expected RunEnd")
+        };
+        assert_eq!(ends.len(), 3);
+        assert_eq!(ends[2], 1u64 << 32);
+    }
 
     #[test]
     fn keeps_dictionary_order_and_codes_across_packed_pages() {
@@ -250,7 +276,7 @@ mod tests {
             .page(&[1, 3, 0b1010_0101, 3, 0b0000_0010], 10)
             .unwrap();
         pages.page(&[2, 3, 0b11_01_00_10, 0xff], 3).unwrap();
-        let Plan::Direct(column) = pages.finish() else {
+        let Plan::Direct(column) = pages.finish().unwrap() else {
             panic!("unexpected fallback")
         };
         assert!(matches!(column.layout, Layout::Packed));
@@ -267,7 +293,7 @@ mod tests {
         pages.page(&[1, 4, 1], 2).unwrap();
         pages.page(&[1, 3, 0b0101_0101, 6, 0, 3, 0xfe], 13).unwrap();
         pages.page(&[2, 4, 2, 3, 0b11_01_00_10, 0xff], 5).unwrap();
-        let Plan::Direct(column) = pages.finish() else {
+        let Plan::Direct(column) = pages.finish().unwrap() else {
             panic!("mixed indices must stay direct")
         };
         assert!(matches!(column.layout, Layout::Mixed));
@@ -297,6 +323,17 @@ mod tests {
             };
             assert_eq!(pages.page(page, rows).unwrap_err().to_string(), reason);
         }
+    }
+
+    #[test]
+    fn rejects_corrupt_codes_even_after_fallback_decision() {
+        let mut indices = DictionaryPages {
+            dictionary: vec!["one".into(), "two".into()],
+            ..Default::default()
+        };
+        assert!(indices.page(&[2, 16, 2], 8).is_err());
+        assert!(indices.page(&[2, 3, 2, 0], 8).is_err());
+        assert!(indices.page(&[2, 3, 0, 0, 16, 3], 16).is_err());
     }
 
     #[test]
