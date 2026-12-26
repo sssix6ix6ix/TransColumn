@@ -5,9 +5,36 @@ use polars_parquet_format::{
 };
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, Take, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Take, Write};
 
 use crate::format::{ColumnMetaData, PageHeader, RecordingReader, ThriftValue};
+
+// Arrow starts reading at the dictionary offset and ignores the data offset.
+// Check the latter against the actual header without decoding the dictionary.
+pub(super) fn check_dictionary_boundary(
+    reader: &mut (impl Read + Seek),
+    start: i64,
+    size: i64,
+    data_offset: i64,
+) -> Result<()> {
+    let length = data_offset
+        .checked_sub(start)
+        .context("invalid first data page offset")?;
+    ensure!(
+        length > 0 && length < size,
+        "invalid first data page offset"
+    );
+    reader.seek(SeekFrom::Start(start.try_into()?))?;
+    let mut dictionary = reader.take(length as u64);
+    let header = PageHeader::read(&mut TCompactInputProtocol::new(&mut dictionary, 16 << 20))?;
+    ensure!(
+        header.type_ == PageType::DICTIONARY_PAGE
+            && header.dictionary_page_header.is_some()
+            && u64::try_from(header.compressed_page_size)? == dictionary.limit(),
+        "invalid first data page offset"
+    );
+    Ok(())
+}
 
 /// Parquet compression for dictionary and data pages.
 #[derive(Clone, Copy, Debug)]

@@ -111,7 +111,8 @@ fn read_footer(
 pub fn read_parquet_footer_for_arrow(file: &mut File) -> Result<Vec<u8>> {
     file.rewind()?;
     let mut bytes = Vec::new();
-    let (end, meta, writer) = read_footer(&mut BufReader::new(file), &mut bytes)?;
+    let (end, meta, writer) = read_footer(&mut BufReader::new(&mut *file), &mut bytes)?;
+    let mut headers = BufReader::with_capacity(256, file);
     for column in meta.row_groups.iter().flat_map(|group| &group.columns) {
         ensure!(column.file_path.is_none(), "external column not supported");
         ensure!(
@@ -135,6 +136,9 @@ pub fn read_parquet_footer_for_arrow(file: &mut File) -> Result<Vec<u8>> {
             start >= 4 && size >= 0 && start as u64 + size as u64 <= end,
             "invalid column byte range"
         );
+        if chunk.dictionary_page_offset.is_some() {
+            pages::check_dictionary_boundary(&mut headers, start, size, chunk.data_page_offset)?;
+        }
     }
     Ok(bytes)
 }

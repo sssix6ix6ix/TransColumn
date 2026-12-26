@@ -104,6 +104,44 @@ def swapped_columns(binary, root):
     expect_rejection(binary, source, "does not match schema")
 
 
+def dictionary_offsets(binary, root):
+    source = root / "dictionary-offsets.parquet"
+    table = pa.Table.from_batches([countries([s] * 100) for s in ("China", "Italy")])
+    pq.write_table(table, source, row_group_size=100, store_schema=False, write_page_checksum=True)
+    meta = pq.read_metadata(source)
+    first, second = [meta.row_group(i).column(0) for i in range(2)]
+    data = source.read_bytes()
+    length = int.from_bytes(data[-8:-4], "little")
+    footer = data[-8-length:-8]
+    # Compact Thrift data_page_offset=120, dictionary_page_offset=89.
+    offsets = bytes.fromhex("26 f0 01 26 b2 01")
+    if first.total_compressed_size != second.total_compressed_size or footer.count(offsets) != 1:
+        raise ValueError("unexpected dictionary geometry")
+    # Point to the previous dictionary (offset 4), then move the data start by one.
+    for replacement in ("26 f0 01 26 08", "26 f2 01 26 b2 01"):
+        changed = footer.replace(offsets, bytes.fromhex(replacement))
+        source.write_bytes(data[:-8-length] + changed + len(changed).to_bytes(4, "little") + b"PAR1")
+        expect_rejection(binary, source, "first data page offset")
+
+
+def json_column(binary, root):
+    source = root / "json.parquet"
+    table = pa.table({"doc": pa.array(['{"a":1}', None], type=pa.json_())})
+    for embedded in (False, True):
+        pq.write_table(table, source, store_schema=embedded)
+        expect_rejection(binary, source, "JSON")
+
+
+def plain_column(binary, root):
+    source, output = root / "plain.parquet", root / "plain.vortex"
+    table = pa.Table.from_batches([countries([str(i) for i in range(30000)])])
+    pq.write_table(table, source, compression="zstd", use_dictionary=False)
+    decisions, _ = convert(binary, source, output)
+    if decisions != ["0 country Arrow no dictionary"]:
+        raise ValueError(f"expected fallback from metadata, got {decisions}")
+    check(output, table)
+
+
 def huge_count(binary, root):
     source = root / "huge-count.parquet"
     pq.write_table(pa.table({"id": pa.array([42, 43, 44], type=pa.int32())}), source,
@@ -229,6 +267,9 @@ if __name__ == "__main__":
         int96_dates(binary, root)
         legacy_v2(binary, root)
         swapped_columns(binary, root)
+        dictionary_offsets(binary, root)
+        json_column(binary, root)
+        plain_column(binary, root)
         huge_count(binary, root)
         uuid_column(binary, root)
         multiple_batches(binary, root)

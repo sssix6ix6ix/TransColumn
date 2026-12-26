@@ -1,13 +1,13 @@
 //! Experimental per-column Parquet to Vortex conversion for flat schemas.
 mod runs;
 use anyhow::{Context, Result, ensure};
-use arrow_array::UInt32Array;
+use arrow_array::{UInt32Array, UInt64Array};
 use parquet::{
     arrow::{
         ProjectionMask,
         arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
     },
-    basic::Type,
+    basic::{ConvertedType, LogicalType, Type},
     file::{
         metadata::ParquetMetaDataReader, properties::ReaderProperties,
         serialized_reader::SerializedRowGroupReader,
@@ -106,19 +106,27 @@ fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> R
                 .as_opt::<RunEnd>()
                 .context("lost RunEnd")?;
             let dict = rle.values().as_opt::<Dict>().context("lost Dict")?;
-            for (child, expected) in [(rle.ends(), &runs.ends), (dict.codes(), &runs.codes)] {
-                let actual = child.clone().execute_arrow(None, &mut ctx)?;
-                ensure!(
-                    actual
-                        .as_any()
-                        .downcast_ref::<UInt32Array>()
-                        .context("expected UInt32")?
-                        .values()
-                        .as_ref()
-                        == expected,
-                    "physical runs changed"
-                );
-            }
+            let ends = rle.ends().clone().execute_arrow(None, &mut ctx)?;
+            let codes = dict.codes().clone().execute_arrow(None, &mut ctx)?;
+            ensure!(
+                ends.as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .context("expected UInt64")?
+                    .values()
+                    .as_ref()
+                    == runs.ends,
+                "run ends changed"
+            );
+            ensure!(
+                codes
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .context("expected UInt32")?
+                    .values()
+                    .as_ref()
+                    == runs.codes,
+                "dictionary codes changed"
+            );
         }
     }
     ensure!(groups.next().is_none(), "extra group");
@@ -138,17 +146,31 @@ fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
             rows > 0 && group.num_columns() == fields.len(),
             "expected nonempty flat groups"
         );
-        for column in group.columns() {
-            let col = column.column_descr();
-            ensure!(
-                col.path().parts().len() == 1 && col.max_rep_level() == 0,
-                "expected flat columns"
-            );
-            // INT96 can silently wrap when converted to a nanosecond timestamp.
-            ensure!(
-                column.column_type() != Type::INT96,
-                "INT96 timestamps are not supported"
-            );
+    }
+    for (col, field) in metadata.parquet_schema().columns().iter().zip(fields) {
+        ensure!(
+            col.path().parts().len() == 1 && col.max_rep_level() == 0,
+            "expected flat columns"
+        );
+        // INT96 can silently wrap when converted to a nanosecond timestamp.
+        ensure!(
+            col.physical_type() != Type::INT96,
+            "INT96 timestamps are not supported"
+        );
+        // These annotations would otherwise be lost when reading the storage type.
+        ensure!(
+            !matches!(
+                col.converted_type(),
+                ConvertedType::JSON | ConvertedType::BSON | ConvertedType::ENUM
+            ) && !matches!(
+                col.logical_type_ref(),
+                Some(LogicalType::Geometry(_) | LogicalType::Geography(_))
+            ),
+            "unsupported logical type for {} (JSON, BSON, ENUM or geospatial)",
+            field.name()
+        );
+        if let Some(name) = field.extension_type_name() {
+            ensure!(name == "arrow.uuid", "unsupported Arrow extension {name}");
         }
     }
     Ok(())
