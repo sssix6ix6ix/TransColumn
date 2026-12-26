@@ -1,4 +1,4 @@
-use std::{collections::HashSet, num::NonZeroUsize, path::Path, sync::Arc};
+use std::{collections::HashSet, num::NonZeroUsize, ops::Range, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use arrow_array::{
@@ -10,7 +10,7 @@ use arrow_schema::{DataType, Schema, TimeUnit};
 use parquet::{
     arrow::ArrowWriter,
     basic::{Compression as Codec, ZstdLevel},
-    file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, WriterProperties},
+    file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, EnabledStatistics, WriterProperties},
 };
 use tempfile::NamedTempFile;
 use vortex::{
@@ -51,24 +51,43 @@ pub(super) fn convert(input: &Path, output: &Path, compression: Compression) -> 
     // when the encoded dictionary is small. Bound the raw rows as well.
     let group_rows = rows_for_bytes(&read_schema, GROUP_BYTES as u64)
         .min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT as u64);
-    let batches = read_batches(&file, read_schema, &runtime)?;
+    let max_rows = rows_for_bytes(&read_schema, WRITE_BYTES).min(DEFAULT_MAX_SPLIT_ROWS);
+    let ranges = scan_ranges(file.row_count(), max_rows)?;
     let codec = match compression {
         Compression::Uncompressed => Codec::UNCOMPRESSED,
         Compression::Snappy => Codec::SNAPPY,
         Compression::Lz4Raw => Codec::LZ4_RAW,
         Compression::Zstd => Codec::ZSTD(ZstdLevel::try_new(3)?),
     };
-    let properties = WriterProperties::builder()
+    let mut properties = WriterProperties::builder()
         .set_compression(codec)
         .set_max_row_group_row_count(Some(group_rows as usize))
-        .set_max_row_group_bytes(Some(GROUP_BYTES))
-        .build();
+        .set_max_row_group_bytes(Some(GROUP_BYTES));
+    // A long maximum (e.g. all 0xff) may be impossible to truncate.
+    // Avoid retaining full values in page indexes and footer statistics.
+    for field in schema.fields() {
+        if matches!(
+            field.data_type(),
+            DataType::Utf8 | DataType::Binary | DataType::FixedSizeBinary(_)
+        ) {
+            properties = properties.set_column_statistics_enabled(
+                vec![field.name().clone()].into(),
+                EnabledStatistics::None,
+            );
+        }
+    }
     let mut staged = NamedTempFile::new_in(output.parent().context("missing output filename")?)?;
-    let mut writer = ArrowWriter::try_new(&mut staged, schema, Some(properties))
+    let mut writer = ArrowWriter::try_new(&mut staged, schema, Some(properties.build()))
         .context("incompatible Parquet schema")?;
-    for (index, batch) in batches.enumerate() {
-        let batch = batch.with_context(|| format!("decoding Arrow batch {index}"))?;
-        write_batch(&mut writer, &batch)?;
+    for range in ranges {
+        let start = range.start;
+        let batches = read_batches(&file, read_schema.clone(), &runtime, range, max_rows)?;
+        for (index, batch) in batches.enumerate() {
+            let batch = batch.with_context(|| {
+                format!("decoding Arrow batch {index} in range starting at {start}")
+            })?;
+            write_batch(&mut writer, &batch)?;
+        }
     }
     let metadata = writer.close()?;
     ensure!(
@@ -94,15 +113,26 @@ fn rows_for_bytes(schema: &Schema, budget: u64) -> u64 {
     (budget / width.max(1)).max(1)
 }
 
+// Vortex eagerly plans splits for the entire requested range, even with
+// one split in flight. Limit both the number of splits and the rows scanned.
+fn scan_ranges(rows: u64, max_rows: u64) -> Result<impl Iterator<Item = Range<u64>>> {
+    i64::try_from(rows).context("Vortex row count exceeds Parquet limit")?;
+    let window = (max_rows * 64).min(1 << 20);
+    Ok((0..rows)
+        .step_by(window as usize)
+        .map(move |start| start..(start + window).min(rows)))
+}
+
 fn read_batches(
     file: &VortexFile,
     schema: Arc<Schema>,
     runtime: &SingleThreadRuntime,
+    range: Range<u64>,
+    max_rows: u64,
 ) -> Result<impl RecordBatchReader + 'static> {
-    // Limit rows before Vortex materializes fixed-width Arrow arrays.
-    let max_rows = rows_for_bytes(&schema, WRITE_BYTES).min(DEFAULT_MAX_SPLIT_ROWS);
     Ok(file
         .scan()?
+        .with_row_range(range)
         .with_split_by(SplitBy::LayoutSubSplitting { max_rows })
         .with_some_max_splits_in_flight(NonZeroUsize::new(1))
         .into_record_batch_reader(schema, runtime)?)
@@ -255,6 +285,17 @@ mod tests {
     };
 
     #[test]
+    fn large_scans_plan_only_a_window_of_splits() -> Result<()> {
+        let mut ranges = scan_ranges(1 << 40, 2048)?;
+        let first = ranges.next().unwrap();
+        assert_eq!(first.start, 0);
+        assert!(first.end <= 2048 * 64);
+        assert_eq!(ranges.next().unwrap().start, first.end);
+        assert!(scan_ranges(i64::MAX as u64 + 1, 2048).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn oversized_binary_must_leave_room_for_the_page_header() {
         let schema = Schema::new(vec![Field::new(
             "bytes",
@@ -298,7 +339,14 @@ mod tests {
         let file = runtime.block_on(session.open_options().open_path(&input))?;
         let schema = arrow_schema(&session, file.dtype())?;
         let mut rows = 0;
-        for batch in read_batches(&file, Arc::new(schema), &runtime)? {
+        let limit = rows_for_bytes(&schema, WRITE_BYTES);
+        for batch in read_batches(
+            &file,
+            Arc::new(schema),
+            &runtime,
+            0..file.row_count(),
+            limit,
+        )? {
             let count = batch?.num_rows();
             assert!(count <= 2048, "read {count} wide rows at once");
             rows += count;

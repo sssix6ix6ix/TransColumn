@@ -182,6 +182,24 @@ def compact_vortex(root):
     check(output, table)
 
 
+def bounded_binary_index(root):
+    import vortex as vx
+
+    # A maximum with an all-0xff prefix cannot be rounded up when truncated.
+    # After dictionary fallback every page would retain the full maximum.
+    source, output = root / "maxima.vortex", root / "maxima.parquet"
+    value = b"\xff" * ((1 << 20) + 1)
+    table = pa.table({"raw.bytes": [value] * 5, "index": range(5)})
+    vx.io.write(table, str(source))
+    subprocess.run([CLI, "convert", source, output, "--compression", "zstd"], check=True)
+    with pq.ParquetFile(output) as result:
+        group = result.metadata.row_group(0)
+        if group.column(0).has_column_index or output.stat().st_size >= len(value):
+            raise ValueError(f"unbounded binary page statistics: {output.stat().st_size} bytes")
+        if not group.column(1).has_column_index or not result.read().equals(table):
+            raise ValueError("lost numeric index or changed column data")
+
+
 def bounded_group_bytes(root):
     import vortex as vx
 
@@ -214,6 +232,7 @@ def vortex_interoperability(root):
     zero_width_binary(root)
     compact_vortex(root)
     bounded_group_bytes(root)
+    bounded_binary_index(root)
     run_end = CLI.parent / "examples/run_end"
     generate(root)
     source = root / "mixed.vortex"
