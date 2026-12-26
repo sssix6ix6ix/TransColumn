@@ -10,6 +10,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import vortex as vx
 
+from parquet_fixtures import generate
+
 
 def convert(binary, source, output, force=False):
     cmd = [binary, source, output]
@@ -31,41 +33,14 @@ def check(output, expected):
 
 
 def probe(binary, root):
-    source, output = root / "country.parquet", root / "country.vortex"
-    schema = pa.schema([pa.field("country", pa.string(), False),
-                        pa.field("note", pa.string()), pa.field("id", pa.int64(), False)])
-    n = 4096
-    country = ["Russia"] * 2048 + ["China"] * 2048 + ["Japan"] * 2048 + ["A", "B"] * 1024
-    note = [None if i % 7 == 0 else str(i) for i in range(2 * n)]
-    table = pa.table([country, note, range(2 * n)], schema=schema)
-    pq.write_table(table, source, row_group_size=n, compression="snappy", data_page_version="2.0")
-    decisions, _ = convert(binary, source, output)
-    if decisions != ["0 country RunEnd 2", "0 note Arrow nullable", "0 id Arrow non-UTF8",
-                     "1 country Arrow bit-packed", "1 note Arrow nullable", "1 id Arrow non-UTF8"]:
-        raise ValueError(decisions)
-    check(output, pq.read_table(source))
-    print(*decisions, sep="\n", flush=True)
-    output.unlink()
-
-    # Keep the original three-run experiment as a regression check.
-    values = ["Russia"] * 500000 + ["China"] * 300000 + ["Japan"] * 200000
-    single = pa.table([values], schema=pa.schema([schema.field(0)]))
-    pq.write_table(single, source, max_rows_per_page=1000000, data_page_size=16 << 20)
-    decisions, _ = convert(binary, source, output)
-    if decisions != ["0 country RunEnd 3"]:
-        raise ValueError(decisions)
-    check(output, single)
-    output.unlink()
-
-    # Force dictionary overflow, followed by PLAIN data pages.
-    pq.write_table(table.select(["country"]).set_column(
-        0, schema.field(0), pa.array([str(i) for i in range(2 * n)])),
-        source, dictionary_pagesize_limit=128, write_batch_size=64)
-    decisions, _ = convert(binary, source, output)
-    if decisions != ["0 country Arrow PLAIN"]:
-        raise ValueError(decisions)
-    check(output, pq.read_table(source))
-    output.unlink()
+    for name, case in generate(root).items():
+        output = root / f"{name}.vortex"
+        decisions, _ = convert(binary, root / f"{name}.parquet", output)
+        if decisions != case["decisions"]:
+            raise ValueError(f"{name}: expected {case['decisions']}, got {decisions}")
+        with pa.ipc.open_file(root / f"{name}.arrow") as reference:
+            check(output, reference.read_all())
+        print(name, *decisions, sep="\n", flush=True)
 
 
 def benchmark(binary, root, runs):
