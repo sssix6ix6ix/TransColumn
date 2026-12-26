@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use polars_parquet_format::{CompressionCodec, ConvertedType, Encoding, Type};
 
-use crate::format::{ColumnMetaData, FileMetaData, LogicalType, RowGroup, SchemaElement};
+use super::format::{ColumnMetaData, FileMetaData, LogicalType, RowGroup, SchemaElement};
 
 // Readers select workarounds for all chunks in a file from one created_by tag.
 pub(super) struct Writer {
