@@ -1,18 +1,24 @@
-"""Verify joint Arrow/RLE conversion and benchmark against forced Arrow."""
+"""Verify Parquet to Vortex conversion and benchmark the physical layouts."""
 import argparse
 import base64
 from datetime import datetime
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
+import random
 import statistics
 import subprocess
+import sys
 import tempfile
+import time
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import vortex as vx
 
+from arrow_cases import arrow_cases
+from packed_cases import packed_cases
 from parquet_fixtures import countries, generate, publish, set_cpp_writer
 
 
@@ -326,11 +332,11 @@ def benchmark(binary, root, runs):
     n = 65536
     for length in (16, 256, 4096):
         base = (["Russia"] * length + ["China"] * length) * (n // (2 * length))
-        for mixed in (0, 2, 4):
+        for packed in (0, 2, 4):
             with pq.ParquetWriter(source, schema, compression="snappy",
                                   max_rows_per_page=n) as writer:
                 for g in range(4):
-                    values = base[:-128] + ["Russia", "China"] * 64 if g < mixed else base
+                    values = base[:-128] + ["Russia", "China"] * 64 if g < packed else base
                     writer.write_table(pa.table([values], schema=schema))
             expected = pq.read_table(source)
             samples = {"auto": [], "arrow": []}
@@ -338,7 +344,7 @@ def benchmark(binary, root, runs):
                 for mode in list(samples)[::(-1 if i % 2 else 1)]:
                     decisions, elapsed = convert(binary, source, output, mode == "arrow")
                     if mode == "auto" and decisions != [
-                        f"{g} country DictArray mixed RLE/bit-packed" if g < mixed
+                        f"{g} country BitPacked 1 mixed RLE/bit-packed" if g < packed
                         else f"{g} country RunEnd {n // length}" for g in range(4)
                     ]:
                         raise ValueError(decisions)
@@ -347,26 +353,127 @@ def benchmark(binary, root, runs):
                         samples[mode].append(elapsed)
                     output.unlink()
             medians = {k: statistics.median(v) for k, v in samples.items()}
-            print(json.dumps(dict(rows=n*4, run_length=length, mixed_share=mixed/4, fallback_share=0,
+            print(json.dumps(dict(rows=n*4, run_length=length, packed_share=packed/4,
+                                  mixed_share=packed/4, fallback_share=0,
                                   seconds=samples, median=medians,
                                   speedup=medians["arrow"]/medians["auto"])), flush=True)
+
+
+def measure(command, output, decision=None):
+    start = time.perf_counter()
+    # Capture only the single-group packed benchmark. Larger logs can fill a pipe.
+    with subprocess.Popen(command, stdout=subprocess.PIPE if decision else subprocess.DEVNULL,
+                          text=True) as child:
+        _, status, usage = os.wait4(child.pid, 0)
+        elapsed = time.perf_counter() - start
+        child.returncode = os.waitstatus_to_exitcode(status)
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, command)
+        if decision:
+            lines = child.stdout.read().splitlines()
+            if lines[:-1] != [f"0 country {decision}"]:
+                raise ValueError(f"{command}: unexpected path {lines}")
+    rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    return dict(seconds=elapsed, peak_rss_bytes=rss, output_bytes=output.stat().st_size)
+
+
+def packed_benchmark(binary, baseline, root, runs):
+    source, output = root / "countries.parquet", root / "countries.vortex"
+    values = ["Russia", "China"] * 500_000
+    random.Random(42).shuffle(values)
+    table = pa.Table.from_batches([countries(values)])
+    pq.write_table(table, source, compression="snappy", max_rows_per_page=len(values))
+    expected = pq.read_table(source)
+    if not expected.equals(table):
+        raise ValueError("benchmark input changed")
+    modes = [
+        ("packed", [binary, source, output], "BitPacked 1 mixed RLE/bit-packed"),
+        ("u32", [binary, source, output, "--u32"], "Dict u32 mixed RLE/bit-packed"),
+        ("baseline", [baseline, source, output], "Arrow bit-packed"),
+        ("stock", [binary, source, output, "--stock"], "Arrow forced"),
+    ]
+    samples = {name: [] for name, *_ in modes}
+    for i in range(runs + 1):
+        for name, command, decision in modes:
+            sample = measure(command, output, decision)
+            check(output, expected)
+            output.unlink()
+            if i:
+                samples[name].append(sample)
+        modes = modes[1:] + modes[:1]
+    for name, results in samples.items():
+        median = {key: statistics.median(r[key] for r in results) for key in results[0]}
+        print(json.dumps(dict(tool=name, rows=len(values), median=median, samples=results)))
+    if max(s["output_bytes"] for s in samples["packed"]) >= min(
+            s["output_bytes"] for s in samples["u32"]):
+        raise ValueError("packing did not reduce the u32 file")
+
+
+def compression_benchmark(binary, inspector, root, runs):
+    import duckdb
+
+    modes = {"auto": [], "flat": ["--arrow"], "stock": ["--stock"]}
+    cases = {
+        "table": "i, if(i%7=0,null,'town-'||(i%1000)) as city, hash(i) as value",
+        "compact": "(hash(i)%2 = 0) as flag",
+        "hash": "hash(i) as value",
+    }
+    output = root / "measured.vortex"
+    for case, columns in cases.items():
+        source = root / f"measured-{case}.parquet"
+        with duckdb.connect(config={"threads": 1}) as db:
+            relation = db.sql(f"select {columns} from range(1000000) t(i)")
+            relation.write_parquet(str(source), compression="snappy", row_group_size=122880)
+            expected = relation.to_arrow_table()
+        if not pq.read_table(source).equals(expected):
+            raise ValueError(f"{case}: input differs from DuckDB")
+        samples = {mode: [] for mode in modes}
+        order = list(modes)
+        for iteration in range(runs + 1):
+            for mode in order:
+                result = measure([binary, source, output, *modes[mode]], output)
+                check(output, expected)
+                sizes = json.loads(subprocess.check_output([inspector, output]))
+                if set(sizes) != set(expected.column_names) or sum(sizes.values()) > result["output_bytes"]:
+                    raise ValueError(f"{case}: invalid segment sizes {sizes}")
+                result.update({f"{name}_bytes": size for name, size in sizes.items()})
+                if iteration:
+                    samples[mode].append(result)
+                output.unlink()
+            order = order[1:] + order[:1]
+        for mode, results in samples.items():
+            median = {key: statistics.median(r[key] for r in results) for key in results[0]}
+            print(json.dumps(dict(case=case, mode=mode, median=median, samples=results)), flush=True)
+        if case == "table" and max(r["output_bytes"] for r in samples["auto"]) >= min(
+                r["output_bytes"] for r in samples["flat"]):
+            raise ValueError("adaptive compression did not reduce the flat file")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=0)
+    parser.add_argument("--compression", action="store_true", help="benchmark Arrow compression")
+    parser.add_argument("--baseline", type=Path, help="benchmark against a pre-CFF-100 run_end binary")
     args = parser.parse_args()
+    if args.compression and (args.baseline or not args.runs):
+        parser.error("--compression requires --runs and excludes --baseline")
+    if args.baseline and not args.runs:
+        parser.error("--baseline requires --runs")
     if args.runs < 0:
         parser.error("negative runs")
-    cmd = ["cargo", "build", "--locked", "--example", "run_end", "--message-format=json"]
+    cmd = ["cargo", "build", "--locked", "--features", "vortex", "--example", "run_end", "--message-format=json"]
     if args.runs:
         cmd.append("--release")
+    if args.compression:
+        cmd.extend(["--example", "vortex_bytes"])
     events = map(json.loads, subprocess.check_output(cmd, text=True).splitlines())
-    binary = next(e["executable"] for e in events if e.get("executable")
-                  and e["target"]["name"] == "run_end")
+    binaries = {e["target"]["name"]: e["executable"] for e in events if e.get("executable")}
+    binary = binaries["run_end"]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         probe(binary, root)
+        packed_cases(binary, root, check)
+        arrow_cases(binary, root, check)
         external_column(binary, root)
         int96_dates(binary, root)
         legacy_v2(binary, root)
@@ -385,5 +492,9 @@ if __name__ == "__main__":
         multiple_batches(binary, root)
         wrong_count(binary, root)
         check_publication(root)
-        if args.runs:
-            benchmark(binary, Path(directory), args.runs)
+        if args.compression:
+            compression_benchmark(binary, binaries["vortex_bytes"], root, args.runs)
+        elif args.baseline:
+            packed_benchmark(binary, args.baseline, root, args.runs)
+        elif args.runs:
+            benchmark(binary, root, args.runs)

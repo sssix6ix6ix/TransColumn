@@ -321,6 +321,33 @@ fn compact_isolates_oversized_groups_next_to_empty_groups() -> Result<()> {
 }
 
 #[test]
+fn compact_includes_exact_fit_across_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [a, b] = ["a.parquet", "b.parquet"].map(|name| dir.path().join(name));
+    write_int_groups(&b, &[&[7]], None)?;
+    write_int_groups(&a, &[&[42, 13]], None)?;
+    let expected = [chunks(&a)?, chunks(&b)?].concat();
+    let target_bytes: u64 = expected.iter().map(|chunk| chunk.len() as u64).sum();
+
+    let exact = dir.path().join("exact");
+    compact(dir.path(), &exact, target_bytes)?;
+    assert_eq!(fs::read_dir(&exact)?.count(), 1);
+    let part = exact.join("part-00000.parquet");
+    assert_eq!(chunks(&part)?, expected);
+    assert_eq!(rows(&part)?, [rows(&a)?, rows(&b)?].concat());
+
+    let split = dir.path().join("split");
+    compact(dir.path(), &split, target_bytes - 1)?;
+    assert_eq!(fs::read_dir(&split)?.count(), 2);
+    for (i, input) in [a, b].iter().enumerate() {
+        let part = split.join(format!("part-{i:05}.parquet"));
+        assert_eq!(chunks(&part)?, chunks(input)?);
+        assert_eq!(rows(&part)?, rows(input)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn merge_and_compact_accept_reordered_key_value_metadata() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let a = dir.path().join("a.parquet");
