@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, Take, Write};
 
-use crate::format::{ColumnMetaData, PageHeader, ThriftValue};
+use crate::format::{ColumnMetaData, PageHeader, RecordingReader, ThriftValue};
 
 /// Parquet compression for dictionary and data pages.
 #[derive(Clone, Copy, Debug)]
@@ -120,21 +120,6 @@ fn level_length(header: &PageHeader) -> Result<usize> {
         "invalid V2 level lengths"
     );
     Ok(prefix)
-}
-
-// Capture the original compact Thrift bytes so that checking a page header
-// never changes its wire representation in the copy path.
-struct HeaderReader<'a, R> {
-    input: &'a mut R,
-    bytes: &'a mut Vec<u8>,
-}
-
-impl<R: Read> Read for HeaderReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.input.read(buf)?;
-        self.bytes.extend_from_slice(&buf[..n]);
-        Ok(n)
-    }
 }
 
 #[derive(Default)]
@@ -265,7 +250,7 @@ pub(super) fn transfer(
     let mut bytes = Vec::new();
     while data.limit() > 0 {
         buf.clear();
-        let reader = HeaderReader {
+        let reader = RecordingReader {
             input: &mut *data,
             bytes: &mut buf,
         };

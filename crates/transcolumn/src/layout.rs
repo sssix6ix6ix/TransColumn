@@ -9,7 +9,7 @@ use polars_parquet_format::{
 
 use crate::{
     Compression, Input,
-    format::{ColumnChunk, RowGroup},
+    format::{ColumnChunk, ColumnMetaData, RecordingReader, RowGroup},
     pages,
 };
 
@@ -45,38 +45,57 @@ pub(super) fn write_group(
         if let Some(index) = index {
             column.offset_index_offset = Some(indexes.stream_position()?.try_into()?);
             column.offset_index_length = Some(write_offset_index(&index, indexes)?);
+            let pages = index.page_locations.len();
+            drop(index);
+            copy_column_index(input, indexes, column, pages)?;
         }
-        relocate(
-            input,
-            indexes,
-            &mut column.column_index_offset,
-            column.column_index_length,
-        )?;
     }
     group.total_compressed_size = Some(compressed_size(group)?.try_into()?);
     // Keep each group's chunks contiguous, followed by its Bloom filters.
     for column in &mut group.columns {
         let meta = column.meta_data.as_mut().unwrap();
-        if let (Some(offset), None) = (meta.bloom_filter_offset, meta.bloom_filter_length) {
-            // Older writers store the bitset length only in the filter header.
-            let available = i64::try_from(input.end)?
-                .checked_sub(offset)
-                .context("invalid Bloom filter offset")?;
-            let mut range = input.range(offset, available)?;
-            let header = BloomFilterHeader::read_from_in_protocol(
-                &mut TCompactInputProtocol::new(&mut range, 1 << 20),
-            )?;
-            ensure!(header.num_bytes >= 0, "invalid Bloom filter length");
-            let header_len = available - range.limit() as i64;
-            meta.bloom_filter_length = Some((header_len + i64::from(header.num_bytes)).try_into()?);
-        }
-        relocate(
-            input,
-            out,
-            &mut meta.bloom_filter_offset,
-            meta.bloom_filter_length,
-        )?;
+        copy_bloom_filter(input, out, meta)?;
     }
+    Ok(())
+}
+
+fn copy_bloom_filter(input: &mut Input, out: &mut File, meta: &mut ColumnMetaData) -> Result<()> {
+    let Some(offset) = meta.bloom_filter_offset else {
+        ensure!(
+            meta.bloom_filter_length.is_none(),
+            "missing Bloom filter offset"
+        );
+        return Ok(());
+    };
+    let available = i64::try_from(input.end)?
+        .checked_sub(offset)
+        .context("invalid Bloom filter offset")?;
+    let mut range = input.range(offset, available)?;
+    let mut bytes = Vec::new();
+    let reader = RecordingReader {
+        input: &mut range,
+        bytes: &mut bytes,
+    };
+    let header =
+        BloomFilterHeader::read_from_in_protocol(&mut TCompactInputProtocol::new(reader, 1 << 20))?;
+    let bitset_len = u64::try_from(header.num_bytes)?;
+    ensure!(
+        bitset_len > 0 && bitset_len % 32 == 0 && bitset_len <= range.limit(),
+        "invalid split-block Bloom filter size"
+    );
+    // Older writers store the bitset length only in the filter header.
+    let len = i32::try_from(bytes.len() as u64 + bitset_len)?;
+    ensure!(
+        meta.bloom_filter_length.is_none_or(|n| n == len),
+        "inconsistent Bloom filter length"
+    );
+    meta.bloom_filter_length = Some(len);
+    meta.bloom_filter_offset = Some(out.stream_position()?.try_into()?);
+    out.write_all(&bytes)?;
+    ensure!(
+        io::copy(&mut std::io::Read::take(range, bitset_len), out)? == bitset_len,
+        "truncated Bloom filter"
+    );
     Ok(())
 }
 
@@ -127,24 +146,29 @@ pub(super) fn finish_indexes(
     Ok(())
 }
 
-fn relocate(
+fn copy_column_index(
     input: &mut Input,
-    out: &mut (impl Write + Seek),
-    offset: &mut Option<i64>,
-    len: Option<i32>,
+    out: &mut tempfile::SpooledTempFile,
+    column: &mut ColumnChunk,
+    pages: usize,
 ) -> Result<()> {
     ensure!(
-        offset.is_some() == len.is_some(),
-        "incomplete auxiliary range"
+        column.column_index_offset.is_some() == column.column_index_length.is_some(),
+        "incomplete column index"
     );
-    if let (Some(start), Some(len)) = (offset, len) {
-        let mut data = input.range(*start, len.into())?;
-        *start = out.stream_position()?.try_into()?;
-        ensure!(
-            io::copy(&mut data, out)? == len as u64,
-            "truncated auxiliary data"
-        );
-    }
+    let Some(offset) = column.column_index_offset else {
+        return Ok(());
+    };
+    let mut range = input.range(offset, column.column_index_length.unwrap().into())?;
+    column.column_index_offset = Some(out.stream_position()?.try_into()?);
+    let mut buffer = BufWriter::new(out);
+    let reader = RecordingReader {
+        input: &mut range,
+        bytes: &mut buffer,
+    };
+    crate::format::check_column_index(&mut TCompactInputProtocol::new(reader, 128 << 20), pages)?;
+    ensure!(range.limit() == 0, "invalid column index length");
+    buffer.flush()?;
     Ok(())
 }
 

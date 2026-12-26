@@ -81,29 +81,40 @@ def interoperability(root):
         print(writer, "OK", len(sizes), "groups,", len(parts), "parts", flush=True)
 
 
-def check_legacy_writer(root):
-    directory = root / "writer-versions"
-    directory.mkdir()
-    old, new = directory / "a.parquet", directory / "b.parquet"
-    table = pa.table({"id": pa.array([42, 43], type=pa.int32())})
-    for path, version in [(old, "1.0"), (new, "2.0")]:
-        pq.write_table(table, path, compression="snappy", store_schema=False,
-                       data_page_version=version)
+def set_cpp_writer(path, version):
     # Keep the Thrift string length unchanged when simulating the old writer.
-    original = pq.read_metadata(old).created_by.encode()
-    legacy = b"parquet-cpp version 1.5.1".ljust(len(original))
-    data = old.read_bytes()
-    if data.count(original) != 1 or len(original) != len(legacy):
+    original = pq.read_metadata(path).created_by.encode()
+    tag = f"parquet-cpp version {version}".encode().ljust(len(original))
+    data = path.read_bytes()
+    if data.count(original) != 1 or len(original) != len(tag):
         raise ValueError("unexpected fixture writer tag")
-    old.write_bytes(data.replace(original, legacy))
+    path.write_bytes(data.replace(original, tag))
+
+
+def check_legacy_writer(root, version=None):
+    directory = root / "writer-versions"
+    directory.mkdir(parents=True)
+    old, new = directory / "a.parquet", directory / "b.parquet"
+    # This pair of raw INT32s is also a valid Snappy stream of length eight.
+    values = [42, 43] if version is None else [33623048, 67175427]
+    table = pa.table({"id": pa.array(values, type=pa.int32())})
+    for path, page_version in [(old, "1.0"), (new, "2.0")]:
+        pq.write_table(table, path, compression="snappy", store_schema=False,
+                       data_page_version=page_version, use_dictionary=version is None)
+    set_cpp_writer(old, "1.5.1")
+    if version is not None:
+        set_cpp_writer(new, version)
     for path in (old, new):
         check(path, table)
+    converted = root / "converted.parquet"
+    subprocess.run([CLI, "convert", new, converted, "--compression", "zstd"], check=True)
+    check(converted, table)
     for args in [["merge", old, new], ["compact", directory]]:
         out = root / f"mixed-{args[0]}"
         result = subprocess.run([CLI, *args, "-o", out], capture_output=True)
         if result.returncode == 0 or b"incompatible created_by" not in result.stderr or out.exists():
             raise ValueError(f"{args[0]} did not reject incompatible writers: {result.stderr!r}")
-    print("legacy writer compatibility OK", flush=True)
+    print("legacy writer compatibility OK", version or "current", flush=True)
 
 
 def measure(command, output):
@@ -160,7 +171,8 @@ if __name__ == "__main__":
         parser.error("expected positive rows and nonnegative runs")
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
-        check_legacy_writer(Path(tmp))
+        for version in [None, "2", "2.0", "2.0.0", "2.0.0.1"]:
+            check_legacy_writer(Path(tmp) / str(version), version)
         interoperability(Path(tmp))
         if args.runs:
             benchmark(Path(tmp), args.runs, args.rows)

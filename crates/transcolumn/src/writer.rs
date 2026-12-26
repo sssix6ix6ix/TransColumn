@@ -23,25 +23,13 @@ impl Writer {
         let (app, version) = name.split_once(" version ").unwrap_or((name, ""));
         let mr = app.trim() == "parquet-mr";
         let cpp = app.trim() == "parquet-cpp";
-        let numeric = version
-            .trim_start()
-            .split(|c: char| !c.is_ascii_digit() && c != '.')
-            .next()
-            .unwrap_or_default();
-        let mut parts = numeric.split('.').map(str::parse::<i32>);
-        let parsed = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => {
-                Some((major, minor, patch))
-            }
-            _ => None,
-        };
-        let number = parsed.unwrap_or_default();
+        let number = arrow_version(version);
         let legacy_binary_stats = mr && number < (1, 8, 0);
         let modern_java = !app.trim().is_empty()
             && !version.is_empty()
             && !name.contains(['(', ')', '\n', '\r'])
             && if mr {
-                !legacy_binary_stats && version == numeric
+                !legacy_binary_stats && version == format!("{}.{}.{}", number.0, number.1, number.2)
             } else {
                 !app.starts_with("parquet-mr")
             };
@@ -94,6 +82,29 @@ impl Writer {
                         || !(binary || unsigned_or_unknown(field))))
         })
     }
+}
+
+// Arrow retains already parsed components and defaults omitted ones to zero.
+// Only the patch component can have a suffix without a separating dot.
+fn arrow_version(text: &str) -> (i32, i32, i32) {
+    let text = text.split_once(" (").map_or(text, |(version, _)| version);
+    let mut parts = text.trim_ascii().splitn(3, '.');
+    let mut number = [0; 3];
+    for (i, slot) in number.iter_mut().enumerate() {
+        let Some(mut part) = parts.next() else { break };
+        if i == 2 {
+            part = part
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or_default();
+        }
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            break;
+        }
+        let Ok(value) = part.parse() else { break };
+        *slot = value;
+    }
+    number.into()
 }
 
 fn java_sensitive(meta: &ColumnMetaData, binary: bool) -> bool {

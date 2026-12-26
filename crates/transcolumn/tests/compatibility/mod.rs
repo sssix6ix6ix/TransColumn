@@ -635,3 +635,24 @@ fn large_files_have_consistent_row_group_ordinals() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn auxiliary_lengths_must_cover_the_whole_index_or_bloom_filter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.parquet");
+    for (filter, change) in [(true, -16), (true, 1), (false, -1), (false, 1)] {
+        fixture(&input, true, true, 0, "id")?;
+        edit_footer(&input, |_, meta| {
+            let col = &mut meta.row_groups[0].columns[0];
+            let length = if filter {
+                &mut col.meta_data.as_mut().unwrap().bloom_filter_length
+            } else {
+                &mut col.column_index_length
+            };
+            *length.as_mut().unwrap() += change;
+            Ok(())
+        })?;
+        reject_invalid_chunks(&input)?;
+    }
+    Ok(())
+}
