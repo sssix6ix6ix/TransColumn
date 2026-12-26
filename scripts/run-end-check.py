@@ -1,6 +1,8 @@
 """Verify joint Arrow/RLE conversion and benchmark against forced Arrow."""
 import argparse
+import base64
 from datetime import datetime
+from decimal import Decimal
 import json
 from pathlib import Path
 import statistics
@@ -142,6 +144,99 @@ def plain_column(binary, root):
     check(output, table)
 
 
+def overlapping_columns(binary, root):
+    source = root / "overlap.parquet"
+    schema = pa.schema([pa.field(name, pa.int32(), False) for name in ("a", "b")])
+    table = pa.table([[3, 4], [5, 6]], schema=schema)
+    pq.write_table(table, source, compression="none", use_dictionary=False,
+                   data_page_version="2.0", write_statistics=False, write_page_checksum=True)
+    group = pq.read_metadata(source).row_group(0)
+    a, b = group.column(0), group.column(1)
+    if a.total_compressed_size != b.total_compressed_size or b.data_page_offset >= 64:
+        raise ValueError("unexpected chunk sizes")
+    data = source.read_bytes()
+    # Both offsets fit in one Compact Thrift byte. The CRC of a remains valid.
+    marker = bytes([0x26, 2 * b.data_page_offset, 0x49])
+    if data.count(marker) != 1:
+        raise ValueError("unexpected data page offset")
+    source.write_bytes(data.replace(marker, bytes([0x26, 2 * a.data_page_offset, 0x49])))
+    expect_rejection(binary, source, "overlapping column chunks")
+
+
+def v2_counts(binary, root):
+    source = root / "v2-counts.parquet"
+    table = pa.table({"id": pa.array([4, 5, 6], pa.int32())})
+    pq.write_table(table, source, compression="none", use_dictionary=False,
+                   data_page_version="2.0", write_statistics=False, write_page_checksum=True)
+    data = source.read_bytes()
+    # DataPageHeaderV2: three values, no NULLs, three rows. Change only num_rows.
+    marker = bytes.fromhex("4c 15 06 15 00 15 06")
+    if data.count(marker) != 1:
+        raise ValueError("unexpected V2 header")
+    source.write_bytes(data.replace(marker, marker[:-1] + bytes([4])))
+    expect_rejection(binary, source, "invalid V2 counts")
+
+
+def write_with_metadata(source, table, entries):
+    with pq.ParquetWriter(source, table.schema, store_schema=False,
+                          store_decimal_as_integer=True) as writer:
+        writer.add_key_value_metadata(entries)
+        writer.write_table(table)
+    if pq.read_metadata(source).metadata != entries:
+        raise ValueError("unexpected footer metadata")
+
+
+def conflicting_schema(binary, root):
+    for name, value, actual, hint in [
+        ("zone", 0, pa.timestamp("us"), pa.timestamp("us", tz="America/New_York")),
+        ("timestamp", 1_000_000_000, pa.timestamp("ns"), pa.timestamp("us")),
+        ("decimal", Decimal("12.34"), pa.decimal128(9, 2), pa.decimal64(9, 0)),
+        ("uuid", bytes(range(16)), pa.uuid(), pa.binary(16)),
+    ]:
+        source = root / f"stale-{name}.parquet"
+        table = pa.table({"id": pa.array([value], actual)})
+        ipc = pa.schema([("id", hint)]).serialize()
+        write_with_metadata(source, table, {b"ARROW:schema": base64.b64encode(ipc)})
+        expect_rejection(binary, source, "conflicting Arrow schema")
+
+
+def temporal_types(binary, root):
+    wall = pa.array([0, 5_000_000, None], type=pa.time64("us"))
+    table = pa.table({"t": wall, "u": wall})
+    check_both_modes(binary, root, "local-time", table)
+    source = root / "adjusted-time.parquet"
+    pq.write_table(table, source, store_schema=False)
+    data = source.read_bytes()
+    # Flip only TIME.isAdjustedToUTC for the second field.
+    marker = bytes.fromhex("18 01 75 6c 7c 12 1c 2c")
+    if data.count(marker) != 1:
+        raise ValueError("unexpected TIME annotation")
+    source.write_bytes(data.replace(marker, marker.replace(b"\x12", b"\x11")))
+    expect_rejection(binary, source, "UTC-adjusted TIME")
+
+    instants = pa.array([0, None], type=pa.timestamp("us", tz="America/New_York"))
+    check_both_modes(binary, root, "named-zone", pa.table({"t": instants}), store_schema=True)
+
+
+def virtual_index(binary, root):
+    source = root / "range-index.parquet"
+    table = pa.table({"n": [2, 4, 6]})
+    index = dict(kind="range", name="id", start=10, stop=16, step=2)
+    pandas = {b"pandas": json.dumps({"index_columns": [index]}).encode()}
+    embedded = table.schema.with_metadata(pandas).serialize()
+    for entries in (pandas, {b"ARROW:schema": base64.b64encode(embedded)}):
+        write_with_metadata(source, table, entries)
+        expect_rejection(binary, source, "RangeIndex")
+
+
+def wide_group(binary, root):
+    # 512 fields x 128 Arrow batches exceeds one Vortex tree's 65535-buffer limit.
+    n = 1 << 20
+    pattern = pa.Array.from_buffers(pa.bool_(), n, [None, pa.py_buffer(b"\x55" * (n // 8))])
+    schema = pa.schema([pa.field(f"flag{i}", pa.bool_(), False) for i in range(512)])
+    check_both_modes(binary, root, "wide", pa.table([pattern] * len(schema), schema=schema))
+
+
 def huge_count(binary, root):
     source = root / "huge-count.parquet"
     pq.write_table(pa.table({"id": pa.array([42, 43, 44], type=pa.int32())}), source,
@@ -162,18 +257,24 @@ def huge_count(binary, root):
     expect_rejection(binary, source, "row count mismatch")
 
 
-def check_both_modes(binary, root, name, table):
+def check_both_modes(binary, root, name, table, *, store_schema=False):
     source = root / f"{name}.parquet"
-    pq.write_table(table, source, store_schema=False, max_rows_per_page=table.num_rows)
+    pq.write_table(table, source, store_schema=store_schema, max_rows_per_page=table.num_rows,
+                   store_decimal_as_integer=True)
     for force in (False, True):
         output = root / f"{name}-{force}.vortex"
         convert(binary, source, output, force)
         check(output, table)
 
 
-def uuid_column(binary, root):
-    table = pa.table({"id": pa.array([bytes(range(16)), None], type=pa.uuid())})
-    check_both_modes(binary, root, "uuid", table)
+def logical_types(binary, root):
+    table = pa.table({
+        "id": pa.array([bytes(range(16)), None], type=pa.uuid()),
+        "date": pa.array([1_000_000_000, None], type=pa.timestamp("ns")),
+        "amount": pa.array([Decimal("12.34"), None], type=pa.decimal128(9, 2)),
+    })
+    for embedded in (False, True):
+        check_both_modes(binary, root, f"types-{embedded}", table, store_schema=embedded)
 
 
 def multiple_batches(binary, root):
@@ -270,8 +371,14 @@ if __name__ == "__main__":
         dictionary_offsets(binary, root)
         json_column(binary, root)
         plain_column(binary, root)
+        overlapping_columns(binary, root)
+        v2_counts(binary, root)
+        conflicting_schema(binary, root)
+        temporal_types(binary, root)
+        virtual_index(binary, root)
+        wide_group(binary, root)
         huge_count(binary, root)
-        uuid_column(binary, root)
+        logical_types(binary, root)
         multiple_batches(binary, root)
         wrong_count(binary, root)
         check_publication(root)

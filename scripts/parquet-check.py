@@ -154,17 +154,19 @@ def vortex_interoperability(root):
     print("Vortex OK", expected.num_rows, "rows, four codecs, nested schema rejected, empty file, no overwrite")
 
 
-def measure(command, output):
+def measure(command, output, *, conversion_timer=False):
     start = time.perf_counter()
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
+    with subprocess.Popen(command, stdout=subprocess.PIPE if conversion_timer else None) as child:
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
         elapsed = time.perf_counter() - start
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, command)
-        conversion = float(child.stdout.read())
-    rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return dict(seconds=elapsed, conversion_seconds=conversion, peak_rss_bytes=rss, output_bytes=output.stat().st_size)
+        rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        sample = dict(seconds=elapsed, peak_rss_bytes=rss, output_bytes=output.stat().st_size)
+        if conversion_timer:
+            sample["conversion_seconds"] = float(child.stdout.read())
+        return sample
 
 
 def benchmark(root, runs, rows):
@@ -190,25 +192,115 @@ print(time.perf_counter() - start)
     results = {key: [] for key in commands}
     for i in range(runs + 1):
         for key in list(commands)[::(-1 if i % 2 else 1)]:
-            sample = measure(commands[key], output)
+            sample = measure(commands[key], output, conversion_timer=True)
             if not pq.read_table(output).equals(expected):
                 raise ValueError(f"benchmark mismatch: {key}")
             output.unlink()
             if i:
                 results[key].append(sample)
+    report(results, rows=rows, input_bytes=source.stat().st_size)
+
+
+def report(results, **details):
     for name, samples in results.items():
         median = {key: statistics.median(s[key] for s in samples) for key in samples[0]}
-        print(json.dumps(dict(tool=name, rows=rows, input_bytes=source.stat().st_size,
-                              median=median, samples=samples)))
+        print(json.dumps(dict(tool=name, **details, median=median, samples=samples)), flush=True)
+
+
+def check_groups(path, group_rows, expected):
+    meta = pq.read_metadata(path)
+    if meta.num_rows != len(expected):
+        raise ValueError(f"unexpected row count: {path}")
+    for i in range(meta.num_row_groups):
+        group = meta.row_group(i)
+        if group.num_rows != group_rows:
+            raise ValueError(f"unexpected group boundaries: {path}")
+        if any(group.column(j).compression != "SNAPPY" for j in range(group.num_columns)):
+            raise ValueError(f"unexpected codec: {path}")
+    if not pq.read_table(path).equals(expected):
+        raise ValueError(f"unexpected schema, values or row order: {path}")
+
+
+def check_rewrite_failure(root):
+    source, damaged, output = (root / name for name in ("valid.parquet", "bad.parquet", "retry.parquet"))
+    table = pa.table({"id": [1, None, 3]})
+    pq.write_table(table, source, use_dictionary=False)
+    offset = pq.read_metadata(source).row_group(0).column(0).data_page_offset
+    raw = bytearray(source.read_bytes())
+    raw[offset] = 0  # End the Thrift page header before its required fields.
+    damaged.write_bytes(raw)
+    command = [CLI.parent / "examples/parquet_rewrite", output, source]
+    failure = subprocess.run([*command, damaged], capture_output=True)
+    if failure.returncode == 0 or output.exists():
+        raise ValueError(f"damaged second input left a result or passed: {failure}")
+    subprocess.run([*command, source], check=True)
+    if not pq.read_table(output).equals(pa.concat_tables([table, table])):
+        raise ValueError("invalid result after retry")
+    before = output.read_bytes()
+    if subprocess.run(command, capture_output=True).returncode == 0 or output.read_bytes() != before:
+        raise ValueError("rewrite replaced an existing file")
+    print("parquet-rs damaged second input, retry and no overwrite OK", flush=True)
+
+
+def benchmark_groups(root, runs, group_rows):
+    directory = root / str(group_rows)
+    directory.mkdir()
+    sources = [directory / f"{i}.parquet" for i in range(4)]
+    rows_per_file = 262144
+    with duckdb.connect(config={"threads": 1}) as db:
+        data = db.sql(f"""
+            select i, if(i%7=0,null,i%1000) as category, (hash(i) >> 1)::BIGINT as payload
+            from range({rows_per_file * len(sources)}) t(i)
+        """).to_arrow_table()
+    for i, source in enumerate(sources):
+        table = data.slice(i * rows_per_file, rows_per_file)
+        pq.write_table(table, source, compression="snappy", row_group_size=group_rows)
+        check_groups(source, group_rows, table)
+
+    output = root / "merged.parquet"
+    parts = root / "parts"
+    commands = {
+        "merge": [CLI, "merge", *sources, "-o", output],
+        "compact": [CLI, "compact", directory, "-o", parts, "--target-file-size", "512MB"],
+        "duckdb": [sys.executable, "-c", """
+import sys
+import duckdb
+with duckdb.connect(config={"threads": 1}) as db:
+    db.read_parquet(sys.argv[3:]).write_parquet(
+        sys.argv[1], compression="snappy", row_group_size=int(sys.argv[2]))
+""", output, str(group_rows), *sources],
+        "parquet-rs": [CLI.parent / "examples/parquet_rewrite", output, *sources],
+    }
+    results = {key: [] for key in commands}
+    order = list(commands)
+    for i in range(runs + 1):
+        for key in order:
+            path = parts / "part-00000.parquet" if key == "compact" else output
+            sample = measure(commands[key], path)
+            check_groups(path, group_rows, data)
+            path.unlink()
+            if key == "compact":
+                parts.rmdir()
+            if i:
+                results[key].append(sample)
+        order = order[1:] + order[:1]
+    report(results, rows=len(data), files=len(sources), group_rows=group_rows,
+           codec="snappy", input_bytes=sum(p.stat().st_size for p in sources))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vortex", action="store_true", help="also check the run_end Vortex files")
-    parser.add_argument("--runs", type=int, default=0)
-    parser.add_argument("--rows", type=int, default=1_000_000)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runs", type=int, default=0)
+    mode.add_argument("--group-runs", type=int, default=0, help="benchmark whole row groups")
+    parser.add_argument("--rows", type=int, help="convert benchmark rows (default 1000000)")
     args = parser.parse_args()
-    if args.rows < 1 or args.runs < 0:
+    if args.group_runs and args.rows is not None:
+        parser.error("--group-runs uses a fixed row count")
+    if args.rows is None:
+        args.rows = 1_000_000
+    if args.rows < 1 or min(args.runs, args.group_runs) < 0:
         parser.error("expected positive rows and nonnegative runs")
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
@@ -219,5 +311,9 @@ if __name__ == "__main__":
         interoperability(Path(tmp))
         if args.vortex:
             vortex_interoperability(Path(tmp))
+        if args.group_runs:
+            check_rewrite_failure(Path(tmp))
+            for size in (8192, 131072):
+                benchmark_groups(Path(tmp), args.group_runs, size)
         if args.runs:
             benchmark(Path(tmp), args.runs, args.rows)

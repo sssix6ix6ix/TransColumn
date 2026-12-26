@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use format::{FileMetaData, KeyValue, RowGroup, ThriftValue};
+use polars_parquet_format::FieldRepetitionType;
 use polars_parquet_format::thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol};
 use tempfile::NamedTempFile;
 
@@ -115,16 +116,30 @@ fn read_footer(
     Ok((end, meta, writer))
 }
 
-/// Read the raw Parquet footer for an Arrow decoder, checking column paths and
-/// types before the decoder replaces them with fields from the schema.
-/// Reject legacy compressed parquet-cpp chunks whose V2 flags are ambiguous.
+/// Read the raw footer for conversion of flat, local Parquet data through Arrow.
+/// Validate paths, types, chunk boundaries and page counts before decoding.
+/// Reject virtual pandas indexes and ambiguous legacy parquet-cpp compression.
 /// The file position after reading is unspecified.
 pub fn read_parquet_footer_for_arrow(file: &mut File) -> Result<Vec<u8>> {
     file.rewind()?;
     let mut bytes = Vec::new();
     let (end, meta, writer) = read_footer(&mut BufReader::new(&mut *file), &mut bytes)?;
-    let mut headers = BufReader::with_capacity(256, file);
-    for column in meta.row_groups.iter().flat_map(|group| &group.columns) {
+    metadata::check_no_virtual_index(meta.key_value_metadata.as_deref())?;
+    let fields = &meta.schema[1..];
+    ensure!(
+        fields.iter().all(|field| field.type_.is_some()
+            && matches!(
+                field.repetition_type,
+                Some(FieldRepetitionType::REQUIRED | FieldRepetitionType::OPTIONAL)
+            )),
+        "expected flat columns"
+    );
+    let mut chunks = Vec::new();
+    for (column, field) in meta
+        .row_groups
+        .iter()
+        .flat_map(|group| group.columns.iter().zip(fields))
+    {
         ensure!(column.file_path.is_none(), "external column not supported");
         ensure!(
             column.crypto_metadata.is_none() && column.encrypted_column_metadata.is_none(),
@@ -144,12 +159,24 @@ pub fn read_parquet_footer_for_arrow(file: &mut File) -> Result<Vec<u8>> {
             .unwrap_or(chunk.data_page_offset);
         let size = chunk.total_compressed_size;
         ensure!(
-            start >= 4 && size >= 0 && start as u64 + size as u64 <= end,
+            start >= 4 && size > 0 && start as u64 + size as u64 <= end,
             "invalid column byte range"
         );
-        if chunk.dictionary_page_offset.is_some() {
-            pages::check_dictionary_boundary(&mut headers, start, size, chunk.data_page_offset)?;
-        }
+        let limit = start as u64 + size as u64;
+        ensure!(
+            chunk.data_page_offset >= start && (chunk.data_page_offset as u64) < limit,
+            "invalid first data page offset"
+        );
+        let required = field.repetition_type == Some(FieldRepetitionType::REQUIRED);
+        chunks.push((start as u64, limit, chunk, required));
+    }
+    chunks.sort_unstable_by_key(|&(start, ..)| start);
+    let mut headers = BufReader::with_capacity(256, file);
+    let mut previous_end = 4;
+    for (start, limit, chunk, required) in chunks {
+        ensure!(start >= previous_end, "overlapping column chunks");
+        pages::check_flat_pages(&mut headers, start, limit, chunk, required)?;
+        previous_end = limit;
     }
     Ok(bytes)
 }
@@ -209,7 +236,7 @@ impl Part {
 
     fn finish(mut self) -> Result<tempfile::TempPath> {
         if self.footer.num_rows != self.source_rows {
-            metadata::check_row_count_change(self.footer.key_value_metadata.as_deref())?;
+            metadata::check_no_virtual_index(self.footer.key_value_metadata.as_deref())?;
         }
         // Arrow can reconstruct missing ordinals only if the entire file omits them.
         let groups = &mut self.footer.row_groups;

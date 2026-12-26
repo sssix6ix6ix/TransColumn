@@ -158,23 +158,6 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
             continue;
         }
         count += i64::from(page.num_values());
-        if let Page::DataPageV2 {
-            num_rows,
-            num_values,
-            num_nulls,
-            def_levels_byte_len,
-            rep_levels_byte_len,
-            ..
-        } = &page
-        {
-            ensure!(
-                num_rows == num_values
-                    && *num_nulls == 0
-                    && *def_levels_byte_len == 0
-                    && *rep_levels_byte_len == 0,
-                "invalid required V2 page"
-            );
-        }
         match page.encoding() {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 if runs.page(page.buffer(), page.num_values())? {
