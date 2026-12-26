@@ -188,6 +188,7 @@ def write_with_metadata(source, table, entries):
 
 def conflicting_schema(binary, root):
     for name, value, actual, hint in [
+        ("zone", 0, pa.timestamp("us"), pa.timestamp("us", tz="America/New_York")),
         ("timestamp", 1_000_000_000, pa.timestamp("ns"), pa.timestamp("us")),
         ("decimal", Decimal("12.34"), pa.decimal128(9, 2), pa.decimal64(9, 0)),
         ("uuid", bytes(range(16)), pa.uuid(), pa.binary(16)),
@@ -197,6 +198,24 @@ def conflicting_schema(binary, root):
         ipc = pa.schema([("id", hint)]).serialize()
         write_with_metadata(source, table, {b"ARROW:schema": base64.b64encode(ipc)})
         expect_rejection(binary, source, "conflicting Arrow schema")
+
+
+def temporal_types(binary, root):
+    wall = pa.array([0, 5_000_000, None], type=pa.time64("us"))
+    table = pa.table({"t": wall, "u": wall})
+    check_both_modes(binary, root, "local-time", table)
+    source = root / "adjusted-time.parquet"
+    pq.write_table(table, source, store_schema=False)
+    data = source.read_bytes()
+    # Flip only TIME.isAdjustedToUTC for the second field.
+    marker = bytes.fromhex("18 01 75 6c 7c 12 1c 2c")
+    if data.count(marker) != 1:
+        raise ValueError("unexpected TIME annotation")
+    source.write_bytes(data.replace(marker, marker.replace(b"\x12", b"\x11")))
+    expect_rejection(binary, source, "UTC-adjusted TIME")
+
+    instants = pa.array([0, None], type=pa.timestamp("us", tz="America/New_York"))
+    check_both_modes(binary, root, "named-zone", pa.table({"t": instants}), store_schema=True)
 
 
 def virtual_index(binary, root):
@@ -358,6 +377,7 @@ if __name__ == "__main__":
         overlapping_columns(binary, root)
         v2_counts(binary, root)
         conflicting_schema(binary, root)
+        temporal_types(binary, root)
         virtual_index(binary, root)
         wide_group(binary, root)
         huge_count(binary, root)
