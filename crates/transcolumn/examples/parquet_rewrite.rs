@@ -10,11 +10,12 @@ use parquet::{
         writer::SerializedFileWriter,
     },
 };
-use std::{env, fs::File};
+use std::{env, fs::File, path::PathBuf};
+use tempfile::NamedTempFile;
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let output = args.next().context("expected output path")?;
+    let output = PathBuf::from(args.next().context("expected output path")?);
     let inputs = args
         .map(|path| SerializedFileReader::new(File::open(path)?))
         .collect::<Result<Vec<_>, _>>()?;
@@ -26,8 +27,9 @@ fn main() -> Result<()> {
     let properties = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .build();
+    let mut staged = NamedTempFile::new_in(output.parent().context("missing output filename")?)?;
     let mut writer = SerializedFileWriter::new(
-        File::create_new(output)?,
+        staged.as_file_mut(),
         schema.root_schema_ptr(),
         properties.into(),
     )?;
@@ -58,5 +60,6 @@ fn main() -> Result<()> {
         }
     }
     writer.close()?;
+    staged.persist_noclobber(output)?;
     Ok(())
 }

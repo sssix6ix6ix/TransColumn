@@ -185,6 +185,27 @@ def check_groups(path, group_rows, expected):
         raise ValueError(f"unexpected schema, values or row order: {path}")
 
 
+def check_rewrite_failure(root):
+    source, damaged, output = (root / name for name in ("valid.parquet", "bad.parquet", "retry.parquet"))
+    table = pa.table({"id": [1, None, 3]})
+    pq.write_table(table, source, use_dictionary=False)
+    offset = pq.read_metadata(source).row_group(0).column(0).data_page_offset
+    raw = bytearray(source.read_bytes())
+    raw[offset] = 0  # End the Thrift page header before its required fields.
+    damaged.write_bytes(raw)
+    command = [CLI.parent / "examples/parquet_rewrite", output, source]
+    failure = subprocess.run([*command, damaged], capture_output=True)
+    if failure.returncode == 0 or output.exists():
+        raise ValueError(f"damaged second input left a result or passed: {failure}")
+    subprocess.run([*command, source], check=True)
+    if not pq.read_table(output).equals(pa.concat_tables([table, table])):
+        raise ValueError("invalid result after retry")
+    before = output.read_bytes()
+    if subprocess.run(command, capture_output=True).returncode == 0 or output.read_bytes() != before:
+        raise ValueError("rewrite replaced an existing file")
+    print("parquet-rs damaged second input, retry and no overwrite OK", flush=True)
+
+
 def benchmark_groups(root, runs, group_rows):
     directory = root / str(group_rows)
     directory.mkdir()
@@ -252,6 +273,7 @@ if __name__ == "__main__":
         check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
         if args.group_runs:
+            check_rewrite_failure(Path(tmp))
             for size in (8192, 131072):
                 benchmark_groups(Path(tmp), args.group_runs, size)
         if args.runs:
