@@ -110,6 +110,8 @@ def check_legacy_writer(root, version=None, legacy="version 1.5.1"):
 
 
 def vortex_interoperability(root):
+    import vortex as vx
+
     run_end = CLI.parent / "examples/run_end"
     generate(root)
     source = root / "mixed.vortex"
@@ -121,8 +123,8 @@ def vortex_interoperability(root):
 
     output = root / "restored.parquet"
     nested = root / "nested.vortex"
-    pq.write_table(pa.table({"items": [[1, 2], None]}), root / "nested.parquet")
-    subprocess.run([run_end, root / "nested.parquet", nested, "--arrow"], check=True)
+    # The forward run_end experiment accepts only flat, nonempty groups.
+    vx.io.write(pa.table({"items": [[1, 2], None]}), str(nested))
     failure = subprocess.run([CLI, "convert", nested, output, "--compression", "snappy"],
                              capture_output=True, text=True)
     if (failure.returncode != 1 or "flat" not in failure.stderr
@@ -140,9 +142,7 @@ def vortex_interoperability(root):
             raise ValueError(f"unexpected compression for {codec}")
     empty = root / "empty.vortex"
     schema = pa.schema([pa.field("payload", pa.binary())])
-    with pq.ParquetWriter(root / "empty.parquet", schema):
-        pass
-    subprocess.run([run_end, root / "empty.parquet", empty, "--arrow"], check=True)
+    vx.io.write(schema.empty_table(), str(empty))
     subprocess.run([CLI, "convert", empty, output, "--compression", "snappy"], check=True)
     check(output, schema.empty_table())
 
