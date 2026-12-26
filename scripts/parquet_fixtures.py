@@ -93,7 +93,7 @@ def generate(root):
     add_case("legacy_dictionary", [countries(["China"] * 100 + ["Japan"] * 100)],
              ["0 country RunEnd 2"], version="1.0")
     random.Random(42).shuffle(values)
-    add_case("shuffled", [countries(values)], ["0 country Arrow bit-packed"])
+    add_case("shuffled", [countries(values)], ["0 country BitPacked 2"])
 
     # Both groups take the direct path, but code 0 changes meaning at the boundary.
     add_case(
@@ -110,7 +110,7 @@ def generate(root):
     add_case(
         "mixed", mixed.to_batches(max_chunksize=4096),
         ["0 country RunEnd 2", "0 note Arrow nullable", "0 id Arrow non-UTF8",
-         "1 country Arrow bit-packed", "1 note Arrow nullable", "1 id Arrow non-UTF8"],
+         "1 country BitPacked 2", "1 note Arrow nullable", "1 id Arrow non-UTF8"],
         data_page_version="2.0",
     )
 

@@ -11,15 +11,23 @@ use vortex::{
         arrays::{DictArray, RunEnd, VarBinViewArray},
     },
     buffer::Buffer,
+    encodings::fastlanes::BitPacked,
 };
 
 pub enum Plan {
     Direct(Runs),
+    Packed {
+        dictionary: Vec<String>,
+        codes: Buffer<u32>,
+        width: u8,
+    },
     Arrow(&'static str),
 }
 #[derive(Default)]
 pub struct Runs {
-    dictionary: Vec<String>,
+    pub dictionary: Vec<String>,
+    dense: Option<Vec<u32>>,
+    baseline: bool,
     pub ends: Vec<u64>,
     pub codes: Vec<u32>,
     position: u64,
@@ -55,6 +63,20 @@ impl Runs {
         Ok(())
     }
 
+    // Before the first literal block, retain only the run boundaries. Once
+    // literals appear, all pages in this chunk share one vector of indices.
+    fn dense_codes(&mut self, position: u64) -> Result<&mut Vec<u32>> {
+        if self.dense.is_none() {
+            let mut codes = Vec::new();
+            codes.try_reserve(usize::try_from(position)?)?;
+            for (end, code) in self.ends.drain(..).zip(self.codes.drain(..)) {
+                codes.resize(usize::try_from(end)?, code);
+            }
+            self.dense = Some(codes);
+        }
+        Ok(self.dense.as_mut().unwrap())
+    }
+
     fn page(&mut self, mut bytes: &[u8], count: u32) -> Result<bool> {
         let width = *bytes.split_off_first().context("missing byte")?;
         ensure!(width <= 32, "invalid bit width");
@@ -72,20 +94,42 @@ impl Runs {
                 let remaining = end - position;
                 ensure!(groups > 0 && n <= remaining + 7, "invalid packed length");
                 let data = bytes
-                    .split_off(..groups as usize * width as usize)
+                    .split_off(
+                        ..(groups as usize)
+                            .checked_mul(width.into())
+                            .context("packed size overflow")?,
+                    )
                     .context("short bit-packed block")?;
                 // Only the last group may have up to seven padding indices.
                 let used = n.min(remaining);
-                for i in 0..used as usize {
-                    let bit = i * width as usize;
-                    let mut word = [0; 8];
-                    let len = (bit % 8 + width as usize).div_ceil(8);
-                    word[..len].copy_from_slice(&data[bit / 8..bit / 8 + len]);
-                    let id = (u64::from_le_bytes(word) >> (bit % 8)) & ((1u64 << width) - 1);
+                let dictionary_len = self.dictionary.len();
+                let mut codes = if self.baseline {
+                    None
+                } else {
+                    let codes = self.dense_codes(position)?;
+                    codes.try_reserve(used as usize)?;
+                    Some(codes)
+                };
+                // Parquet literals are LSB-first. Repack the validated numbers
+                // with Vortex's encoder, which transposes 1024-element blocks.
+                let mut bits = 0u64;
+                let mut available = 0;
+                let mut input = data.iter();
+                for _ in 0..used {
+                    while available < width {
+                        bits |= u64::from(*input.next().context("short packed code")?) << available;
+                        available += 8;
+                    }
+                    let id = (bits & ((1u64 << width) - 1)) as u32;
                     ensure!(
-                        id < self.dictionary.len() as u64,
+                        (id as usize) < dictionary_len,
                         "invalid packed dictionary code"
                     );
+                    if let Some(dst) = &mut codes {
+                        dst.push(id);
+                    }
+                    bits >>= width;
+                    available -= width;
                 }
                 position += used;
                 continue;
@@ -100,13 +144,32 @@ impl Runs {
                 "invalid dictionary code"
             );
             position += length;
-            self.ends.push(position);
-            self.codes.push(code);
+            if let Some(codes) = &mut self.dense {
+                codes.try_reserve(length as usize)?;
+                codes.resize(usize::try_from(position)?, code);
+            } else {
+                self.ends.push(position);
+                self.codes.push(code);
+            }
         }
         ensure!(position == end, "short page");
         self.position = end;
         Ok(packed)
     }
+}
+
+pub fn dictionary_array(
+    dictionary: &[String],
+    codes: &Buffer<u32>,
+    width: Option<u8>,
+    ctx: &mut ExecutionCtx,
+) -> Result<ArrayRef> {
+    let mut indices = codes.clone().into_array();
+    if let Some(width) = width {
+        indices = BitPacked::encode(&indices, width, ctx)?.into_array();
+    }
+    let values = VarBinViewArray::from_iter_str(dictionary).into_array();
+    Ok(DictArray::try_new(indices, values)?.into_array())
 }
 
 impl Runs {
@@ -122,7 +185,7 @@ impl Runs {
     }
 }
 
-pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
+pub fn plan(group: &dyn RowGroupReader, i: usize, baseline: bool) -> Result<Plan> {
     let meta = group.metadata();
     let chunk = meta.column(i);
     let col = chunk.column_descr();
@@ -138,7 +201,10 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
     {
         return Ok(Plan::Arrow("no dictionary"));
     }
-    let mut runs = Runs::default();
+    let mut runs = Runs {
+        baseline,
+        ..Default::default()
+    };
     let mut pages = group.get_column_page_reader(i)?;
     let mut fallback = None;
     let mut count = 0i64;
@@ -157,10 +223,13 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
             runs.dictionary(&buf, num_values)?;
             continue;
         }
-        count += i64::from(page.num_values());
+        count = count
+            .checked_add(i64::from(page.num_values()))
+            .context("page count overflow")?;
+        ensure!(count <= meta.num_rows(), "page row count mismatch");
         match page.encoding() {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
-                if runs.page(page.buffer(), page.num_values())? {
+                if runs.page(page.buffer(), page.num_values())? && baseline {
                     fallback = Some("bit-packed")
                 }
             }
@@ -171,7 +240,18 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
     ensure!(count == meta.num_rows(), "page row count mismatch");
     Ok(match fallback {
         Some(reason) => Plan::Arrow(reason),
-        None => Plan::Direct(runs),
+        None => match runs.dense {
+            Some(codes) => {
+                let max = codes.iter().copied().max().context("empty packed column")?;
+                let width = (u32::BITS - max.leading_zeros()).max(1) as u8;
+                Plan::Packed {
+                    dictionary: runs.dictionary,
+                    codes: codes.into(),
+                    width,
+                }
+            }
+            None => Plan::Direct(runs),
+        },
     })
 }
 
