@@ -99,6 +99,7 @@ impl Input {
             sum.checked_add(g.num_rows).filter(|_| g.num_rows >= 0)
         });
         ensure!(rows == Some(meta.num_rows), "invalid row count");
+        metadata::check_columns(&meta)?;
         let writer = writer::Writer::parse(meta.created_by.as_deref());
         writer.check_dictionary_sizes(&meta)?;
         Ok((
@@ -250,9 +251,7 @@ fn transform(
             "incompatible schema or metadata in {}",
             path.display()
         );
-        let columns = template.schema.iter().filter(|s| s.type_.is_some()).count();
         for group in groups {
-            ensure!(group.columns.len() == columns, "invalid column count");
             let size = layout::compressed_size(&group)?;
             if !part.footer.row_groups.is_empty()
                 && target.is_some_and(|limit| part.bytes.saturating_add(size) > limit)

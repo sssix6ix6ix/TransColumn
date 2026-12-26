@@ -3,13 +3,13 @@ use std::io::{self, BufWriter, Seek, Write};
 
 use anyhow::{Context, Result, ensure};
 use polars_parquet_format::{
-    BloomFilterHeader, OffsetIndex, PageType,
+    BloomFilterHeader, OffsetIndex,
     thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
 };
 
 use crate::{
     Compression, Input,
-    format::{ColumnChunk, PageHeader, RowGroup, ThriftValue},
+    format::{ColumnChunk, RowGroup},
     pages,
 };
 
@@ -35,8 +35,8 @@ pub(super) fn write_group(
     group.file_offset = Some(out.stream_position()?.try_into()?);
     group.total_byte_size = 0;
     for (i, column) in group.columns.iter_mut().enumerate() {
-        let index =
-            write_chunk(input, out, column, compression).with_context(|| format!("column {i}"))?;
+        let index = write_chunk(input, out, column, compression, group.num_rows)
+            .with_context(|| format!("column {i}"))?;
         let size = column.meta_data.as_ref().unwrap().total_uncompressed_size;
         group.total_byte_size = group
             .total_byte_size
@@ -148,7 +148,7 @@ fn relocate(
     Ok(())
 }
 
-fn read_index(input: &mut Input, column: &ColumnChunk) -> Result<Option<OffsetIndex>> {
+fn read_index(input: &mut Input, column: &ColumnChunk, rows: i64) -> Result<Option<OffsetIndex>> {
     ensure!(
         column.offset_index_offset.is_some() == column.offset_index_length.is_some(),
         "incomplete offset index"
@@ -160,21 +160,18 @@ fn read_index(input: &mut Input, column: &ColumnChunk) -> Result<Option<OffsetIn
     let index =
         OffsetIndex::read_from_in_protocol(&mut TCompactInputProtocol::new(&mut bytes, 128 << 20))?;
     ensure!(bytes.limit() == 0, "invalid offset index size");
+    // V1 headers lack row counts, so verify the ordering and group bounds here.
+    let locations = &index.page_locations;
+    ensure!(
+        locations
+            .windows(2)
+            .all(|pair| pair[0].first_row_index < pair[1].first_row_index)
+            && locations
+                .last()
+                .is_none_or(|page| page.first_row_index < rows.max(1)),
+        "invalid page index row range"
+    );
     Ok(Some(index))
-}
-
-fn check_page_ranges(index: &OffsetIndex, data_start: i64, chunk_end: i64) -> Result<()> {
-    let mut previous_end = data_start;
-    for page in &index.page_locations {
-        let size = i64::from(page.compressed_page_size);
-        let end = page.offset.checked_add(size).context("page end overflow")?;
-        ensure!(
-            page.offset >= previous_end && size > 0 && end <= chunk_end,
-            "indexed page overlaps another page or falls outside its column chunk"
-        );
-        previous_end = end;
-    }
-    Ok(())
 }
 
 fn write_chunk(
@@ -182,6 +179,7 @@ fn write_chunk(
     out: &mut File,
     column: &mut ColumnChunk,
     compression: Option<Compression>,
+    rows: i64,
 ) -> Result<Option<OffsetIndex>> {
     ensure!(
         column.file_path.is_none()
@@ -189,7 +187,7 @@ fn write_chunk(
             && column.encrypted_column_metadata.is_none(),
         "external or encrypted column"
     );
-    let mut index = read_index(input, column)?;
+    let mut index = read_index(input, column, rows)?;
     let meta = column
         .meta_data
         .as_mut()
@@ -221,52 +219,16 @@ fn write_chunk(
     let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
     let legacy_v2 = input.writer.legacy_v2;
     let mut data = input.range(start, meta.total_compressed_size)?;
-    let end = start
-        .checked_add(meta.total_compressed_size)
-        .context("column end overflow")?;
-    // Older writers use zero for the missing first data page. Verify that
-    // the whole chunk is one dictionary before relocating the offset to its end.
-    if meta.data_page_offset == 0 && meta.dictionary_page_offset.is_some() {
-        let header = PageHeader::read(&mut TCompactInputProtocol::new(&mut data, 16 << 20))?;
-        ensure!(
-            meta.num_values == 0
-                && index
-                    .as_ref()
-                    .is_none_or(|idx| idx.page_locations.is_empty())
-                && header.type_ == PageType::DICTIONARY_PAGE
-                && header.dictionary_page_header.is_some()
-                && u64::try_from(header.compressed_page_size)? == data.limit(),
-            "inconsistent dictionary-only chunk"
-        );
-        meta.data_page_offset = end;
-        data = input.range(start, meta.total_compressed_size)?;
-    }
-    ensure!(
-        (start..=end).contains(&meta.data_page_offset)
-            && (meta.data_page_offset < end || meta.num_values == 0),
-        "invalid data page offset"
-    );
-    if let Some(index) = &index {
-        check_page_ranges(index, meta.data_page_offset, end)?;
-    }
-    if let Some(codec) = compression.filter(|c| c.id() != meta.codec) {
-        pages::rewrite(&mut data, out, meta, index.as_mut(), codec, legacy_v2)?;
-    } else {
-        let shift = |offset: i64| -> Result<i64> {
-            dest.checked_add(offset - start)
-                .context("page offset overflow")
-        };
-        meta.data_page_offset = shift(meta.data_page_offset)?;
-        if let Some(index) = &mut index {
-            for page in &mut index.page_locations {
-                page.offset = shift(page.offset)?;
-            }
-        }
-        ensure!(
-            io::copy(&mut data, out)? == meta.total_compressed_size as u64,
-            "truncated column"
-        );
-    }
+    let target = compression.filter(|codec| codec.id() != meta.codec);
+    pages::transfer(
+        &mut data,
+        out,
+        meta,
+        index.as_mut(),
+        target,
+        legacy_v2,
+        rows,
+    )?;
     meta.dictionary_page_offset = meta.dictionary_page_offset.map(|_| dest);
     Ok(index)
 }
