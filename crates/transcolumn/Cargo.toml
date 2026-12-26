@@ -18,6 +18,8 @@ crc32fast = "1"
 anyhow = "1"
 # Stage outputs next to the destination and publish without overwriting.
 tempfile = "3"
+# Publish a complete compacted directory atomically without overwriting it.
+renamore = "0.3.2"
 
 [dev-dependencies]
 # Independent writer and reader for interoperability tests.

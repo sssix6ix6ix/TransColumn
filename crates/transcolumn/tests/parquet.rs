@@ -1,19 +1,20 @@
 use anyhow::Result;
 use parquet::{
-    basic::{Compression as Codec, Encoding, PageType},
-    data_type::Int32Type,
+    basic::{ColumnOrder, Compression as Codec, Encoding, PageType},
+    data_type::{DoubleType, FloatType, Int32Type},
     file::{
-        properties::{WriterProperties, WriterVersion},
+        metadata::KeyValue,
+        properties::{ReaderProperties, WriterProperties, WriterVersion},
         reader::{FileReader, SerializedFileReader},
         serialized_reader::ReadOptionsBuilder,
         writer::SerializedFileWriter,
     },
-    record::Row,
+    record::{Row, RowAccessor},
     schema::parser::parse_message_type,
 };
 use std::{
     fs::{self, File},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use transcolumn::{Compression, compact, convert, merge};
 
@@ -49,7 +50,13 @@ fn fixture(path: &Path, v2: bool, dictionary: bool, base: i32, name: &str) -> Re
 }
 
 fn open(path: &Path) -> Result<SerializedFileReader<File>> {
-    let options = ReadOptionsBuilder::new().with_page_index().build();
+    let properties = ReaderProperties::builder()
+        .set_read_page_statistics(true)
+        .build();
+    let options = ReadOptionsBuilder::new()
+        .with_page_index()
+        .with_reader_properties(properties)
+        .build();
     Ok(SerializedFileReader::new_with_options(
         File::open(path)?,
         options,
@@ -125,6 +132,203 @@ fn chunks(path: &Path) -> Result<Vec<Vec<u8>>> {
             bytes[start as usize..(start + len) as usize].to_vec()
         })
         .collect())
+}
+
+fn transform_fixture(dir: &Path, input: &Path) -> Result<[PathBuf; 3]> {
+    let converted = dir.join("converted");
+    let merged = dir.join("merged");
+    let parts = dir.join("parts");
+    convert(input, &converted, Compression::Zstd)?;
+    merge(&[input, &converted], &merged)?;
+    compact(dir, &parts, u64::MAX)?;
+    Ok([converted, merged, parts.join("part-00000.parquet")])
+}
+
+#[test]
+fn floating_point_order_and_nan_statistics_survive_transforms() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("float.parquet");
+    let schema = parse_message_type("message test { REQUIRED FLOAT f; REQUIRED DOUBLE d; }")?;
+    let props = WriterProperties::builder()
+        .set_compression(Codec::SNAPPY)
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_dictionary_enabled(false)
+        .set_write_page_header_statistics(true)
+        .build();
+    let mut writer = SerializedFileWriter::new(File::create(&input)?, schema.into(), props.into())?;
+    let mut group = writer.next_row_group()?;
+    let mut float = group.next_column()?.unwrap();
+    float
+        .typed::<FloatType>()
+        .write_batch(&[-0.0, f32::NAN], None, None)?;
+    float.close()?;
+    let mut double = group.next_column()?.unwrap();
+    double
+        .typed::<DoubleType>()
+        .write_batch(&[0.0, f64::NAN], None, None)?;
+    double.close()?;
+    group.close()?;
+    writer.close()?;
+
+    let original = open(&input)?;
+    let original_meta = original.metadata();
+    for i in 0..2 {
+        assert_eq!(
+            original_meta.file_metadata().column_order(i),
+            ColumnOrder::IEEE_754_TOTAL_ORDER
+        );
+        assert_eq!(
+            original_meta
+                .row_group(0)
+                .column(i)
+                .statistics()
+                .unwrap()
+                .nan_count_opt(),
+            Some(1)
+        );
+    }
+    for (path, group_count) in transform_fixture(dir.path(), &input)?
+        .into_iter()
+        .zip([1, 2, 1])
+    {
+        let reader = open(&path)?;
+        let metadata = reader.metadata();
+        assert_eq!(metadata.num_row_groups(), group_count);
+        assert_eq!(
+            metadata.file_metadata().column_orders(),
+            original_meta.file_metadata().column_orders()
+        );
+        for (row_group, group) in metadata.row_groups().iter().enumerate() {
+            let pages = reader.get_row_group(row_group)?;
+            let indexes = metadata.page_index_for_row_group(row_group);
+            for i in 0..2 {
+                assert_eq!(
+                    group.column(i).statistics(),
+                    original_meta.row_group(0).column(i).statistics()
+                );
+                let mut column = pages.get_column_page_reader(i)?;
+                let page = column.get_next_page()?.unwrap();
+                assert_eq!(page.statistics().unwrap().nan_count_opt(), Some(1));
+                assert_eq!(indexes.column_index(i).unwrap().nan_counts().unwrap(), &[1]);
+            }
+        }
+        let values = rows(&path)?;
+        assert_eq!(values.len(), 2 * group_count);
+        for [zeros, nans] in values.as_chunks::<2>().0 {
+            assert_eq!(zeros.get_float(0)?.to_bits(), (-0.0f32).to_bits());
+            assert_eq!(zeros.get_double(1)?.to_bits(), 0.0f64.to_bits());
+            assert!(nans.get_float(0)?.is_nan());
+            assert!(nans.get_double(1)?.is_nan());
+        }
+    }
+    Ok(())
+}
+
+fn write_int_groups(path: &Path, groups: &[&[i32]], metadata: Option<Vec<KeyValue>>) -> Result<()> {
+    let schema = parse_message_type("message test { REQUIRED INT32 id; }")?;
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_key_value_metadata(metadata)
+        .set_compression(Codec::SNAPPY)
+        .build();
+    let mut writer = SerializedFileWriter::new(File::create(path)?, schema.into(), props.into())?;
+    for values in groups {
+        let mut group = writer.next_row_group()?;
+        let mut column = group.next_column()?.unwrap();
+        if !values.is_empty() {
+            column
+                .typed::<Int32Type>()
+                .write_batch(values, None, None)?;
+        }
+        column.close()?;
+        group.close()?;
+    }
+    writer.close()?;
+    Ok(())
+}
+
+#[test]
+fn empty_row_groups_survive_transforms() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("empty-group.parquet");
+    write_int_groups(&input, &[&[], &[42], &[]], None)?;
+    assert_eq!(
+        open(&input)?
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .data_page_offset(),
+        0
+    );
+
+    for (output, copies) in transform_fixture(dir.path(), &input)?
+        .into_iter()
+        .zip([1, 2, 1])
+    {
+        let reader = open(&output)?;
+        let groups = reader.metadata().row_groups();
+        assert_eq!(
+            groups.iter().map(|g| g.num_rows()).collect::<Vec<_>>(),
+            [0, 1, 0].repeat(copies)
+        );
+        for group in groups.iter().filter(|group| group.num_rows() == 0) {
+            let column = group.column(0);
+            assert_eq!(column.compressed_size(), 0);
+            assert_eq!(column.uncompressed_size(), 0);
+            assert!(column.data_page_offset() >= 4);
+        }
+        let values = rows(&output)?;
+        assert_eq!(values.len(), copies);
+        for row in values {
+            assert_eq!(row.get_int(0)?, 42);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn merge_and_compact_accept_reordered_key_value_metadata() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = dir.path().join("a.parquet");
+    let b = dir.path().join("b.parquet");
+    let metadata = vec![
+        KeyValue::new("a".to_owned(), Some("1".to_owned())),
+        KeyValue::new("b".to_owned(), None),
+    ];
+    let reversed = metadata.iter().rev().cloned().collect();
+    write_int_groups(&a, &[&[1]], Some(metadata.clone()))?;
+    write_int_groups(&b, &[&[2]], Some(reversed))?;
+    let merged = dir.path().join("merged");
+    let parts = dir.path().join("parts");
+    merge(&[&a, &b], &merged)?;
+    compact(dir.path(), &parts, u64::MAX)?;
+    for output in [merged, parts.join("part-00000.parquet")] {
+        let reader = open(&output)?;
+        assert_eq!(
+            reader.metadata().file_metadata().key_value_metadata(),
+            Some(&metadata)
+        );
+        assert_eq!(
+            rows(&output)?
+                .iter()
+                .map(|row| row.get_int(0))
+                .collect::<parquet::errors::Result<Vec<_>>>()?,
+            [1, 2]
+        );
+    }
+
+    let mut duplicate = metadata.clone();
+    duplicate.push(metadata[0].clone());
+    write_int_groups(&b, &[&[2]], Some(duplicate))?;
+    assert!(merge(&[&a, &b], dir.path().join("incompatible")).is_err());
+
+    let mut repeated = metadata;
+    repeated.push(KeyValue::new("a".to_owned(), Some("2".to_owned())));
+    write_int_groups(&a, &[&[1]], Some(repeated.clone()))?;
+    repeated.reverse();
+    write_int_groups(&b, &[&[2]], Some(repeated))?;
+    assert!(merge(&[&a, &b], dir.path().join("conflicting")).is_err());
+    Ok(())
 }
 
 #[test]

@@ -3,11 +3,15 @@ use std::io::{self, Seek, Write};
 
 use anyhow::{Context, Result, ensure};
 use polars_parquet_format::{
-    BloomFilterHeader, ColumnChunk, OffsetIndex, RowGroup,
+    BloomFilterHeader, OffsetIndex,
     thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
 };
 
-use crate::{Compression, Input, pages};
+use crate::{
+    Compression, Input,
+    format::{ColumnChunk, RowGroup},
+    pages,
+};
 
 pub(super) fn compressed_size(group: &RowGroup) -> Result<u64> {
     group.columns.iter().try_fold(0u64, |sum, c| {
@@ -137,6 +141,26 @@ fn write_chunk(
         meta.index_page_offset.is_none() && meta.total_uncompressed_size >= 0,
         "unsupported index page or invalid size"
     );
+    let dest = i64::try_from(out.stream_position()?)?;
+    column.file_offset = 0; // Deprecated pointer to separately serialized metadata.
+    if meta.total_compressed_size == 0 {
+        ensure!(
+            meta.total_uncompressed_size == 0
+                && meta.num_values == 0
+                && meta.dictionary_page_offset.is_none()
+                && index
+                    .as_ref()
+                    .is_none_or(|idx| idx.page_locations.is_empty())
+                && (meta.data_page_offset == 0
+                    || (4..=i64::try_from(input.end)?).contains(&meta.data_page_offset)),
+            "inconsistent empty column chunk"
+        );
+        meta.data_page_offset = dest;
+        if let Some(codec) = compression {
+            meta.codec = codec.id();
+        }
+        return Ok(index);
+    }
     let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
     let mut data = input.range(start, meta.total_compressed_size)?;
     let end = start + meta.total_compressed_size;
@@ -144,8 +168,6 @@ fn write_chunk(
         (start..=end).contains(&meta.data_page_offset),
         "invalid data page offset"
     );
-    let dest = i64::try_from(out.stream_position()?)?;
-    column.file_offset = 0; // Deprecated pointer to separately serialized metadata.
     if let Some(codec) = compression.filter(|c| c.id() != meta.codec) {
         pages::rewrite(&mut data, out, meta, index.as_mut(), codec)?;
     } else {

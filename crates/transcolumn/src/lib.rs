@@ -1,4 +1,5 @@
 //! Physical Parquet transformations without decoding column values.
+mod format;
 mod layout;
 mod pages;
 
@@ -7,8 +8,9 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use format::{FileMetaData, RowGroup, ThriftValue};
 use polars_parquet_format::{
-    FileMetaData, RowGroup,
+    KeyValue,
     thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
 };
 use tempfile::NamedTempFile;
@@ -49,13 +51,18 @@ pub fn compact(input: impl AsRef<Path>, output: impl AsRef<Path>, target: u64) -
         }
     }
     files.sort();
-    let output = output.as_ref();
-    fs::create_dir(output).with_context(|| format!("creating {}", output.display()))?;
-    let result = transform(&files, output, None, Some(target));
-    if result.is_err() {
-        let _ = fs::remove_dir(output);
-    }
-    result
+    compact_files(&files, output.as_ref(), target)
+}
+
+fn compact_files(files: &[impl AsRef<Path>], output: &Path, target: u64) -> Result<()> {
+    let parent = output.parent().context("missing output directory name")?;
+    let stage = tempfile::tempdir_in(parent)?;
+    let parts = stage.path().join("parts");
+    fs::create_dir(&parts)?;
+    transform(files, &parts, None, Some(target))?;
+    renamore::rename_exclusive(&parts, output)
+        .with_context(|| format!("publishing {}", output.display()))?;
+    Ok(())
 }
 
 struct Input {
@@ -81,10 +88,7 @@ impl Input {
         let end = trailer - len;
         reader.seek(SeekFrom::Start(end))?;
         let mut footer = (&mut reader).take(len);
-        let meta = FileMetaData::read_from_in_protocol(&mut TCompactInputProtocol::new(
-            &mut footer,
-            256 << 20,
-        ))?;
+        let meta = FileMetaData::read(&mut TCompactInputProtocol::new(&mut footer, 256 << 20))?;
         ensure!(
             footer.limit() == 0
                 && meta.encryption_algorithm.is_none()
@@ -128,7 +132,7 @@ impl Part {
     fn finish(mut self) -> Result<tempfile::TempPath> {
         let mut footer = Vec::new();
         self.footer
-            .write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut footer))?;
+            .write(&mut TCompactOutputProtocol::new(&mut footer))?;
         self.file.write_all(&footer)?;
         self.file
             .write_all(&u32::try_from(footer.len())?.to_le_bytes())?;
@@ -154,6 +158,23 @@ impl Part {
         self.footer.row_groups.push(group);
         Ok(())
     }
+}
+
+fn same_key_value_metadata(left: Option<&[KeyValue]>, right: Option<&[KeyValue]>) -> bool {
+    let left = left.unwrap_or_default();
+    let right = right.unwrap_or_default();
+    if left == right {
+        return true;
+    }
+    if left.len() != right.len() {
+        return false;
+    }
+    // Keep the relative order of repeated keys for readers that use their last value.
+    let mut left: Vec<_> = left.iter().collect();
+    let mut right: Vec<_> = right.iter().collect();
+    left.sort_by(|a, b| a.key.cmp(&b.key));
+    right.sort_by(|a, b| a.key.cmp(&b.key));
+    left == right
 }
 
 fn transform(
@@ -183,7 +204,10 @@ fn transform(
         ensure!(
             part.footer.schema == template.schema
                 && part.footer.column_orders == template.column_orders
-                && part.footer.key_value_metadata == template.key_value_metadata,
+                && same_key_value_metadata(
+                    part.footer.key_value_metadata.as_deref(),
+                    template.key_value_metadata.as_deref(),
+                ),
             "incompatible schema or metadata in {}",
             path.display()
         );
@@ -211,4 +235,46 @@ fn transform(
             .with_context(|| format!("publishing {}", path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parquet::{
+        data_type::Int32Type, file::writer::SerializedFileWriter,
+        schema::parser::parse_message_type,
+    };
+
+    #[test]
+    fn compact_collision_leaves_no_partial_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("input.parquet");
+        let output = dir.path().join("output");
+        let schema = parse_message_type("message test { REQUIRED INT32 id; }")?;
+        let mut writer =
+            SerializedFileWriter::new(File::create(&input)?, schema.into(), Default::default())?;
+        for value in [1, 2] {
+            let mut group = writer.next_row_group()?;
+            let mut column = group.next_column()?.unwrap();
+            column
+                .typed::<Int32Type>()
+                .write_batch(&[value], None, None)?;
+            column.close()?;
+            group.close()?;
+        }
+        writer.close()?;
+
+        fs::create_dir(&output)?;
+        let collision = output.join("part-00001.parquet");
+        fs::write(&collision, b"other writer")?;
+        assert!(compact_files(&[&input], &output, 1).is_err());
+        assert_eq!(fs::read(collision)?, b"other writer");
+        assert_eq!(fs::read_dir(&output)?.count(), 1);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+
+        fs::remove_file(output.join("part-00001.parquet"))?;
+        assert!(compact_files(&[&input], &output, 1).is_err());
+        assert_eq!(fs::read_dir(&output)?.count(), 0);
+        Ok(())
+    }
 }
