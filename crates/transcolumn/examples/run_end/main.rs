@@ -83,10 +83,13 @@ fn fallback(
         }
     }
     ensure!(remaining == 0, "Arrow row count mismatch");
-    columns.into_iter().map(join_batches).collect()
+    columns
+        .into_iter()
+        .map(|chunks| join_batches(chunks, session))
+        .collect()
 }
 
-fn join_batches(mut chunks: Vec<ArrayRef>) -> Result<ArrayRef> {
+fn join_batches(mut chunks: Vec<ArrayRef>, session: &VortexSession) -> Result<ArrayRef> {
     if chunks.len() == 1 {
         return Ok(chunks.remove(0));
     }
@@ -95,7 +98,15 @@ fn join_batches(mut chunks: Vec<ArrayRef>) -> Result<ArrayRef> {
         .context("missing Arrow rows")?
         .dtype()
         .clone();
-    Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
+    let column = ChunkedArray::try_new(chunks, dtype)?;
+    // Vortex uses u16 indices for all buffers in a flat block. Only copy
+    // batches when keeping them separate would exhaust those indices.
+    if column.as_ref().nbuffers_recursive() > usize::from(u16::MAX) {
+        return Ok(column
+            .rechunk(8 << 20, 1 << 20, &mut session.create_execution_ctx())?
+            .into_array());
+    }
+    Ok(column.into_array())
 }
 
 fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> Result<()> {
@@ -159,7 +170,9 @@ fn compatible_type(native: &DataType, inferred: &DataType) -> bool {
     use DataType::*;
     match (native, inferred) {
         (_, Dictionary(_, values)) => compatible_type(native, values),
-        (Timestamp(unit, _), Timestamp(other, _)) => unit == other,
+        (Timestamp(unit, zone), Timestamp(other, hint)) => {
+            unit == other && zone.is_some() == hint.is_some()
+        }
         (
             Decimal128(p, s),
             Decimal32(q, t) | Decimal64(q, t) | Decimal128(q, t) | Decimal256(q, t),
@@ -190,6 +203,16 @@ fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
             col.physical_type() != Type::INT96,
             "INT96 timestamps are not supported"
         );
+        // Vortex TIME describes a local time of day and has no UTC flag.
+        let adjusted_time = match col.logical_type_ref() {
+            Some(LogicalType::Time(time)) => time.is_adjusted_to_u_t_c,
+            None => matches!(
+                col.converted_type(),
+                ConvertedType::TIME_MILLIS | ConvertedType::TIME_MICROS
+            ),
+            _ => false,
+        };
+        ensure!(!adjusted_time, "UTC-adjusted TIME is not supported");
         // These annotations would otherwise be lost when reading the storage type.
         ensure!(
             !matches!(
@@ -336,4 +359,33 @@ fn main() -> Result<()> {
     }
     println!("seconds {elapsed}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vortex::array::arrays::BoolArray;
+
+    #[test]
+    fn long_arrow_column_fits_vortex_buffer_limit() -> Result<()> {
+        let session = VortexSession::default();
+        let batch = BoolArray::from_iter([true, false]).into_array();
+        let column = join_batches(vec![batch; 1 << 16], &session)?;
+        ensure!(
+            column.nbuffers_recursive() <= usize::from(u16::MAX),
+            "too many Vortex buffers"
+        );
+        let actual = column.execute_arrow(None, &mut session.create_execution_ctx())?;
+        let bits = actual
+            .as_any()
+            .downcast_ref::<arrow_array::BooleanArray>()
+            .context("expected booleans")?;
+        assert_eq!(bits.len(), 1 << 17);
+        assert!(
+            bits.iter()
+                .enumerate()
+                .all(|(i, bit)| bit == Some(i % 2 == 0))
+        );
+        Ok(())
+    }
 }
