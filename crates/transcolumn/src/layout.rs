@@ -28,38 +28,36 @@ pub(super) fn compressed_size(group: &RowGroup) -> Result<u64> {
 pub(super) fn write_group(
     input: &mut Input,
     out: &mut File,
+    indexes: &mut tempfile::SpooledTempFile,
     group: &mut RowGroup,
     compression: Option<Compression>,
 ) -> Result<()> {
     group.file_offset = Some(out.stream_position()?.try_into()?);
     group.total_byte_size = 0;
-    let mut indexes = Vec::new();
     for (i, column) in group.columns.iter_mut().enumerate() {
         let index =
             write_chunk(input, out, column, compression).with_context(|| format!("column {i}"))?;
-        indexes.push(index);
         let size = column.meta_data.as_ref().unwrap().total_uncompressed_size;
         group.total_byte_size = group
             .total_byte_size
             .checked_add(size)
             .context("group size overflow")?;
-    }
-    group.total_compressed_size = Some(compressed_size(group)?.try_into()?);
-    // Keep column chunks contiguous, then relocate their auxiliary structures.
-    for (column, index) in group.columns.iter_mut().zip(indexes) {
         if let Some(index) = index {
-            column.offset_index_offset = Some(out.stream_position()?.try_into()?);
-            let mut buf = Vec::new();
-            index.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut buf))?;
-            column.offset_index_length = Some(buf.len().try_into()?);
-            out.write_all(&buf)?;
+            column.offset_index_offset = Some(indexes.stream_position()?.try_into()?);
+            let len =
+                index.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut *indexes))?;
+            column.offset_index_length = Some(len.try_into()?);
         }
         relocate(
             input,
-            out,
+            indexes,
             &mut column.column_index_offset,
             column.column_index_length,
         )?;
+    }
+    group.total_compressed_size = Some(compressed_size(group)?.try_into()?);
+    // Keep each group's chunks contiguous, followed by its Bloom filters.
+    for column in &mut group.columns {
         let meta = column.meta_data.as_mut().unwrap();
         if let (Some(offset), None) = (meta.bloom_filter_offset, meta.bloom_filter_length) {
             // Older writers store the bitset length only in the filter header.
@@ -84,9 +82,48 @@ pub(super) fn write_group(
     Ok(())
 }
 
+// Readers may fetch all page indexes with one range read. Store their offsets
+// relative to the spool until we know the final position after the last group.
+pub(super) fn finish_indexes(
+    indexes: &mut tempfile::SpooledTempFile,
+    out: &mut File,
+    groups: &mut [RowGroup],
+) -> Result<()> {
+    let complete = groups
+        .iter()
+        .flat_map(|group| &group.columns)
+        .all(|column| column.offset_index_offset.is_some());
+    let base = i64::try_from(out.stream_position()?)?;
+    for column in groups.iter_mut().flat_map(|group| &mut group.columns) {
+        if !complete {
+            // Some readers require an OffsetIndex on every chunk if any are present.
+            column.offset_index_offset = None;
+            column.offset_index_length = None;
+            column.column_index_offset = None;
+            column.column_index_length = None;
+            continue;
+        }
+        for offset in [
+            &mut column.offset_index_offset,
+            &mut column.column_index_offset,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *offset = base.checked_add(*offset).context("index offset overflow")?;
+        }
+    }
+    if complete {
+        let len = indexes.stream_position()?;
+        indexes.rewind()?;
+        ensure!(io::copy(indexes, out)? == len, "truncated page indexes");
+    }
+    Ok(())
+}
+
 fn relocate(
     input: &mut Input,
-    out: &mut File,
+    out: &mut (impl Write + Seek),
     offset: &mut Option<i64>,
     len: Option<i32>,
 ) -> Result<()> {
@@ -162,6 +199,7 @@ fn write_chunk(
         return Ok(index);
     }
     let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+    let legacy_v2 = input.writer.legacy_v2;
     let mut data = input.range(start, meta.total_compressed_size)?;
     let end = start
         .checked_add(meta.total_compressed_size)
@@ -188,7 +226,7 @@ fn write_chunk(
         "invalid data page offset"
     );
     if let Some(codec) = compression.filter(|c| c.id() != meta.codec) {
-        pages::rewrite(&mut data, out, meta, index.as_mut(), codec)?;
+        pages::rewrite(&mut data, out, meta, index.as_mut(), codec, legacy_v2)?;
     } else {
         let shift = |offset: i64| -> Result<i64> {
             ensure!((start..=end).contains(&offset), "invalid page location");

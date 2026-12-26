@@ -233,3 +233,242 @@ fn file_annotation_and_int96_column_order_survive_conversion() -> Result<()> {
     assert_eq!(file.column_order(1), ColumnOrder::INT96_TIMESTAMP_ORDER);
     Ok(())
 }
+
+#[test]
+fn short_legacy_dictionary_ranges_never_publish_truncated_data() -> Result<()> {
+    use polars_parquet_format::{PageHeader, thrift::protocol::TCompactInputProtocol};
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("old.parquet");
+    fixture(&input, false, true, 0, "id")?;
+    edit_footer(&input, |bytes, meta| {
+        meta.created_by = Some("parquet-mr version 1.2.8".to_owned());
+        for group in &mut meta.row_groups {
+            let col = group.columns[0].meta_data.as_mut().unwrap();
+            let start = col.dictionary_page_offset.unwrap() as usize;
+            let mut data = &bytes[start..];
+            PageHeader::read_from_in_protocol(&mut TCompactInputProtocol::new(&mut data, 1 << 20))?;
+            let header_len = (bytes.len() - start - data.len()) as i64;
+            col.total_compressed_size -= header_len;
+            col.total_uncompressed_size -= header_len;
+            group.total_byte_size -= header_len;
+            *group.total_compressed_size.as_mut().unwrap() -= header_len;
+        }
+        Ok(())
+    })?;
+    let output = dir.path().join("out");
+    assert!(convert(&input, &output, Compression::Snappy).is_err());
+    assert!(merge(&[&input], &output).is_err());
+    assert!(compact(dir.path(), &output, 1).is_err());
+    assert!(!output.exists());
+    fixture(&input, false, true, 0, "id")?;
+    edit_footer(&input, |_, meta| {
+        meta.created_by = Some("parquet-mr version 1.2.9".to_owned());
+        Ok(())
+    })?;
+    merge(&[&input], &output)?;
+    assert_eq!(rows(&output)?, rows(&input)?);
+    Ok(())
+}
+
+#[test]
+fn mixing_indexed_and_unindexed_groups_keeps_output_readable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = dir.path().join("a.parquet");
+    let b = dir.path().join("b.parquet");
+    write_int_groups(&a, &[&[1, 2]], None)?;
+    write_int_groups(&b, &[&[3]], None)?;
+    edit_footer(&b, |_, meta| {
+        let col = &mut meta.row_groups[0].columns[0];
+        col.column_index_offset = None;
+        col.column_index_length = None;
+        col.offset_index_offset = None;
+        col.offset_index_length = None;
+        Ok(())
+    })?;
+    let expected = [rows(&a)?, rows(&b)?].concat();
+    let merged = dir.path().join("merged");
+    merge(&[&a, &b], &merged)?;
+    assert_eq!(rows(&merged)?, expected);
+    let parts = dir.path().join("parts");
+    compact(dir.path(), &parts, u64::MAX)?;
+    assert_eq!(rows(&parts.join("part-00000.parquet"))?, expected);
+    let split = dir.path().join("split");
+    compact(dir.path(), &split, 1)?;
+    let indexed = open(&split.join("part-00000.parquet"))?;
+    assert!(
+        indexed
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .offset_index_offset()
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn page_indexes_are_contiguous_after_data_and_bloom_filters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.parquet");
+    fixture(&input, true, true, 22, "id")?;
+    for path in transform_fixture(dir.path(), &input)? {
+        let reader = open(&path)?;
+        let mut ranges = Vec::new();
+        let mut data_end = 0;
+        for group in reader.metadata().row_groups() {
+            let column = group.column(0);
+            let (start, len) = column.byte_range();
+            let bloom_end = column.bloom_filter_offset().unwrap()
+                + i64::from(column.bloom_filter_length().unwrap());
+            data_end = data_end.max(start + len).max(bloom_end as u64);
+            ranges.push(column.column_index_range().unwrap());
+            ranges.push(column.offset_index_range().unwrap());
+        }
+        ranges.sort_by_key(|r| r.start);
+        assert_eq!(ranges[0].start, data_end);
+        assert!(ranges.windows(2).all(|pair| pair[0].end == pair[1].start));
+    }
+    Ok(())
+}
+
+#[test]
+fn virtual_pandas_indexes_are_never_attached_to_a_different_row_range() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let pandas =
+        r#"{"index_columns":[{"kind":"range","start":100,"stop":104,"step":1,"name":"id"}]}"#;
+    // PyArrow IPC schema carrying the same virtual RangeIndex in custom metadata.
+    let arrow = "/////wgBAAAQAAAAAAAKAA4ABgAFAAgACgAAAAABBAAQAAAAAAAKAAwAAAAEAAgACgAAAIwAAAAEAAAAAQAAAAwAAAAIAAwABAAIAAgAAABkAAAABAAAAFQAAAB7ImluZGV4X2NvbHVtbnMiOiBbeyJraW5kIjogInJhbmdlIiwgInN0YXJ0IjoxMDAsICJzdG9wIjoxMDQsInN0ZXAiOjEsIm5hbWUiOiJpZCJ9XX0AAAAABgAAAHBhbmRhcwAAAQAAABQAAAAQABQACAAGAAcADAAAABAAEAAAAAAAAQIQAAAAHAAAAAQAAAAAAAAAAgAAAGlkAAAIAAwACAAHAAgAAAAAAAABIAAAAAAAAAA=";
+    let ipc = STANDARD.decode(arrow)?;
+    let legacy = STANDARD.encode(&ipc[4..]);
+    let raw = STANDARD.encode(&ipc[8..]);
+    for (key, value) in [
+        ("pandas", pandas),
+        ("ARROW:schema", arrow),
+        ("ARROW:schema", &legacy),
+        ("ARROW:schema", &raw),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("input.parquet");
+        let metadata = vec![KeyValue::new(key.to_owned(), Some(value.to_owned()))];
+        write_int_groups(&input, &[&[1, 2], &[3, 4]], Some(metadata.clone()))?;
+        let output = dir.path().join("output");
+        let error = compact(dir.path(), &output, 1).unwrap_err();
+        assert!(format!("{error:#}").contains("RangeIndex"));
+        assert!(merge(&[&input, &input], &output).is_err());
+        assert!(!output.exists());
+        convert(&input, &output, Compression::Zstd)?;
+        assert_eq!(
+            open(&output)?
+                .metadata()
+                .file_metadata()
+                .key_value_metadata(),
+            Some(&metadata)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn merging_physical_pandas_indexes_keeps_their_values() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    let output = dir.path().join("output");
+    let metadata = vec![KeyValue::new(
+        "pandas".to_owned(),
+        Some(r#"{"index_columns":["id"]}"#.to_owned()),
+    )];
+    write_int_groups(&input, &[&[10, 20]], Some(metadata.clone()))?;
+    merge(&[&input, &input], &output)?;
+    assert_eq!(rows(&output)?, [rows(&input)?, rows(&input)?].concat());
+    assert_eq!(
+        open(&output)?
+            .metadata()
+            .file_metadata()
+            .key_value_metadata(),
+        Some(&metadata)
+    );
+    Ok(())
+}
+
+#[test]
+fn merging_preserves_arrow_statistics_compatibility() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = dir.path().join("a.parquet");
+    let b = dir.path().join("b.parquet");
+    for (old, new) in [
+        ("parquet-mr version 1.9.0", "parquet-mr version 1.10.0"),
+        ("parquet-cpp version 1.0.0", "parquet-cpp version 1.5.0"),
+    ] {
+        write_delta(&a, old)?;
+        write_delta(&b, new)?;
+        let output = dir.path().join("out");
+        assert!(merge(&[&a, &b], &output).is_err());
+        assert!(merge(&[&b, &a], &output).is_err());
+        assert!(compact(dir.path(), &output, u64::MAX).is_err());
+        assert!(!output.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn arrow_version_check_distinguishes_signed_and_unsigned_statistics() -> Result<()> {
+    use polars_parquet_format::ConvertedType;
+    let dir = tempfile::tempdir()?;
+    let a = dir.path().join("old");
+    let b = dir.path().join("new");
+    for (path, version) in [(&a, "1.9.0"), (&b, "1.10.0")] {
+        write_int_groups(path, &[&[-1, 2]], None)?;
+        edit_footer(path, |_, meta| {
+            meta.created_by = Some(format!("parquet-mr version {version}"));
+            Ok(())
+        })?;
+    }
+    let signed = dir.path().join("signed");
+    merge(&[&a, &b], &signed)?;
+    assert_eq!(rows(&signed)?, [rows(&a)?, rows(&b)?].concat());
+    for path in [&a, &b] {
+        edit_footer(path, |_, meta| {
+            meta.schema[1].converted_type = Some(ConvertedType::UINT_32);
+            Ok(())
+        })?;
+    }
+    assert!(merge(&[&a, &b], dir.path().join("unsigned")).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_cpp_v2_compression_is_determined_by_the_writer() -> Result<()> {
+    use polars_parquet_format::{
+        PageHeader,
+        thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
+    };
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("legacy");
+    let modern = dir.path().join("modern");
+    fixture(&modern, true, false, 1, "id")?;
+    convert(&modern, &input, Compression::Lz4Raw)?;
+    let expected = pages(&input)?;
+    edit_footer(&input, |bytes, meta| {
+        meta.created_by = Some("parquet-cpp version 1.5.1".to_owned());
+        let col = meta.row_groups[0].columns[0].meta_data.as_ref().unwrap();
+        let start = col.data_page_offset as usize;
+        let mut data = &bytes[start..];
+        let mut header =
+            PageHeader::read_from_in_protocol(&mut TCompactInputProtocol::new(&mut data, 1 << 20))?;
+        let end = bytes.len() - data.len();
+        let v2 = header.data_page_header_v2.as_mut().unwrap();
+        assert_eq!(v2.is_compressed, Some(true));
+        v2.is_compressed = Some(false);
+        let mut buf = Vec::new();
+        header.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut buf))?;
+        bytes[start..end].copy_from_slice(&buf);
+        Ok(())
+    })?;
+    let output = dir.path().join("out");
+    convert(&input, &output, Compression::Zstd)?;
+    assert_eq!(pages(&output)?, expected);
+    for pair in [[&input, &modern], [&modern, &input]] {
+        assert!(merge(&pair, dir.path().join("mixed")).is_err());
+    }
+    Ok(())
+}

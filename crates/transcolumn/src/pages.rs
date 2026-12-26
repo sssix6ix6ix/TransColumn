@@ -122,6 +122,7 @@ pub(super) fn rewrite(
     meta: &mut ColumnMetaData,
     mut index: Option<&mut OffsetIndex>,
     target: Compression,
+    legacy_v2: bool,
 ) -> Result<()> {
     let start = i64::try_from(out.stream_position()?)?;
     let mut position = start;
@@ -131,6 +132,10 @@ pub(super) fn rewrite(
     let mut raw_size = 0i64;
     while data.limit() > 0 {
         let (mut header, bytes) = read_page(data)?;
+        if legacy_v2 && let Some(v2) = &mut header.data_page_header_v2 {
+            // ARROW-10353: old parquet-cpp wrote false even for compressed pages.
+            v2.is_compressed = Some(true);
+        }
         let body = payload(&mut header, &bytes, meta.codec, target)?;
         let mut buf = Vec::new();
         header.write(&mut TCompactOutputProtocol::new(&mut buf))?;
