@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use format::{FileMetaData, KeyValue, RowGroup, ThriftValue};
+use polars_parquet_format::FieldRepetitionType;
 use polars_parquet_format::thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol};
 use tempfile::NamedTempFile;
 
@@ -64,6 +65,111 @@ fn compact_files(files: &[impl AsRef<Path>], output: &Path, target: u64) -> Resu
     Ok(())
 }
 
+fn read_footer(
+    reader: &mut (impl Read + Seek),
+    mut copy: impl Write,
+) -> Result<(u64, FileMetaData, writer::Writer)> {
+    let mut magic = [0; 4];
+    reader.read_exact(&mut magic)?;
+    ensure!(&magic == b"PAR1", "expected unencrypted Parquet");
+    let trailer = reader.seek(SeekFrom::End(-8))?;
+    let mut size = [0; 4];
+    reader.read_exact(&mut size)?;
+    reader.read_exact(&mut magic)?;
+    let len = u64::from(u32::from_le_bytes(size));
+    ensure!(
+        &magic == b"PAR1" && trailer >= len + 4,
+        "invalid Parquet trailer"
+    );
+    let end = trailer - len;
+    reader.seek(SeekFrom::Start(end))?;
+    let mut footer = format::RecordingReader {
+        input: reader,
+        bytes: &mut copy,
+    }
+    .take(len);
+    let meta = FileMetaData::read(&mut TCompactInputProtocol::new(&mut footer, 256 << 20))?;
+    ensure!(
+        footer.limit() == 0
+            && meta.encryption_algorithm.is_none()
+            && meta.footer_signing_key_metadata.is_none(),
+        "unsupported signed or encrypted footer"
+    );
+    let rows = meta.row_groups.iter().try_fold(0i64, |sum, g| {
+        sum.checked_add(g.num_rows).filter(|_| g.num_rows >= 0)
+    });
+    ensure!(rows == Some(meta.num_rows), "invalid row count");
+    metadata::check_columns(&meta)?;
+    let writer = writer::Writer::parse(meta.created_by.as_deref());
+    writer.check_dictionary_sizes(&meta)?;
+    Ok((end, meta, writer))
+}
+
+/// Read the raw footer for conversion of flat, local Parquet data through Arrow.
+/// Validate paths, types, chunk boundaries and page counts before decoding.
+/// Reject virtual pandas indexes and ambiguous legacy parquet-cpp compression.
+/// The file position after reading is unspecified.
+pub fn read_parquet_footer_for_arrow(file: &mut File) -> Result<Vec<u8>> {
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    let (end, meta, writer) = read_footer(&mut BufReader::new(&mut *file), &mut bytes)?;
+    metadata::check_no_virtual_index(meta.key_value_metadata.as_deref())?;
+    let fields = &meta.schema[1..];
+    ensure!(
+        fields.iter().all(|field| field.type_.is_some()
+            && matches!(
+                field.repetition_type,
+                Some(FieldRepetitionType::REQUIRED | FieldRepetitionType::OPTIONAL)
+            )),
+        "expected flat columns"
+    );
+    let mut chunks = Vec::new();
+    for (column, field) in meta
+        .row_groups
+        .iter()
+        .flat_map(|group| group.columns.iter().zip(fields))
+    {
+        ensure!(column.file_path.is_none(), "external column not supported");
+        ensure!(
+            column.crypto_metadata.is_none() && column.encrypted_column_metadata.is_none(),
+            "encrypted column not supported"
+        );
+        let chunk = column
+            .meta_data
+            .as_ref()
+            .context("missing column metadata")?;
+        ensure!(
+            !writer.legacy_v2
+                || chunk.codec == polars_parquet_format::CompressionCodec::UNCOMPRESSED,
+            "ambiguous compression from legacy parquet-cpp (ARROW-10353)"
+        );
+        let start = chunk
+            .dictionary_page_offset
+            .unwrap_or(chunk.data_page_offset);
+        let size = chunk.total_compressed_size;
+        ensure!(
+            start >= 4 && size > 0 && start as u64 + size as u64 <= end,
+            "invalid column byte range"
+        );
+        let limit = start as u64 + size as u64;
+        ensure!(
+            chunk.data_page_offset >= start && (chunk.data_page_offset as u64) < limit,
+            "invalid first data page offset"
+        );
+        let required = field.repetition_type == Some(FieldRepetitionType::REQUIRED);
+        chunks.push((start as u64, limit, chunk, required));
+    }
+    chunks.sort_unstable_by_key(|&(start, ..)| start);
+    let mut headers = BufReader::with_capacity(256, file);
+    let mut previous_end = 4;
+    for (start, limit, chunk, required) in chunks {
+        ensure!(start >= previous_end, "overlapping column chunks");
+        pages::check_flat_pages(&mut headers, start, limit, chunk, required)?;
+        previous_end = limit;
+    }
+    Ok(bytes)
+}
+
 struct Input {
     reader: BufReader<File>,
     end: u64,
@@ -73,35 +179,7 @@ struct Input {
 impl Input {
     fn open(path: &Path) -> Result<(Self, FileMetaData)> {
         let mut reader = BufReader::new(File::open(path)?);
-        let mut magic = [0; 4];
-        reader.read_exact(&mut magic)?;
-        ensure!(&magic == b"PAR1", "expected unencrypted Parquet");
-        let trailer = reader.seek(SeekFrom::End(-8))?;
-        let mut size = [0; 4];
-        reader.read_exact(&mut size)?;
-        reader.read_exact(&mut magic)?;
-        let len = u64::from(u32::from_le_bytes(size));
-        ensure!(
-            &magic == b"PAR1" && trailer >= len + 4,
-            "invalid Parquet trailer"
-        );
-        let end = trailer - len;
-        reader.seek(SeekFrom::Start(end))?;
-        let mut footer = (&mut reader).take(len);
-        let meta = FileMetaData::read(&mut TCompactInputProtocol::new(&mut footer, 256 << 20))?;
-        ensure!(
-            footer.limit() == 0
-                && meta.encryption_algorithm.is_none()
-                && meta.footer_signing_key_metadata.is_none(),
-            "unsupported signed or encrypted footer"
-        );
-        let rows = meta.row_groups.iter().try_fold(0i64, |sum, g| {
-            sum.checked_add(g.num_rows).filter(|_| g.num_rows >= 0)
-        });
-        ensure!(rows == Some(meta.num_rows), "invalid row count");
-        metadata::check_columns(&meta)?;
-        let writer = writer::Writer::parse(meta.created_by.as_deref());
-        writer.check_dictionary_sizes(&meta)?;
+        let (end, meta, writer) = read_footer(&mut reader, std::io::sink())?;
         Ok((
             Self {
                 reader,
@@ -147,7 +225,7 @@ impl Part {
 
     fn finish(mut self) -> Result<tempfile::TempPath> {
         if self.footer.num_rows != self.source_rows {
-            metadata::check_row_count_change(self.footer.key_value_metadata.as_deref())?;
+            metadata::check_no_virtual_index(self.footer.key_value_metadata.as_deref())?;
         }
         // Arrow can reconstruct missing ordinals only if the entire file omits them.
         let groups = &mut self.footer.row_groups;

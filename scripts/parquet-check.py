@@ -14,6 +14,8 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from parquet_fixtures import set_cpp_writer
+
 CLI = Path(__file__).resolve().parents[1] / "target/release/transcolumn"
 
 
@@ -81,22 +83,6 @@ def interoperability(root):
         print(writer, "OK", len(sizes), "groups,", len(parts), "parts", flush=True)
 
 
-def set_cpp_writer(path, name):
-    # These short tags have a one-byte Thrift length. Update the footer length
-    # too, so no padding changes the writer name that the reader sees.
-    original = pq.read_metadata(path).created_by.encode()
-    tag = f"parquet-cpp {name}".encode()
-    data = path.read_bytes()
-    length = int.from_bytes(data[-8:-4], "little")
-    footer = data[-8-length:-8]
-    if max(len(original), len(tag)) >= 128 or footer.count(original) != 1:
-        raise ValueError("unexpected fixture writer tag")
-    footer = footer.replace(bytes([len(original)]) + original, bytes([len(tag)]) + tag)
-    path.write_bytes(data[:-8-length] + footer + len(footer).to_bytes(4, "little") + b"PAR1")
-    if pq.read_metadata(path).created_by.encode() != tag:
-        raise ValueError("fixture writer tag did not change")
-
-
 def check_legacy_writer(root, version=None, legacy="version 1.5.1"):
     directory = root / "writer-versions"
     directory.mkdir(parents=True)
@@ -123,26 +109,31 @@ def check_legacy_writer(root, version=None, legacy="version 1.5.1"):
     print("legacy writer compatibility OK", version or "current", flush=True)
 
 
-def measure(command, output):
+def measure(command, output, *, conversion_timer=False):
     start = time.perf_counter()
-    with subprocess.Popen(command) as child:
+    with subprocess.Popen(command, stdout=subprocess.PIPE if conversion_timer else None) as child:
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
         elapsed = time.perf_counter() - start
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, command)
-    rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return dict(seconds=elapsed, cpu_seconds=usage.ru_utime + usage.ru_stime,
-                peak_rss_bytes=rss, output_bytes=output.stat().st_size)
+        rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        sample = dict(seconds=elapsed, cpu_seconds=usage.ru_utime + usage.ru_stime,
+                      peak_rss_bytes=rss, output_bytes=output.stat().st_size)
+        if conversion_timer:
+            sample["conversion_seconds"] = float(child.stdout.read())
+        return sample
 
 
 # Run both PyArrow paths in fresh processes so wait4 measures each separately.
 REWRITE = """
 import json
 import sys
+import time
 import pyarrow.parquet as pq
 
 _, source, output, mode, size, options = sys.argv
+start = time.perf_counter()
 with pq.ParquetFile(source) as reader:
     with pq.ParquetWriter(output, reader.schema_arrow, **json.loads(options)) as writer:
         if mode == "stream":
@@ -150,6 +141,7 @@ with pq.ParquetFile(source) as reader:
                 writer.write_batch(batch)
         else:
             writer.write_table(reader.read(use_threads=False), row_group_size=int(size))
+print(time.perf_counter() - start)
 """
 
 
@@ -192,14 +184,14 @@ def benchmark_case(root, runs, data, version, dictionary):
     rewrite = [sys.executable, "-c", REWRITE, source, output]
     settings = [str(group_size), json.dumps(target)]
     commands = {
-        "transcolumn": [CLI, "convert", source, output, "--compression", target["compression"]],
+        "transcolumn": [CLI, "convert", source, output, "--compression", target["compression"], "--timing"],
         "pyarrow": [*rewrite, "full", *settings],
         "pyarrow_stream": [*rewrite, "stream", *settings],
     }
     results = {key: [] for key in commands}
     for i in range(runs + 1):
         for key in list(commands)[::(-1 if i % 2 else 1)]:
-            sample = measure(commands[key], output)
+            sample = measure(commands[key], output, conversion_timer=True)
             check(output, data)
             if groups(output) != source_groups:
                 raise ValueError(f"changed row groups: {key}")

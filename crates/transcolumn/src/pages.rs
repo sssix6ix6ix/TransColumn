@@ -5,9 +5,65 @@ use polars_parquet_format::{
 };
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, Take, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Take, Write};
 
 use crate::format::{ColumnMetaData, PageHeader, RecordingReader, ThriftValue};
+
+// The Arrow reader uses the chunk start and num_values. Check the first data
+// offset and flat page counts independently, skipping compressed bodies.
+pub(super) fn check_flat_pages(
+    reader: &mut io::BufReader<&mut File>,
+    start: u64,
+    limit: u64,
+    chunk: &ColumnMetaData,
+    required: bool,
+) -> Result<()> {
+    reader.seek(SeekFrom::Start(start))?;
+    let mut position = start;
+    let mut counts = Counts {
+        one_value_per_row: true,
+        ..Default::default()
+    };
+    while position < limit {
+        let mut input = (&mut *reader).take(limit - position);
+        let header = PageHeader::read(&mut TCompactInputProtocol::new(&mut input, 16 << 20))?;
+        let size = u64::try_from(header.compressed_page_size)?;
+        ensure!(
+            size <= input.limit() && header.uncompressed_page_size >= 0,
+            "invalid page length"
+        );
+        let next = limit - (input.limit() - size);
+        if position == start && chunk.dictionary_page_offset.is_some() {
+            ensure!(
+                header.type_ == PageType::DICTIONARY_PAGE
+                    && header
+                        .dictionary_page_header
+                        .as_ref()
+                        .is_some_and(|d| d.num_values >= 0)
+                    && next == chunk.data_page_offset as u64,
+                "invalid first data page offset"
+            );
+        } else {
+            level_length(&header)?;
+            if let Some(v2) = &header.data_page_header_v2 {
+                ensure!(
+                    v2.num_rows == v2.num_values
+                        && v2.repetition_levels_byte_length == 0
+                        && (!required
+                            || (v2.num_nulls == 0 && v2.definition_levels_byte_length == 0)),
+                    "invalid V2 counts or levels"
+                );
+            }
+            counts.add_data_page(&header)?;
+        }
+        position = next;
+        if position < limit {
+            reader.seek_relative(i64::from(header.compressed_page_size))?;
+        }
+    }
+    ensure!(counts.values == chunk.num_values, "page row count mismatch");
+    Ok(())
+}
 
 /// Parquet compression for dictionary and data pages.
 #[derive(Clone, Copy, Debug)]
