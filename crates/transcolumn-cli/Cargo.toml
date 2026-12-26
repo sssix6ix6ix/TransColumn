@@ -11,3 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 transcolumn = { path = "../transcolumn" }
+# Parse subcommands, paths and typed options.
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+# Isolate CLI outputs and verify them with an independent Parquet reader.
+tempfile = "3"
+parquet = { version = "60.3", default-features = false, features = ["snap"] }
