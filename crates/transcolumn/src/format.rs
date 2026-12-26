@@ -3,7 +3,7 @@
 
 use polars_parquet_format::{
     ColumnCryptoMetaData, CompressionCodec, ConvertedType, DecimalType, DictionaryPageHeader,
-    Encoding, EncryptionAlgorithm, FieldRepetitionType, IndexPageHeader, IntType, KeyValue,
+    Encoding, EncryptionAlgorithm, FieldRepetitionType, IndexPageHeader, IntType,
     PageEncodingStats, PageType, SizeStatistics, SortingColumn, TimeType, TimestampType, Type,
     thrift::{
         Error, ProtocolError, ProtocolErrorKind, Result,
@@ -13,6 +13,110 @@ use polars_parquet_format::{
         },
     },
 };
+use std::io::{self, Read, Write};
+
+// Capture the original compact Thrift bytes during validation, including
+// unknown fields that reserializing the decoded object would lose.
+pub(super) struct RecordingReader<'a, R, W> {
+    pub(super) input: &'a mut R,
+    pub(super) bytes: &'a mut W,
+}
+
+impl<R: Read, W: Write> Read for RecordingReader<'_, R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.bytes.write_all(&buf[..n])?;
+        Ok(n)
+    }
+}
+
+// Check the per-page arrays while forwarding their original bytes. Decoding
+// all bounds into a second copy of the index can be expensive for long strings.
+pub(super) fn check_column_index(
+    input: &mut impl TInputProtocol,
+    pages: usize,
+) -> anyhow::Result<()> {
+    let mut required = [false; 4];
+    input.read_struct_begin()?;
+    loop {
+        let field = input.read_field_begin()?;
+        if field.field_type == TType::Stop {
+            break;
+        }
+        let id = field_id(&field)?;
+        if (1..=4).contains(&id) {
+            required[id as usize - 1] = true;
+        }
+        match id {
+            1 => {
+                check_type(TType::List, field.field_type)?;
+                check_null_pages(input, pages)?;
+            }
+            2 | 3 | 5 | 8 => {
+                check_type(TType::List, field.field_type)?;
+                check_page_array(input, id, pages)?;
+            }
+            4 => {
+                check_type(TType::I32, field.field_type)?;
+                input.read_i32()?;
+            }
+            _ => input.skip(field.field_type)?,
+        }
+        input.read_field_end()?;
+    }
+    input.read_struct_end()?;
+    anyhow::ensure!(
+        required.into_iter().all(|found| found),
+        "incomplete column index"
+    );
+    Ok(())
+}
+
+fn check_page_array(input: &mut impl TInputProtocol, id: i16, pages: usize) -> anyhow::Result<()> {
+    let list = input.read_list_begin()?;
+    anyhow::ensure!(
+        list.size as usize == pages,
+        "incorrect column index page count"
+    );
+    check_type(
+        if id <= 3 { TType::String } else { TType::I64 },
+        list.element_type,
+    )?;
+    for _ in 0..pages {
+        if list.element_type == TType::String {
+            // Bounds contain raw physical values, including non-UTF8 bytes.
+            input.read_bytes()?;
+        } else {
+            input.read_i64()?;
+        }
+    }
+    input.read_list_end()?;
+    Ok(())
+}
+
+fn check_null_pages(input: &mut impl TInputProtocol, pages: usize) -> anyhow::Result<()> {
+    // Both 1 (PyArrow) and 2 (Arrow Rust) identify compact boolean lists.
+    // The generated reader only accepts 1. Sizes >= 15 use a following varint.
+    let header = input.read_byte()?;
+    anyhow::ensure!(matches!(header & 15, 1 | 2), "expected boolean list");
+    let mut count = usize::from(header >> 4);
+    if count == 15 {
+        count = 0;
+        for shift in (0..32).step_by(7) {
+            let byte = input.read_byte()?;
+            anyhow::ensure!(shift < 28 || byte < 16, "invalid null page count");
+            count |= usize::from(byte & 127) << shift;
+            if byte < 128 {
+                break;
+            }
+        }
+    }
+    anyhow::ensure!(count == pages, "incorrect null page count");
+    for _ in 0..pages {
+        input.read_bool()?;
+    }
+    Ok(())
+}
 
 pub(super) trait ThriftValue: Sized {
     const TYPE: TType;
@@ -109,7 +213,7 @@ macro_rules! generated {
 
 generated!(I32: Type, CompressionCodec, Encoding, PageType, FieldRepetitionType, ConvertedType);
 generated!(Struct: ColumnCryptoMetaData, DecimalType, DictionaryPageHeader, EncryptionAlgorithm,
-    IndexPageHeader, IntType, KeyValue, PageEncodingStats, SizeStatistics, SortingColumn,
+    IndexPageHeader, IntType, PageEncodingStats, SizeStatistics, SortingColumn,
     TimeType, TimestampType);
 
 macro_rules! parquet_struct {
@@ -268,6 +372,13 @@ parquet_struct!(GeometryType {
 parquet_struct!(GeographyType {
     1: optional crs: String,
     2: optional algorithm: i32,
+});
+
+// Arrow permits arbitrary bytes in both keys and values. The Thrift wire
+// representation is identical for strings and binary data.
+parquet_struct!(KeyValue {
+    1: required key: Vec<u8>,
+    2: optional value: Vec<u8>,
 });
 
 parquet_struct!(FileMetaData {
