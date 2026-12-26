@@ -1,3 +1,4 @@
+use crate::dictionary::Dictionary;
 use anyhow::{Context, Result, bail, ensure};
 use parquet::{
     basic::{ConvertedType, Encoding},
@@ -5,31 +6,18 @@ use parquet::{
     file::reader::RowGroupReader,
 };
 use std::io::Read;
-use vortex::{
-    array::{
-        ArrayRef, ExecutionCtx, IntoArray,
-        arrays::{DictArray, RunEnd, VarBinViewArray},
-    },
-    buffer::Buffer,
-    encodings::fastlanes::BitPacked,
-};
 
 pub enum Plan {
-    Direct(Runs),
-    Packed {
-        dictionary: Vec<String>,
-        codes: Buffer<u32>,
-        width: u8,
-    },
+    Direct(Dictionary),
     Arrow(&'static str),
 }
+
 #[derive(Default)]
-pub struct Runs {
-    pub dictionary: Vec<String>,
+struct Runs {
+    dictionary: Vec<String>,
     dense: Option<Vec<u32>>,
-    baseline: bool,
-    pub ends: Vec<u64>,
-    pub codes: Vec<u32>,
+    ends: Vec<u64>,
+    codes: Vec<u32>,
     position: u64,
 }
 
@@ -77,18 +65,42 @@ impl Runs {
         Ok(self.dense.as_mut().unwrap())
     }
 
-    fn page(&mut self, mut bytes: &[u8], count: u32) -> Result<bool> {
+    fn literals(&mut self, position: u64, width: u8, data: &[u8], used: usize) -> Result<()> {
+        let dictionary_len = self.dictionary.len();
+        let codes = self.dense_codes(position)?;
+        codes.try_reserve(used)?;
+        // Parquet literals are LSB-first. Repack the validated numbers
+        // with Vortex's encoder, which transposes 1024-element blocks.
+        let mut bits = 0u64;
+        let mut available = 0;
+        let mut input = data.iter();
+        for _ in 0..used {
+            while available < width {
+                bits |= u64::from(*input.next().context("short packed code")?) << available;
+                available += 8;
+            }
+            let id = (bits & ((1u64 << width) - 1)) as u32;
+            ensure!(
+                (id as usize) < dictionary_len,
+                "invalid packed dictionary code"
+            );
+            codes.push(id);
+            bits >>= width;
+            available -= width;
+        }
+        Ok(())
+    }
+
+    fn page(&mut self, mut bytes: &[u8], count: u32) -> Result<()> {
         let width = *bytes.split_off_first().context("missing byte")?;
         ensure!(width <= 32, "invalid bit width");
         let mut position = self.position;
-        let mut packed = false;
         let end = position
             .checked_add(u64::from(count))
             .context("too many rows")?;
         while !bytes.is_empty() {
             let tag = header(&mut bytes)?;
             if tag & 1 != 0 {
-                packed = true;
                 let groups = tag >> 1;
                 let n = u64::from(groups) * 8;
                 let remaining = end - position;
@@ -102,35 +114,7 @@ impl Runs {
                     .context("short bit-packed block")?;
                 // Only the last group may have up to seven padding indices.
                 let used = n.min(remaining);
-                let dictionary_len = self.dictionary.len();
-                let mut codes = if self.baseline {
-                    None
-                } else {
-                    let codes = self.dense_codes(position)?;
-                    codes.try_reserve(used as usize)?;
-                    Some(codes)
-                };
-                // Parquet literals are LSB-first. Repack the validated numbers
-                // with Vortex's encoder, which transposes 1024-element blocks.
-                let mut bits = 0u64;
-                let mut available = 0;
-                let mut input = data.iter();
-                for _ in 0..used {
-                    while available < width {
-                        bits |= u64::from(*input.next().context("short packed code")?) << available;
-                        available += 8;
-                    }
-                    let id = (bits & ((1u64 << width) - 1)) as u32;
-                    ensure!(
-                        (id as usize) < dictionary_len,
-                        "invalid packed dictionary code"
-                    );
-                    if let Some(dst) = &mut codes {
-                        dst.push(id);
-                    }
-                    bits >>= width;
-                    available -= width;
-                }
+                self.literals(position, width, data, used as usize)?;
                 position += used;
                 continue;
             }
@@ -154,38 +138,11 @@ impl Runs {
         }
         ensure!(position == end, "short page");
         self.position = end;
-        Ok(packed)
+        Ok(())
     }
 }
 
-pub fn dictionary_array(
-    dictionary: &[String],
-    codes: &Buffer<u32>,
-    width: Option<u8>,
-    ctx: &mut ExecutionCtx,
-) -> Result<ArrayRef> {
-    let mut indices = codes.clone().into_array();
-    if let Some(width) = width {
-        indices = BitPacked::encode(&indices, width, ctx)?.into_array();
-    }
-    let values = VarBinViewArray::from_iter_str(dictionary).into_array();
-    Ok(DictArray::try_new(indices, values)?.into_array())
-}
-
-impl Runs {
-    pub fn array(&self, ctx: &mut ExecutionCtx) -> Result<ArrayRef> {
-        let values = VarBinViewArray::from_iter_str(&self.dictionary).into_array();
-        let dict = DictArray::try_new(Buffer::from(self.codes.clone()).into_array(), values)?;
-        Ok(RunEnd::try_new(
-            Buffer::from(self.ends.clone()).into_array(),
-            dict.into_array(),
-            ctx,
-        )?
-        .into_array())
-    }
-}
-
-pub fn plan(group: &dyn RowGroupReader, i: usize, baseline: bool) -> Result<Plan> {
+pub fn plan(group: &dyn RowGroupReader, i: usize, pack: bool) -> Result<Plan> {
     let meta = group.metadata();
     let chunk = meta.column(i);
     let col = chunk.column_descr();
@@ -201,10 +158,7 @@ pub fn plan(group: &dyn RowGroupReader, i: usize, baseline: bool) -> Result<Plan
     {
         return Ok(Plan::Arrow("no dictionary"));
     }
-    let mut runs = Runs {
-        baseline,
-        ..Default::default()
-    };
+    let mut runs = Runs::default();
     let mut pages = group.get_column_page_reader(i)?;
     let mut fallback = None;
     let mut count = 0i64;
@@ -229,9 +183,7 @@ pub fn plan(group: &dyn RowGroupReader, i: usize, baseline: bool) -> Result<Plan
         ensure!(count <= meta.num_rows(), "page row count mismatch");
         match page.encoding() {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
-                if runs.page(page.buffer(), page.num_values())? && baseline {
-                    fallback = Some("bit-packed")
-                }
+                runs.page(page.buffer(), page.num_values())?;
             }
             Encoding::PLAIN => fallback = Some("PLAIN"),
             _ => fallback = Some("other encoding"),
@@ -240,18 +192,10 @@ pub fn plan(group: &dyn RowGroupReader, i: usize, baseline: bool) -> Result<Plan
     ensure!(count == meta.num_rows(), "page row count mismatch");
     Ok(match fallback {
         Some(reason) => Plan::Arrow(reason),
-        None => match runs.dense {
-            Some(codes) => {
-                let max = codes.iter().copied().max().context("empty packed column")?;
-                let width = (u32::BITS - max.leading_zeros()).max(1) as u8;
-                Plan::Packed {
-                    dictionary: runs.dictionary,
-                    codes: codes.into(),
-                    width,
-                }
-            }
-            None => Plan::Direct(runs),
-        },
+        None => Plan::Direct(match runs.dense {
+            Some(codes) => Dictionary::literals(runs.dictionary, codes, pack)?,
+            None => Dictionary::runs(runs.dictionary, runs.ends, runs.codes),
+        }),
     })
 }
 
@@ -267,20 +211,31 @@ mod tests {
         };
         // Two maximal pages followed by two rows. A single code needs zero bits.
         for _ in 0..2 {
-            assert!(
-                !runs
-                    .page(&[0, 0xfe, 0xff, 0xff, 0xff, 0x0f], i32::MAX as u32)
-                    .unwrap()
-            );
+            runs.page(&[0, 0xfe, 0xff, 0xff, 0xff, 0x0f], i32::MAX as u32)
+                .unwrap();
         }
-        assert!(!runs.page(&[0, 4], 2).unwrap());
+        runs.page(&[0, 4], 2).unwrap();
+        assert!(runs.dense.is_none());
         assert_eq!(runs.ends.len(), 3);
         assert_eq!(runs.codes, [0; 3]);
         assert_eq!(runs.ends[2], 1u64 << 32);
     }
 
     #[test]
-    fn rejects_corrupt_codes_even_after_fallback_decision() {
+    fn literals_between_run_pages_keep_original_codes() -> Result<()> {
+        let mut runs = Runs {
+            dictionary: vec!["a".into(), "b".into(), "c".into()],
+            ..Default::default()
+        };
+        runs.page(&[1, 6, 1], 3)?;
+        runs.page(&[2, 3, 0x12, 0xff], 4)?;
+        runs.page(&[2, 4, 2], 2)?;
+        assert_eq!(runs.dense.unwrap(), [1, 1, 1, 2, 0, 1, 0, 2, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_corrupt_codes_in_literal_and_run_blocks() {
         let mut runs = Runs {
             dictionary: vec!["one".into(), "two".into()],
             ..Default::default()
@@ -292,13 +247,16 @@ mod tests {
 
     #[test]
     fn checks_length_and_ignores_only_final_packed_padding() {
-        let mut runs = Runs {
+        let decoder = || Runs {
             dictionary: vec!["one".into()],
             ..Default::default()
         };
-        assert!(runs.page(&[1, 16, 0], 7).is_err());
-        assert!(runs.page(&[1, 16, 0], 9).is_err());
-        assert!(runs.page(&[1, 3, 0xfe], 1).unwrap());
-        assert!(runs.page(&[1, 3, 0, 3, 0], 8).is_err());
+        assert!(decoder().page(&[1, 16, 0], 7).is_err());
+        assert!(decoder().page(&[1, 16, 0], 9).is_err());
+        assert!(decoder().page(&[1, 3, 0, 3, 0], 8).is_err());
+        assert!(decoder().page(&[2, 3, 0], 1).is_err());
+        let mut runs = decoder();
+        runs.page(&[1, 3, 0xfe], 1).unwrap();
+        assert_eq!(runs.dense.unwrap(), [0]);
     }
 }

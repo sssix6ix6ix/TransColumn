@@ -3,6 +3,7 @@ import subprocess
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import vortex as vx
 
 from parquet_fixtures import COUNTRY, countries
 
@@ -31,12 +32,14 @@ def packed_cases(binary, root, check):
         for dictionary, codes in groups:
             writer.write_batch(countries([dictionary[i] for i in codes]))
 
+    expected = []
     decisions = []
     with pq.ParquetFile(source, read_dictionary=["country"]) as reader:
         for g, (dictionary, codes) in enumerate(groups):
             column = reader.read_row_group(g).column(0).chunk(0)
             if column.dictionary.to_pylist() != dictionary or column.indices.to_pylist() != codes:
                 raise ValueError(f"group {g}: unexpected Parquet dictionary or codes")
+            expected.append(column)
             decisions.append(f"{g} country BitPacked {max(codes).bit_length()}")
         data = source.read_bytes()
         # Required strings have no level bytes. Pin the pure packed and
@@ -44,10 +47,21 @@ def packed_cases(binary, root, check):
         check_index_block(reader, data, 0, "01 05 aa 02")
         end = check_index_block(reader, data, len(groups) - 1, "02 20 00 03 49 44 20 02 03 91 01")
 
-    lines = subprocess.check_output([binary, source, output], text=True).splitlines()
-    if lines[:-1] != decisions:
-        raise ValueError(f"expected {decisions}, got {lines}")
-    check(output, pq.read_table(source))
+    plain = [f"{i} country Dict u32" for i in range(len(groups))]
+    for flags, paths in [([], decisions), (["--u32"], plain)]:
+        lines = subprocess.check_output([binary, source, output, *flags], text=True).splitlines()
+        if lines[:-1] != paths:
+            raise ValueError(f"expected {paths}, got {lines}")
+        check(output, pq.read_table(source))
+        columns = vx.open(str(output)).scan(projection=vx.expr.column("country"))
+        for g, (column, reference) in enumerate(zip(columns, expected, strict=True)):
+            if column.id != "vortex.dict":
+                raise ValueError(f"group {g}: lost dictionary")
+            actual = column.to_arrow_array(arrow_type=pa.dictionary(pa.uint32(), pa.string()))
+            if not (actual.dictionary.equals(reference.dictionary)
+                    and actual.indices.equals(reference.indices.cast(pa.uint32()))):
+                raise ValueError(f"group {g}: changed dictionary or indices")
+        output.unlink()
 
     # Code 3 fits in two bits but exceeds the final dictionary. Corrupt
     # the second run, then the last actual index before the padding.
