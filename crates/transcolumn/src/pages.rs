@@ -38,6 +38,10 @@ impl Compression {
 }
 
 fn decode(codec: Codec, bytes: &[u8], size: usize) -> Result<Vec<u8>> {
+    // parquet-mr can omit the compressed stream entirely for an all-null page.
+    if bytes.is_empty() && size == 0 {
+        return Ok(Vec::new());
+    }
     let decoded = match codec {
         Codec::UNCOMPRESSED => bytes.to_vec(),
         Codec::SNAPPY => {

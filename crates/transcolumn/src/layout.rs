@@ -157,6 +157,20 @@ fn read_index(input: &mut Input, column: &ColumnChunk) -> Result<Option<OffsetIn
     Ok(Some(index))
 }
 
+fn check_page_ranges(index: &OffsetIndex, data_start: i64, chunk_end: i64) -> Result<()> {
+    let mut previous_end = data_start;
+    for page in &index.page_locations {
+        let size = i64::from(page.compressed_page_size);
+        let end = page.offset.checked_add(size).context("page end overflow")?;
+        ensure!(
+            page.offset >= previous_end && size > 0 && end <= chunk_end,
+            "indexed page overlaps another page or falls outside its column chunk"
+        );
+        previous_end = end;
+    }
+    Ok(())
+}
+
 fn write_chunk(
     input: &mut Input,
     out: &mut File,
@@ -222,14 +236,17 @@ fn write_chunk(
         data = input.range(start, meta.total_compressed_size)?;
     }
     ensure!(
-        (start..=end).contains(&meta.data_page_offset),
+        (start..=end).contains(&meta.data_page_offset)
+            && (meta.data_page_offset < end || meta.num_values == 0),
         "invalid data page offset"
     );
+    if let Some(index) = &index {
+        check_page_ranges(index, meta.data_page_offset, end)?;
+    }
     if let Some(codec) = compression.filter(|c| c.id() != meta.codec) {
         pages::rewrite(&mut data, out, meta, index.as_mut(), codec, legacy_v2)?;
     } else {
         let shift = |offset: i64| -> Result<i64> {
-            ensure!((start..=end).contains(&offset), "invalid page location");
             dest.checked_add(offset - start)
                 .context("page offset overflow")
         };

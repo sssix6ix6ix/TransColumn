@@ -273,9 +273,10 @@ fn transform(
         }
     }
     staged.push(current.context("missing input")?.finish()?);
+    let count = staged.len();
     for (i, file) in staged.into_iter().enumerate() {
         let path: PathBuf = if target.is_some() {
-            output.join(format!("part-{i:05}.parquet"))
+            output.join(part_name(i, count))
         } else {
             output.into()
         };
@@ -285,6 +286,12 @@ fn transform(
     Ok(())
 }
 
+fn part_name(i: usize, count: usize) -> String {
+    // compact reads its own output in lexicographic order.
+    let width = ((count - 1).checked_ilog10().unwrap_or(0) as usize + 1).max(5);
+    format!("part-{i:0width$}.parquet")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +299,15 @@ mod tests {
         data_type::Int32Type, file::writer::SerializedFileWriter,
         schema::parser::parse_message_type,
     };
+
+    #[test]
+    fn compact_part_names_sort_in_row_order_across_digit_boundaries() {
+        assert_eq!(part_name(0, 100_000), "part-00000.parquet");
+        for count in [100_001, 1_000_001] {
+            let names = [0, 10_000, 10_001, 99_999, count - 1].map(|i| part_name(i, count));
+            assert!(names.is_sorted(), "{names:?}");
+        }
+    }
 
     #[test]
     fn compact_collision_leaves_no_partial_output() -> Result<()> {

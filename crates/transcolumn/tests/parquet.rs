@@ -4,7 +4,7 @@ use parquet::{
     data_type::{ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type},
     file::{
         metadata::KeyValue,
-        properties::{ReaderProperties, WriterProperties, WriterVersion},
+        properties::{ReaderProperties, WriterProperties, WriterPropertiesBuilder, WriterVersion},
         reader::{FileReader, SerializedFileReader},
         serialized_reader::ReadOptionsBuilder,
         writer::SerializedFileWriter,
@@ -146,18 +146,34 @@ fn transform_fixture(dir: &Path, input: &Path) -> Result<[PathBuf; 3]> {
     Ok([converted, merged, parts.join("part-00000.parquet")])
 }
 
+fn v2_writer(
+    path: &Path,
+    schema: &str,
+    props: WriterPropertiesBuilder,
+) -> Result<SerializedFileWriter<File>> {
+    let props = props
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_dictionary_enabled(false)
+        .build();
+    let schema = parse_message_type(schema)?;
+    Ok(SerializedFileWriter::new(
+        File::create(path)?,
+        schema.into(),
+        props.into(),
+    )?)
+}
+
 #[test]
 fn floating_point_order_and_nan_statistics_survive_transforms() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("float.parquet");
-    let schema = parse_message_type("message test { REQUIRED FLOAT f; REQUIRED DOUBLE d; }")?;
-    let props = WriterProperties::builder()
-        .set_compression(Codec::SNAPPY)
-        .set_writer_version(WriterVersion::PARQUET_2_0)
-        .set_dictionary_enabled(false)
-        .set_write_page_header_statistics(true)
-        .build();
-    let mut writer = SerializedFileWriter::new(File::create(&input)?, schema.into(), props.into())?;
+    let mut writer = v2_writer(
+        &input,
+        "message test { REQUIRED FLOAT f; REQUIRED DOUBLE d; }",
+        WriterProperties::builder()
+            .set_compression(Codec::SNAPPY)
+            .set_write_page_header_statistics(true),
+    )?;
     let mut group = writer.next_row_group()?;
     let mut float = group.next_column()?.unwrap();
     float
