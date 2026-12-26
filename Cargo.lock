@@ -2022,6 +2022,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow-array",
+ "arrow-schema",
  "base64 0.22.1",
  "crc32fast",
  "lz4_flex",
