@@ -26,16 +26,27 @@ tempfile = "3"
 # Publish a complete compacted directory atomically without overwriting it.
 renamore = "0.3.2"
 
-[dev-dependencies]
-# Independent reader/writer. Preserve logical UUIDs without embedded Arrow schemas.
-parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
-# Build and persist the physical array in the run_end experiment.
-vortex = { version = "=0.99.0", default-features = false, features = ["files", "smol"] }
+# Decode projected columns, including logical UUIDs without embedded Arrow schemas.
+parquet = { optional = true, version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
+# Compress Arrow columns and persist mixed physical arrays.
+vortex = { optional = true, version = "=0.99.0", default-features = false, features = ["files", "smol"] }
 # Compare the recovered run ends and dictionary codes with Arrow arrays.
-arrow-array = "60.3"
+arrow-array = { optional = true, version = "60.3" }
 # Check timestamp units and decimal scales against Parquet before using Arrow hints.
-arrow-schema = "60.3"
+arrow-schema = { optional = true, version = "60.3" }
+
+[features]
+vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+
+[dev-dependencies]
+# Independent Parquet reader/writer for tests and examples.
+parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
 
 [[example]]
+required-features = ["vortex"]
 name = "run_end"
 test = true
+
+[[example]]
+name = "vortex_bytes"
+required-features = ["vortex"]

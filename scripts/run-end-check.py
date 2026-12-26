@@ -17,6 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import vortex as vx
 
+from arrow_cases import arrow_cases
 from packed_cases import packed_cases
 from parquet_fixtures import countries, generate, publish, set_cpp_writer
 
@@ -354,18 +355,20 @@ def benchmark(binary, root, runs):
                                   speedup=medians["arrow"]/medians["auto"])), flush=True)
 
 
-def measure(command, output, decision):
+def measure(command, output, decision=None):
     start = time.perf_counter()
-    # The benchmark has one column and one group, so stdout is two short lines.
-    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
+    # Capture only the single-group packed benchmark. Larger logs can fill a pipe.
+    with subprocess.Popen(command, stdout=subprocess.PIPE if decision else subprocess.DEVNULL,
+                          text=True) as child:
         _, status, usage = os.wait4(child.pid, 0)
         elapsed = time.perf_counter() - start
         child.returncode = os.waitstatus_to_exitcode(status)
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, command)
-        lines = child.stdout.read().splitlines()
-        if lines[:-1] != [f"0 country {decision}"]:
-            raise ValueError(f"{command}: unexpected path {lines}")
+        if decision:
+            lines = child.stdout.read().splitlines()
+            if lines[:-1] != [f"0 country {decision}"]:
+                raise ValueError(f"{command}: unexpected path {lines}")
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
     return dict(seconds=elapsed, peak_rss_bytes=rss, output_bytes=output.stat().st_size)
 
@@ -402,25 +405,71 @@ def packed_benchmark(binary, baseline, root, runs):
         raise ValueError("packing did not reduce the u32 file")
 
 
+def compression_benchmark(binary, inspector, root, runs):
+    import duckdb
+
+    modes = {"auto": [], "flat": ["--arrow"], "stock": ["--stock"]}
+    cases = {
+        "table": "i, if(i%7=0,null,'town-'||(i%1000)) as city, hash(i) as value",
+        "compact": "(hash(i)%2 = 0) as flag",
+        "hash": "hash(i) as value",
+    }
+    output = root / "measured.vortex"
+    for case, columns in cases.items():
+        source = root / f"measured-{case}.parquet"
+        with duckdb.connect(config={"threads": 1}) as db:
+            relation = db.sql(f"select {columns} from range(1000000) t(i)")
+            relation.write_parquet(str(source), compression="snappy", row_group_size=122880)
+            expected = relation.to_arrow_table()
+        if not pq.read_table(source).equals(expected):
+            raise ValueError(f"{case}: input differs from DuckDB")
+        samples = {mode: [] for mode in modes}
+        order = list(modes)
+        for iteration in range(runs + 1):
+            for mode in order:
+                result = measure([binary, source, output, *modes[mode]], output)
+                check(output, expected)
+                sizes = json.loads(subprocess.check_output([inspector, output]))
+                if set(sizes) != set(expected.column_names) or sum(sizes.values()) > result["output_bytes"]:
+                    raise ValueError(f"{case}: invalid segment sizes {sizes}")
+                result.update({f"{name}_bytes": size for name, size in sizes.items()})
+                if iteration:
+                    samples[mode].append(result)
+                output.unlink()
+            order = order[1:] + order[:1]
+        for mode, results in samples.items():
+            median = {key: statistics.median(r[key] for r in results) for key in results[0]}
+            print(json.dumps(dict(case=case, mode=mode, median=median, samples=results)), flush=True)
+        if case == "table" and max(r["output_bytes"] for r in samples["auto"]) >= min(
+                r["output_bytes"] for r in samples["flat"]):
+            raise ValueError("adaptive compression did not reduce the flat file")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=0)
+    parser.add_argument("--compression", action="store_true", help="benchmark Arrow compression")
     parser.add_argument("--baseline", type=Path, help="benchmark against a pre-CFF-100 run_end binary")
     args = parser.parse_args()
+    if args.compression and (args.baseline or not args.runs):
+        parser.error("--compression requires --runs and excludes --baseline")
     if args.baseline and not args.runs:
         parser.error("--baseline requires --runs")
     if args.runs < 0:
         parser.error("negative runs")
-    cmd = ["cargo", "build", "--locked", "--example", "run_end", "--message-format=json"]
+    cmd = ["cargo", "build", "--locked", "--features", "vortex", "--example", "run_end", "--message-format=json"]
     if args.runs:
         cmd.append("--release")
+    if args.compression:
+        cmd.extend(["--example", "vortex_bytes"])
     events = map(json.loads, subprocess.check_output(cmd, text=True).splitlines())
-    binary = next(e["executable"] for e in events if e.get("executable")
-                  and e["target"]["name"] == "run_end")
+    binaries = {e["target"]["name"]: e["executable"] for e in events if e.get("executable")}
+    binary = binaries["run_end"]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         probe(binary, root)
         packed_cases(binary, root, check)
+        arrow_cases(binary, root, check)
         external_column(binary, root)
         int96_dates(binary, root)
         legacy_v2(binary, root)
@@ -439,7 +488,9 @@ if __name__ == "__main__":
         multiple_batches(binary, root)
         wrong_count(binary, root)
         check_publication(root)
-        if args.baseline:
+        if args.compression:
+            compression_benchmark(binary, binaries["vortex_bytes"], root, args.runs)
+        elif args.baseline:
             packed_benchmark(binary, args.baseline, root, args.runs)
         elif args.runs:
             benchmark(binary, root, args.runs)

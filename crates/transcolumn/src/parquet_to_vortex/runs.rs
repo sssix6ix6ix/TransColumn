@@ -1,4 +1,4 @@
-use crate::dictionary::Dictionary;
+use super::dictionary::Dictionary;
 use anyhow::{Context, Result, bail, ensure};
 use parquet::{
     basic::{ConvertedType, Encoding},
@@ -260,13 +260,6 @@ pub fn plan(group: &dyn RowGroupReader, i: usize, pack: bool) -> Result<Plan> {
     finish(runs, pack, u64::from(u32::MAX))
 }
 
-pub fn oversized_plan(rows: u64, limit: u64) -> Result<Plan> {
-    // Even an empty UTF-8 string needs an i32 offset. The final offset
-    // and all Arrow batches share the same flat Vortex segment.
-    ensure!(rows < limit / 4, "dictionary and Arrow segments too large");
-    Ok(Plan::Arrow("dictionary segment too large"))
-}
-
 fn finish(mut runs: Runs, pack: bool, limit: u64) -> Result<Plan> {
     if let Some(reason) = runs.fallback {
         return Ok(Plan::Arrow(reason));
@@ -293,9 +286,12 @@ fn finish(mut runs: Runs, pack: bool, limit: u64) -> Result<Plan> {
         }
         Some(_) => 0, // The unpacked codes already fit. Check the array after encoding.
     };
-    if indices > limit.saturating_sub(views) || views > limit {
-        return oversized_plan(runs.position, limit);
-    }
+    // Expanding a repeated string through Arrow can require orders of
+    // magnitude more memory before the group can be compressed again.
+    ensure!(
+        views <= limit && indices <= limit - views,
+        "dictionary segment too large"
+    );
     let dict = if runs.dense.is_some() {
         let codes = runs.expand()?;
         Dictionary::literals(runs.dictionary, codes, pack)?
@@ -318,6 +314,17 @@ mod tests {
         };
         pages.page(&[1, 0xf0, 0xff, 0xff, 0xff, 7, 0, 3, 0x55], 1 << 30)?;
         assert_eq!(pages.dense.unwrap().len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_group_does_not_expand_repeated_strings_in_arrow() -> Result<()> {
+        let mut pages = Runs {
+            dictionary: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        pages.page(&[1, 0xec, 7, 0, 3, 0x55], 510)?;
+        assert!(finish(pages, false, 2047).is_err());
         Ok(())
     }
 
