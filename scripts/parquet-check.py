@@ -14,6 +14,8 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from parquet_fixtures import set_cpp_writer
+
 CLI = Path(__file__).resolve().parents[1] / "target/release/transcolumn"
 
 
@@ -79,22 +81,6 @@ def interoperability(root):
             check(part, pa.concat_tables(tables).slice(offset, count))
             offset += count
         print(writer, "OK", len(sizes), "groups,", len(parts), "parts", flush=True)
-
-
-def set_cpp_writer(path, name):
-    # These short tags have a one-byte Thrift length. Update the footer length
-    # too, so no padding changes the writer name that the reader sees.
-    original = pq.read_metadata(path).created_by.encode()
-    tag = f"parquet-cpp {name}".encode()
-    data = path.read_bytes()
-    length = int.from_bytes(data[-8:-4], "little")
-    footer = data[-8-length:-8]
-    if max(len(original), len(tag)) >= 128 or footer.count(original) != 1:
-        raise ValueError("unexpected fixture writer tag")
-    footer = footer.replace(bytes([len(original)]) + original, bytes([len(tag)]) + tag)
-    path.write_bytes(data[:-8-length] + footer + len(footer).to_bytes(4, "little") + b"PAR1")
-    if pq.read_metadata(path).created_by.encode() != tag:
-        raise ValueError("fixture writer tag did not change")
 
 
 def check_legacy_writer(root, version=None, legacy="version 1.5.1"):

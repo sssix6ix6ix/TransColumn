@@ -8,7 +8,10 @@ use parquet::{
         arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
     },
     basic::Type,
-    file::{properties::ReaderProperties, serialized_reader::SerializedRowGroupReader},
+    file::{
+        metadata::ParquetMetaDataReader, properties::ReaderProperties,
+        serialized_reader::SerializedRowGroupReader,
+    },
 };
 use runs::{Plan, plan};
 use std::{fs::File, io::Write, sync::Arc, time::Instant};
@@ -47,26 +50,47 @@ fn fallback(
     let builder =
         ParquetRecordBatchReaderBuilder::new_with_metadata(input.try_clone()?, metadata.clone());
     let projection = ProjectionMask::roots(builder.parquet_schema(), cols.iter().copied());
-    let mut reader = builder
+    let reader = builder
         .with_projection(projection)
         .with_row_groups(vec![g])
-        .with_batch_size(rows)
+        .with_batch_size(rows.min(8192))
         .build()?;
-    let batch = reader.next().context("missing Arrow rows")??;
-    ensure!(
-        batch.num_rows() == rows && reader.next().is_none(),
-        "Arrow row count mismatch"
-    );
-    batch
-        .columns()
-        .iter()
-        .zip(batch.schema().fields())
-        .map(|(array, field)| {
-            Ok(session
-                .arrow()
-                .from_arrow_array(array.clone(), field.as_ref())?)
-        })
-        .collect()
+    // Keep batches separate so that Arrow's offsets and allocations are local
+    // to a batch, even when the row group is very large.
+    let mut columns = vec![Vec::new(); cols.len()];
+    let mut remaining = rows;
+    for batch in reader {
+        let batch = batch?;
+        remaining = remaining
+            .checked_sub(batch.num_rows())
+            .context("Arrow row count mismatch")?;
+        let schema = batch.schema();
+        ensure!(
+            batch.num_columns() == cols.len(),
+            "Arrow column count mismatch"
+        );
+        for (i, chunks) in columns.iter_mut().enumerate() {
+            chunks.push(
+                session
+                    .arrow()
+                    .from_arrow_array(batch.column(i).clone(), schema.field(i))?,
+            );
+        }
+    }
+    ensure!(remaining == 0, "Arrow row count mismatch");
+    columns.into_iter().map(join_batches).collect()
+}
+
+fn join_batches(mut chunks: Vec<ArrayRef>) -> Result<ArrayRef> {
+    if chunks.len() == 1 {
+        return Ok(chunks.remove(0));
+    }
+    let dtype = chunks
+        .first()
+        .context("missing Arrow rows")?
+        .dtype()
+        .clone();
+    Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
 }
 
 fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> Result<()> {
@@ -108,25 +132,18 @@ fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
         file.num_row_groups() > 0 && !fields.is_empty(),
         "empty input"
     );
-    let mut total = 0i64;
     for group in file.row_groups() {
         let rows = group.num_rows();
         ensure!(
             rows > 0 && group.num_columns() == fields.len(),
             "expected nonempty flat groups"
         );
-        total = total.checked_add(rows).context("row count overflow")?;
         for column in group.columns() {
             let col = column.column_descr();
-            ensure!(
-                column.file_path().is_none(),
-                "external column not supported"
-            );
             ensure!(
                 col.path().parts().len() == 1 && col.max_rep_level() == 0,
                 "expected flat columns"
             );
-            ensure!(column.num_values() == rows, "column row count mismatch");
             // INT96 can silently wrap when converted to a nanosecond timestamp.
             ensure!(
                 column.column_type() != Type::INT96,
@@ -134,10 +151,6 @@ fn validate_input(metadata: &ArrowReaderMetadata) -> Result<()> {
             );
         }
     }
-    ensure!(
-        file.file_metadata().num_rows() == total,
-        "file row count mismatch"
-    );
     Ok(())
 }
 
@@ -199,8 +212,12 @@ fn main() -> Result<()> {
     let runtime = SingleThreadRuntime::default();
     let session = VortexSession::default().with_handle(runtime.handle());
     let start = Instant::now();
-    let source = Arc::new(File::open(input)?);
-    let metadata = ArrowReaderMetadata::load(source.as_ref(), Default::default())?;
+    let mut file = File::open(input)?;
+    let parquet = ParquetMetaDataReader::decode_metadata(
+        &transcolumn::read_parquet_footer_for_arrow(&mut file)?,
+    )?;
+    let source = Arc::new(file);
+    let metadata = ArrowReaderMetadata::try_new(Arc::new(parquet), Default::default())?;
     validate_input(&metadata)?;
     let schema = metadata.schema();
     let dtype = session.arrow().from_arrow_schema(schema)?;

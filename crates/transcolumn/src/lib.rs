@@ -64,6 +64,81 @@ fn compact_files(files: &[impl AsRef<Path>], output: &Path, target: u64) -> Resu
     Ok(())
 }
 
+fn read_footer(
+    reader: &mut (impl Read + Seek),
+    mut copy: impl Write,
+) -> Result<(u64, FileMetaData, writer::Writer)> {
+    let mut magic = [0; 4];
+    reader.read_exact(&mut magic)?;
+    ensure!(&magic == b"PAR1", "expected unencrypted Parquet");
+    let trailer = reader.seek(SeekFrom::End(-8))?;
+    let mut size = [0; 4];
+    reader.read_exact(&mut size)?;
+    reader.read_exact(&mut magic)?;
+    let len = u64::from(u32::from_le_bytes(size));
+    ensure!(
+        &magic == b"PAR1" && trailer >= len + 4,
+        "invalid Parquet trailer"
+    );
+    let end = trailer - len;
+    reader.seek(SeekFrom::Start(end))?;
+    let mut footer = format::RecordingReader {
+        input: reader,
+        bytes: &mut copy,
+    }
+    .take(len);
+    let meta = FileMetaData::read(&mut TCompactInputProtocol::new(&mut footer, 256 << 20))?;
+    ensure!(
+        footer.limit() == 0
+            && meta.encryption_algorithm.is_none()
+            && meta.footer_signing_key_metadata.is_none(),
+        "unsupported signed or encrypted footer"
+    );
+    let rows = meta.row_groups.iter().try_fold(0i64, |sum, g| {
+        sum.checked_add(g.num_rows).filter(|_| g.num_rows >= 0)
+    });
+    ensure!(rows == Some(meta.num_rows), "invalid row count");
+    metadata::check_columns(&meta)?;
+    let writer = writer::Writer::parse(meta.created_by.as_deref());
+    writer.check_dictionary_sizes(&meta)?;
+    Ok((end, meta, writer))
+}
+
+/// Read the raw Parquet footer for an Arrow decoder, checking column paths and
+/// types before the decoder replaces them with fields from the schema.
+/// Reject legacy compressed parquet-cpp chunks whose V2 flags are ambiguous.
+/// The file position after reading is unspecified.
+pub fn read_parquet_footer_for_arrow(file: &mut File) -> Result<Vec<u8>> {
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    let (end, meta, writer) = read_footer(&mut BufReader::new(file), &mut bytes)?;
+    for column in meta.row_groups.iter().flat_map(|group| &group.columns) {
+        ensure!(column.file_path.is_none(), "external column not supported");
+        ensure!(
+            column.crypto_metadata.is_none() && column.encrypted_column_metadata.is_none(),
+            "encrypted column not supported"
+        );
+        let chunk = column
+            .meta_data
+            .as_ref()
+            .context("missing column metadata")?;
+        ensure!(
+            !writer.legacy_v2
+                || chunk.codec == polars_parquet_format::CompressionCodec::UNCOMPRESSED,
+            "ambiguous compression from legacy parquet-cpp (ARROW-10353)"
+        );
+        let start = chunk
+            .dictionary_page_offset
+            .unwrap_or(chunk.data_page_offset);
+        let size = chunk.total_compressed_size;
+        ensure!(
+            start >= 4 && size >= 0 && start as u64 + size as u64 <= end,
+            "invalid column byte range"
+        );
+    }
+    Ok(bytes)
+}
+
 struct Input {
     reader: BufReader<File>,
     end: u64,
@@ -73,35 +148,7 @@ struct Input {
 impl Input {
     fn open(path: &Path) -> Result<(Self, FileMetaData)> {
         let mut reader = BufReader::new(File::open(path)?);
-        let mut magic = [0; 4];
-        reader.read_exact(&mut magic)?;
-        ensure!(&magic == b"PAR1", "expected unencrypted Parquet");
-        let trailer = reader.seek(SeekFrom::End(-8))?;
-        let mut size = [0; 4];
-        reader.read_exact(&mut size)?;
-        reader.read_exact(&mut magic)?;
-        let len = u64::from(u32::from_le_bytes(size));
-        ensure!(
-            &magic == b"PAR1" && trailer >= len + 4,
-            "invalid Parquet trailer"
-        );
-        let end = trailer - len;
-        reader.seek(SeekFrom::Start(end))?;
-        let mut footer = (&mut reader).take(len);
-        let meta = FileMetaData::read(&mut TCompactInputProtocol::new(&mut footer, 256 << 20))?;
-        ensure!(
-            footer.limit() == 0
-                && meta.encryption_algorithm.is_none()
-                && meta.footer_signing_key_metadata.is_none(),
-            "unsupported signed or encrypted footer"
-        );
-        let rows = meta.row_groups.iter().try_fold(0i64, |sum, g| {
-            sum.checked_add(g.num_rows).filter(|_| g.num_rows >= 0)
-        });
-        ensure!(rows == Some(meta.num_rows), "invalid row count");
-        metadata::check_columns(&meta)?;
-        let writer = writer::Writer::parse(meta.created_by.as_deref());
-        writer.check_dictionary_sizes(&meta)?;
+        let (end, meta, writer) = read_footer(&mut reader, std::io::sink())?;
         Ok((
             Self {
                 reader,

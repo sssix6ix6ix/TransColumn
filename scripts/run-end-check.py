@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import vortex as vx
 
-from parquet_fixtures import countries, generate, publish
+from parquet_fixtures import countries, generate, publish, set_cpp_writer
 
 
 def convert(binary, source, output, force=False):
@@ -78,6 +78,75 @@ def int96_dates(binary, root):
     expect_rejection(binary, source, "INT96")
 
 
+def legacy_v2(binary, root):
+    source = root / "legacy-v2.parquet"
+    # These bytes are also a Snappy block. Old parquet-cpp readers ignore
+    # is_compressed=false and produce two different integers (ARROW-10353).
+    table = pa.table({"id": pa.array([33623048, 67175427], type=pa.int32())})
+    pq.write_table(table, source, compression="snappy", store_schema=False,
+                   data_page_version="2.0", use_dictionary=False)
+    set_cpp_writer(source, "version 1.5.1")
+    if pq.read_table(source)["id"].to_pylist() != [67305985, 67305985]:
+        raise ValueError("fixture does not exercise the legacy V2 workaround")
+    expect_rejection(binary, source, "ARROW-10353")
+
+
+def swapped_columns(binary, root):
+    source = root / "swapped.parquet"
+    pq.write_table(pa.table({"a": [1], "b": [2]}), source, store_schema=False)
+    data = source.read_bytes()
+    # Swap the two single-component paths in the column metadata only.
+    prefix = bytes.fromhex("19 18 01")
+    a, b, temp = (prefix + c for c in (b"a", b"b", b"_"))
+    if data.count(a) != 1 or data.count(b) != 1 or temp in data:
+        raise ValueError("unexpected column paths")
+    source.write_bytes(data.replace(a, temp).replace(b, a).replace(temp, b))
+    expect_rejection(binary, source, "does not match schema")
+
+
+def huge_count(binary, root):
+    source = root / "huge-count.parquet"
+    pq.write_table(pa.table({"id": pa.array([42, 43, 44], type=pa.int32())}), source,
+                   use_dictionary=False, store_schema=False)
+    data = source.read_bytes()
+    length = int.from_bytes(data[-8:-4], "little")
+    footer = data[-8-length:-8]
+    # Set file rows, group rows and column num_values to i64::MAX.
+    marker = bytes.fromhex("16 06")
+    if footer.count(marker) != 3:
+        raise ValueError("unexpected row count fields")
+    footer = footer.replace(marker, bytes.fromhex("16 fe ff ff ff ff ff ff ff ff 01"))
+    source.write_bytes(data[:-8-length] + footer + len(footer).to_bytes(4, "little") + b"PAR1")
+    meta = pq.read_metadata(source)
+    group = meta.row_group(0)
+    if not meta.num_rows == group.num_rows == group.column(0).num_values == 2**63 - 1:
+        raise ValueError("invalid oversized row count fixture")
+    expect_rejection(binary, source, "row count mismatch")
+
+
+def check_both_modes(binary, root, name, table):
+    source = root / f"{name}.parquet"
+    pq.write_table(table, source, store_schema=False, max_rows_per_page=table.num_rows)
+    for force in (False, True):
+        output = root / f"{name}-{force}.vortex"
+        convert(binary, source, output, force)
+        check(output, table)
+
+
+def uuid_column(binary, root):
+    table = pa.table({"id": pa.array([bytes(range(16)), None], type=pa.uuid())})
+    check_both_modes(binary, root, "uuid", table)
+
+
+def multiple_batches(binary, root):
+    # Exercise full and partial Arrow batches next to a single RunEnd column.
+    n = 2 * 8192 + 17
+    table = pa.Table.from_batches([countries(["Japan"] * n)])
+    table = table.append_column("id", pa.array(range(n)))
+    table = table.append_column("note", pa.array([None if i % 3 else str(i) for i in range(n)]))
+    check_both_modes(binary, root, "batches", table)
+
+
 def wrong_count(binary, root):
     source = root / "wrong-count.parquet"
     pq.write_table(pa.table({"id": pa.array([42, 43, 44], type=pa.int32())}), source,
@@ -91,7 +160,7 @@ def wrong_count(binary, root):
     meta = pq.read_metadata(source)
     if meta.num_rows != 3 or meta.row_group(0).column(0).num_values != 2:
         raise ValueError("invalid test fixture")
-    expect_rejection(binary, source, "column row count mismatch")
+    expect_rejection(binary, source, "inconsistent value count")
 
 
 def check_publication(root):
@@ -158,6 +227,11 @@ if __name__ == "__main__":
         probe(binary, root)
         external_column(binary, root)
         int96_dates(binary, root)
+        legacy_v2(binary, root)
+        swapped_columns(binary, root)
+        huge_count(binary, root)
+        uuid_column(binary, root)
+        multiple_batches(binary, root)
         wrong_count(binary, root)
         check_publication(root)
         if args.runs:
