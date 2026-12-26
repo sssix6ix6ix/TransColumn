@@ -14,7 +14,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from parquet_fixtures import generate
+from parquet_fixtures import generate, set_cpp_writer
 
 CLI = Path(__file__).resolve().parents[1] / "target/release/transcolumn"
 
@@ -53,7 +53,9 @@ def interoperability(root):
                 if writer == "duckdb":
                     data.write_parquet(str(path), compression="snappy", row_group_size=8192)
                 else:
-                    pq.write_table(data.to_arrow_table(), path, compression="snappy",
+                    table = data.to_arrow_table().replace_schema_metadata(
+                        {b"custom": b"\x00\xff", b"\xfe": b"binary key"})
+                    pq.write_table(table, path, compression="snappy",
                                    row_group_size=8192, data_page_version="2.0",
                                    write_page_index=True, write_page_checksum=True)
             sources.append(path)
@@ -79,6 +81,32 @@ def interoperability(root):
             check(part, pa.concat_tables(tables).slice(offset, count))
             offset += count
         print(writer, "OK", len(sizes), "groups,", len(parts), "parts", flush=True)
+
+
+def check_legacy_writer(root, version=None, legacy="version 1.5.1"):
+    directory = root / "writer-versions"
+    directory.mkdir(parents=True)
+    old, new = directory / "a.parquet", directory / "b.parquet"
+    # This pair of raw INT32s is also a valid Snappy stream of length eight.
+    values = [42, 43] if version is None else [33623048, 67175427]
+    table = pa.table({"id": pa.array(values, type=pa.int32())})
+    for path, page_version in [(old, "1.0"), (new, "2.0")]:
+        pq.write_table(table, path, compression="snappy", store_schema=False,
+                       data_page_version=page_version, use_dictionary=version is None)
+    set_cpp_writer(old, legacy)
+    if version is not None:
+        set_cpp_writer(new, version)
+    for path in (old, new):
+        check(path, table)
+    converted = root / "converted.parquet"
+    subprocess.run([CLI, "convert", new, converted, "--compression", "zstd"], check=True)
+    check(converted, table)
+    for args in [["merge", old, new], ["compact", directory]]:
+        out = root / f"mixed-{args[0]}"
+        result = subprocess.run([CLI, *args, "-o", out], capture_output=True)
+        if result.returncode == 0 or b"incompatible created_by" not in result.stderr or out.exists():
+            raise ValueError(f"{args[0]} did not reject incompatible writers: {result.stderr!r}")
+    print("legacy writer compatibility OK", version or "current", flush=True)
 
 
 def vortex_interoperability(root):
@@ -184,6 +212,10 @@ if __name__ == "__main__":
         parser.error("expected positive rows and nonnegative runs")
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
+        for version in [None, "version 2", "version 2.0", "version 2.0.0", "version 2.0.0.1",
+                        "(build abc)"]:
+            check_legacy_writer(Path(tmp) / str(version), version)
+        check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
         if args.vortex:
             vortex_interoperability(Path(tmp))

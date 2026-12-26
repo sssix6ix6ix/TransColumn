@@ -20,9 +20,9 @@ pub enum Plan {
 #[derive(Default)]
 pub struct Runs {
     dictionary: Vec<String>,
-    pub ends: Vec<u32>,
+    pub ends: Vec<u64>,
     pub codes: Vec<u32>,
-    position: u32,
+    position: u64,
 }
 
 fn header(bytes: &mut &[u8]) -> Result<u32> {
@@ -60,18 +60,17 @@ impl Runs {
         ensure!(width <= 32, "invalid bit width");
         let mut position = self.position;
         let mut packed = false;
-        let end = position.checked_add(count).context("too many rows")?;
+        let end = position
+            .checked_add(u64::from(count))
+            .context("too many rows")?;
         while !bytes.is_empty() {
             let tag = header(&mut bytes)?;
             if tag & 1 != 0 {
                 packed = true;
                 let groups = tag >> 1;
-                let n = groups.checked_mul(8).context("packed length overflow")?;
+                let n = u64::from(groups) * 8;
                 let remaining = end - position;
-                ensure!(
-                    groups > 0 && n <= remaining.saturating_add(7),
-                    "invalid packed length"
-                );
+                ensure!(groups > 0 && n <= remaining + 7, "invalid packed length");
                 let data = bytes
                     .split_off(..groups as usize * width as usize)
                     .context("short bit-packed block")?;
@@ -91,7 +90,7 @@ impl Runs {
                 position += used;
                 continue;
             }
-            let length = tag >> 1;
+            let length = u64::from(tag >> 1);
             ensure!(length > 0 && length <= end - position, "invalid run length");
             let mut word = [0; 4];
             bytes.read_exact(&mut word[..usize::from(width.div_ceil(8))])?;
@@ -125,20 +124,19 @@ impl Runs {
 
 pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
     let meta = group.metadata();
-    let col = meta.column(i).column_descr();
-    ensure!(
-        col.path().parts().len() == 1 && col.max_rep_level() == 0,
-        "expected flat columns"
-    );
-    ensure!(
-        meta.column(i).num_values() == meta.num_rows(),
-        "column row count mismatch"
-    );
+    let chunk = meta.column(i);
+    let col = chunk.column_descr();
     if col.max_def_level() != 0 {
         return Ok(Plan::Arrow("nullable"));
     }
     if col.converted_type() != ConvertedType::UTF8 {
         return Ok(Plan::Arrow("non-UTF8"));
+    }
+    if !chunk
+        .encodings()
+        .any(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY))
+    {
+        return Ok(Plan::Arrow("no dictionary"));
     }
     let mut runs = Runs::default();
     let mut pages = group.get_column_page_reader(i)?;
@@ -153,7 +151,7 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
         } = page
         {
             ensure!(
-                encoding == Encoding::PLAIN && count == 0,
+                matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) && count == 0,
                 "unexpected dictionary"
             );
             runs.dictionary(&buf, num_values)?;
@@ -178,7 +176,7 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
             );
         }
         match page.encoding() {
-            Encoding::RLE_DICTIONARY => {
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 if runs.page(page.buffer(), page.num_values())? {
                     fallback = Some("bit-packed")
                 }
@@ -197,6 +195,26 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_ends_span_more_than_u32_rows() {
+        let mut runs = Runs {
+            dictionary: vec!["single".into()],
+            ..Default::default()
+        };
+        // Two maximal pages followed by two rows. A single code needs zero bits.
+        for _ in 0..2 {
+            assert!(
+                !runs
+                    .page(&[0, 0xfe, 0xff, 0xff, 0xff, 0x0f], i32::MAX as u32)
+                    .unwrap()
+            );
+        }
+        assert!(!runs.page(&[0, 4], 2).unwrap());
+        assert_eq!(runs.ends.len(), 3);
+        assert_eq!(runs.codes, [0; 3]);
+        assert_eq!(runs.ends[2], 1u64 << 32);
+    }
 
     #[test]
     fn rejects_corrupt_codes_even_after_fallback_decision() {
