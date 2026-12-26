@@ -35,6 +35,47 @@ def groups(path):
     return [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
 
 
+def check_ipc(root):
+    schema = pa.schema([
+        pa.field("id", pa.uint64(), nullable=False),
+        pa.field("flag", pa.bool_()),
+        pa.field("amount", pa.float64()),
+        pa.field("city", pa.string(), metadata={b"language": b"ru"}),
+    ], metadata={b"source": b"ipc"})
+    data = pa.Table.from_pydict({
+        "id": [0, 2**64 - 1, 42, 13, 9],
+        "flag": [True, None, False, None, True],
+        "amount": [None, 1.5, -42., 0., None],
+        "city": ["", None, "Москва 🚂", "a\x00b", None],
+    }, schema=schema)
+    empty = pa.RecordBatch.from_arrays([pa.array([], f.type) for f in schema], schema=schema)
+    first, second = data.to_batches(max_chunksize=3)
+    for name, batches, codec in [("multi", [first, empty, second], "zstd"),
+                                 ("empty", [empty], "lz4"), ("schema", [], None)]:
+        src = root / f"{name}.arrow"
+        out = root / f"{name}.parquet"
+        options = pa.ipc.IpcWriteOptions(compression=codec)
+        with pa.ipc.new_file(str(src), schema, options=options) as writer:
+            for batch in batches:
+                writer.write_batch(batch)
+        subprocess.run([CLI, "ipc-to-parquet", src, out], check=True)
+        expected = pa.Table.from_batches(batches, schema=schema)
+        check(out, expected)
+        if groups(out) != [b.num_rows for b in batches if b.num_rows]:
+            raise ValueError("unexpected IPC batch partition")
+
+        # Start from an independent Parquet writer, including dictionary-only
+        # and zero-byte chunks in its empty row groups.
+        source = root / f"{name}-source.parquet"
+        result = root / f"{name}-result.arrow"
+        pq.write_table(expected, source, row_group_size=2, use_dictionary=name != "schema")
+        subprocess.run([CLI, "parquet-to-ipc", source, result], check=True)
+        with pa.ipc.open_file(str(result)) as reader:
+            if not reader.read_all().equals(expected, check_metadata=True):
+                raise ValueError(f"IPC mismatch: {result}")
+    print("Arrow IPC ↔ Parquet OK", flush=True)
+
+
 def interoperability(root):
     for writer in ["duckdb", "pyarrow"]:
         directory = root / writer
@@ -314,6 +355,7 @@ if __name__ == "__main__":
             check_legacy_writer(Path(tmp) / str(version), version)
         check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
+        check_ipc(Path(tmp))
         if args.group_runs:
             check_rewrite_failure(Path(tmp))
             for size in (8192, 131072):

@@ -1,15 +1,16 @@
 # TransColumn
 
-Библиотека и CLI на Rust для преобразования физических представлений колоночных данных. Версия 0.1 работает только с Parquet.
+Библиотека и CLI на Rust для преобразования физических представлений колоночных данных. Помимо операций с Parquet из версии 0.1 доступны преобразования между Parquet и файлами Arrow IPC.
 
 ## Матрица преобразований
 
 Строка задаёт исходный формат, столбец — целевой. Прочерк означает, что прямого преобразования нет.
 
-| Вход ↓ / Выход → | Parquet | Vortex |
-|---|---|---|
-| **Parquet** | `convert`, `merge`, `compact` | [Эксперимент `run_end` в PR #2](https://github.com/sssix6ix6ix/TransColumn/pull/2) |
-| **Vortex** | — | — |
+| Вход ↓ / Выход → | Parquet | Arrow IPC | Vortex |
+|---|---|---|---|
+| **Parquet** | `convert`, `merge`, `compact` | `parquet-to-ipc` | [Эксперимент `run_end` в PR #2](https://github.com/sssix6ix6ix/TransColumn/pull/2) |
+| **Arrow IPC** | `ipc-to-parquet` | — | — |
+| **Vortex** | — | — | — |
 
 Пример `run_end` не входит в v0.1. Для преобразования Parquet → Vortex ему нужны плоская схема и непустые группы строк. Файлы Arrow IPC служат эталоном в тестах примера.
 
@@ -49,6 +50,19 @@ Java и Arrow используют поле `created_by` всего файла �
 
 В Rust доступны функции `transcolumn::convert`, `transcolumn::merge`, `transcolumn::compact` и перечисление `transcolumn::Compression`.
 
+### Arrow IPC ↔ Parquet
+
+```sh
+./target/release/transcolumn ipc-to-parquet input.arrow output.parquet
+./target/release/transcolumn parquet-to-ipc input.parquet output.arrow
+```
+
+CLI включает возможность `ipc` библиотеки с функциями `transcolumn::ipc_to_parquet` и `transcolumn::parquet_to_ipc`. Используется файловый формат Arrow IPC с футером. Потоковый формат IPC не поддерживается. На входе допустимы пакеты IPC без сжатия, с LZ4 или ZSTD.
+
+Обе команды перекодируют значения через пакеты Arrow, сохраняя порядок строк, типы колонок и NULL. При записи Parquet каждый непустой пакет завершается границей группы строк. Большие пакеты могут занимать несколько групп. При записи IPC каждая группа разбивается на пакеты до 8192 строк. Пустые пакеты и группы пропускаются, схема пустой таблицы сохраняется. Готовый файл публикуется без замены существующего.
+
+Поддерживаются плоские схемы с уникальными именами колонок, целые и вещественные числа, Boolean, Utf8 и LargeUtf8, Binary и LargeBinary, FixedSizeBinary, Date32, Timestamp с точностью от миллисекунд до наносекунд и Decimal128 с неотрицательным масштабом. Вложенные и расширенные типы, словарные массивы IPC и Parquet с INT96 не поддерживаются. Словарная кодировка страниц Parquet декодируется. Проверка входного Parquet отклоняет виртуальный RangeIndex pandas.
+
 ## Разработка
 
 Понадобятся Bash, Rustup, `jq` и компоновщик. На Ubuntu пакет `build-essential` включает компоновщик и компилятор C. Rustup выберет версию Rust и компоненты из `rust-toolchain.toml`.
@@ -85,7 +99,7 @@ cargo build --release --locked --bin transcolumn
 /tmp/transcolumn-check/bin/python scripts/parquet-check.py --runs 5 --rows 1000000
 ```
 
-Без `--runs` и `--group-runs` скрипт выполняет только проверку совместимости. DuckDB и PyArrow создают по два файла со строками UTF-8, списками, структурами и NULL. Оба читателя проверяют результаты всех трёх команд. Скрипт также сравнивает размеры групп строк и проверяет CRC через PyArrow.
+Без `--runs` и `--group-runs` скрипт выполняет только проверку совместимости. DuckDB и PyArrow создают по два файла со строками UTF-8, списками, структурами и NULL. Оба читателя проверяют результаты `convert`, `merge` и `compact`. Для Arrow IPC скрипт отдельно сверяет Parquet через DuckDB и PyArrow, а выходной IPC через PyArrow. Проверки охватывают несколько пакетов и групп строк, пустые массивы, схему и метаданные.
 
 Для замеров DuckDB генерирует идентификатор, город (NULL в каждой седьмой строке) и хеш. PyArrow пишет четыре входа Snappy с Data Page V1 и V2, для каждой версии со словарём по городу и без словаря. Каждый вход обрабатывают три процесса с целевым ZSTD уровня 3 и группами по 122 880 строк (последняя может быть короче).
 

@@ -1,6 +1,12 @@
-//! Physical Parquet transformations without decoding column values.
+//! Physical Parquet transformations and conversions through Arrow batches.
 
 mod parquet;
+
+#[cfg(feature = "ipc")]
+mod ipc;
+
+#[cfg(feature = "ipc")]
+pub use ipc::{ipc_to_parquet, parquet_to_ipc};
 
 #[cfg(feature = "vortex")]
 pub mod parquet_to_vortex;

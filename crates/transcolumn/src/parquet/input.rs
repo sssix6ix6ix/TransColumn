@@ -92,13 +92,20 @@ pub fn read_parquet_footer_for_arrow(file: &mut File) -> Result<Vec<u8>> {
             .dictionary_page_offset
             .unwrap_or(chunk.data_page_offset);
         let size = chunk.total_compressed_size;
+        // An empty group may have neither a dictionary nor a data page.
+        if chunk.num_values == 0 && size == 0 && chunk.dictionary_page_offset.is_none() {
+            continue;
+        }
         ensure!(
             start >= 4 && size > 0 && start as u64 + size as u64 <= end,
             "invalid column byte range"
         );
         let limit = start as u64 + size as u64;
         ensure!(
-            chunk.data_page_offset >= start && (chunk.data_page_offset as u64) < limit,
+            (chunk.data_page_offset >= start && (chunk.data_page_offset as u64) < limit)
+                || (chunk.num_values == 0
+                    && chunk.data_page_offset == 0
+                    && chunk.dictionary_page_offset.is_some()),
             "invalid first data page offset"
         );
         let required = field.repetition_type == Some(FieldRepetitionType::REQUIRED);
