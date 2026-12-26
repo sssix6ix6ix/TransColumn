@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Seek, Write};
+use std::io::{self, BufWriter, Seek, Write};
 
 use anyhow::{Context, Result, ensure};
 use polars_parquet_format::{
@@ -44,9 +44,7 @@ pub(super) fn write_group(
             .context("group size overflow")?;
         if let Some(index) = index {
             column.offset_index_offset = Some(indexes.stream_position()?.try_into()?);
-            let len =
-                index.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut *indexes))?;
-            column.offset_index_length = Some(len.try_into()?);
+            column.offset_index_length = Some(write_offset_index(&index, indexes)?);
         }
         relocate(
             input,
@@ -80,6 +78,14 @@ pub(super) fn write_group(
         )?;
     }
     Ok(())
+}
+
+fn write_offset_index(index: &OffsetIndex, out: &mut impl Write) -> Result<i32> {
+    // Thrift emits individual fields. Batch writes when the spool spills to disk.
+    let mut buffer = BufWriter::new(out);
+    let len = index.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut buffer))?;
+    buffer.flush()?;
+    Ok(len.try_into()?)
 }
 
 // Readers may fetch all page indexes with one range read. Store their offsets
@@ -263,4 +269,46 @@ fn write_chunk(
     }
     meta.dictionary_page_offset = meta.dictionary_page_offset.map(|_| dest);
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polars_parquet_format::PageLocation;
+
+    #[derive(Default)]
+    struct WriteCounter {
+        calls: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for WriteCounter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            Write::write(&mut self.bytes, data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn offset_index_writes_are_batched_and_complete() -> Result<()> {
+        let locations = (0..10_000)
+            .map(|i| PageLocation::new(4 + i * 32, 32, i))
+            .collect();
+        let index = OffsetIndex::new(locations, None);
+        let mut output = WriteCounter::default();
+        let length = write_offset_index(&index, &mut output)?;
+        assert_eq!(length as usize, output.bytes.len());
+        assert!(
+            output.calls < 100,
+            "{} writes for {length} bytes",
+            output.calls
+        );
+        let mut reader = TCompactInputProtocol::new(output.bytes.as_slice(), 1 << 20);
+        assert_eq!(OffsetIndex::read_from_in_protocol(&mut reader)?, index);
+        Ok(())
+    }
 }

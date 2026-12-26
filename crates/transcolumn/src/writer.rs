@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use polars_parquet_format::{CompressionCodec, ConvertedType, Encoding, PageType, Type};
+use polars_parquet_format::{CompressionCodec, ConvertedType, Encoding, Type};
 
 use crate::format::{ColumnMetaData, FileMetaData, LogicalType, RowGroup, SchemaElement};
 
@@ -77,14 +77,9 @@ impl Writer {
             let Some(meta) = &column.meta_data else {
                 return false;
             };
-            // ARROW-10353: these readers disregard is_compressed in V2 headers.
-            if self.legacy_v2 != dest.legacy_v2
-                && meta.codec != CompressionCodec::UNCOMPRESSED
-                && meta.encoding_stats.as_ref().is_none_or(|stats| {
-                    !stats.iter().any(|s| s.page_type == PageType::DATA_PAGE)
-                        || stats.iter().any(|s| s.page_type == PageType::DATA_PAGE_V2)
-                })
-            {
+            // ARROW-10353: old readers disregard is_compressed in V2 headers.
+            // PyArrow may report DATA_PAGE for V2 in encoding_stats.
+            if self.legacy_v2 != dest.legacy_v2 && meta.codec != CompressionCodec::UNCOMPRESSED {
                 return false;
             }
             let binary = matches!(meta.type_, Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY);

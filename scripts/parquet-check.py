@@ -51,7 +51,9 @@ def interoperability(root):
                 if writer == "duckdb":
                     data.write_parquet(str(path), compression="snappy", row_group_size=8192)
                 else:
-                    pq.write_table(data.to_arrow_table(), path, compression="snappy",
+                    table = data.to_arrow_table().replace_schema_metadata(
+                        {b"custom": b"\x00\xff", b"\xfe": b"binary key"})
+                    pq.write_table(table, path, compression="snappy",
                                    row_group_size=8192, data_page_version="2.0",
                                    write_page_index=True, write_page_checksum=True)
             sources.append(path)
@@ -77,6 +79,31 @@ def interoperability(root):
             check(part, pa.concat_tables(tables).slice(offset, count))
             offset += count
         print(writer, "OK", len(sizes), "groups,", len(parts), "parts", flush=True)
+
+
+def check_legacy_writer(root):
+    directory = root / "writer-versions"
+    directory.mkdir()
+    old, new = directory / "a.parquet", directory / "b.parquet"
+    table = pa.table({"id": pa.array([42, 43], type=pa.int32())})
+    for path, version in [(old, "1.0"), (new, "2.0")]:
+        pq.write_table(table, path, compression="snappy", store_schema=False,
+                       data_page_version=version)
+    # Keep the Thrift string length unchanged when simulating the old writer.
+    original = pq.read_metadata(old).created_by.encode()
+    legacy = b"parquet-cpp version 1.5.1".ljust(len(original))
+    data = old.read_bytes()
+    if data.count(original) != 1 or len(original) != len(legacy):
+        raise ValueError("unexpected fixture writer tag")
+    old.write_bytes(data.replace(original, legacy))
+    for path in (old, new):
+        check(path, table)
+    for args in [["merge", old, new], ["compact", directory]]:
+        out = root / f"mixed-{args[0]}"
+        result = subprocess.run([CLI, *args, "-o", out], capture_output=True)
+        if result.returncode == 0 or b"incompatible created_by" not in result.stderr or out.exists():
+            raise ValueError(f"{args[0]} did not reject incompatible writers: {result.stderr!r}")
+    print("legacy writer compatibility OK", flush=True)
 
 
 def measure(command, output):
@@ -133,6 +160,7 @@ if __name__ == "__main__":
         parser.error("expected positive rows and nonnegative runs")
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
+        check_legacy_writer(Path(tmp))
         interoperability(Path(tmp))
         if args.runs:
             benchmark(Path(tmp), args.runs, args.rows)

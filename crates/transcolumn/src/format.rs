@@ -3,7 +3,7 @@
 
 use polars_parquet_format::{
     ColumnCryptoMetaData, CompressionCodec, ConvertedType, DecimalType, DictionaryPageHeader,
-    Encoding, EncryptionAlgorithm, FieldRepetitionType, IndexPageHeader, IntType, KeyValue,
+    Encoding, EncryptionAlgorithm, FieldRepetitionType, IndexPageHeader, IntType,
     PageEncodingStats, PageType, SizeStatistics, SortingColumn, TimeType, TimestampType, Type,
     thrift::{
         Error, ProtocolError, ProtocolErrorKind, Result,
@@ -109,7 +109,7 @@ macro_rules! generated {
 
 generated!(I32: Type, CompressionCodec, Encoding, PageType, FieldRepetitionType, ConvertedType);
 generated!(Struct: ColumnCryptoMetaData, DecimalType, DictionaryPageHeader, EncryptionAlgorithm,
-    IndexPageHeader, IntType, KeyValue, PageEncodingStats, SizeStatistics, SortingColumn,
+    IndexPageHeader, IntType, PageEncodingStats, SizeStatistics, SortingColumn,
     TimeType, TimestampType);
 
 macro_rules! parquet_struct {
@@ -268,6 +268,13 @@ parquet_struct!(GeometryType {
 parquet_struct!(GeographyType {
     1: optional crs: String,
     2: optional algorithm: i32,
+});
+
+// Arrow permits arbitrary bytes in both keys and values. The Thrift wire
+// representation is identical for strings and binary data.
+parquet_struct!(KeyValue {
+    1: required key: Vec<u8>,
+    2: optional value: Vec<u8>,
 });
 
 parquet_struct!(FileMetaData {

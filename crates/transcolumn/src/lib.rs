@@ -10,11 +10,8 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use format::{FileMetaData, RowGroup, ThriftValue};
-use polars_parquet_format::{
-    KeyValue,
-    thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
-};
+use format::{FileMetaData, KeyValue, RowGroup, ThriftValue};
+use polars_parquet_format::thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol};
 use tempfile::NamedTempFile;
 
 pub use pages::Compression;
