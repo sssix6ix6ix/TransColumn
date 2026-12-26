@@ -61,6 +61,20 @@ fn commands_transform_local_files() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn no_arguments_prints_help_to_stdout() {
+    let exe = env!("CARGO_BIN_EXE_transcolumn");
+    let implicit = Command::new(exe).output().unwrap();
+    let explicit = Command::new(exe).arg("--help").output().unwrap();
+    assert!(implicit.status.success() && explicit.status.success());
+    assert!(implicit.stderr.is_empty() && explicit.stderr.is_empty());
+    assert!(!implicit.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&implicit.stdout),
+        String::from_utf8_lossy(&explicit.stdout)
+    );
+}
+
+#[test]
 fn rejects_invalid_options() {
     for args in [
         &["compact", ".", "--target-file-size", "0MB"][..],

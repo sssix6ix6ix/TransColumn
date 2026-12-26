@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, process::ExitCode};
 use transcolumn::Compression;
 
@@ -9,7 +9,7 @@ struct Cli {
     #[arg(long, global = true)]
     timing: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -87,8 +87,17 @@ fn parse_size(value: &str) -> Result<u64, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        return match Cli::command().print_help() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("transcolumn: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    };
     let start = std::time::Instant::now();
-    let result = match cli.command {
+    let result = match command {
         Command::Convert {
             input,
             output,

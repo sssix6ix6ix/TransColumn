@@ -8,6 +8,11 @@ description = "Library for transcoding physical representations of columnar data
 [dependencies]
 # Read and rewrite compact Thrift page headers, indexes and footers directly.
 polars-parquet-format = "0.1"
+# Detect virtual pandas RangeIndex descriptors in JSON metadata.
+serde_json = "1"
+# Read pandas metadata embedded only in a base64-encoded Arrow IPC schema.
+base64 = "0.22"
+polars-arrow-format = { version = "0.2", features = ["ipc"] }
 # Block codecs for the encoded page payloads.
 snap = "1"
 lz4_flex = "0.14"
@@ -22,8 +27,8 @@ tempfile = "3"
 renamore = "0.3.2"
 
 [dev-dependencies]
-# Independent writer and reader for interoperability tests.
-parquet = { version = "60.3", default-features = false, features = ["arrow", "snap", "lz4", "zstd", "crc"] }
+# Independent reader/writer. Preserve logical UUIDs without embedded Arrow schemas.
+parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
 # Build and persist the physical array in the run_end experiment.
 vortex = { version = "=0.99.0", default-features = false, features = ["files", "smol"] }
 # Compare the recovered run ends and dictionary codes with Arrow arrays.
