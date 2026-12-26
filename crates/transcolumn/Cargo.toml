@@ -28,8 +28,8 @@ renamore = "0.3.2"
 
 # Write Arrow batches as Parquet with the requested compression and preserve logical UUIDs.
 parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
-# Scan Vortex files locally and export ordered Arrow batches.
-vortex = { version = "=0.99.0", default-features = false, features = ["files", "smol"] }
+# Scan Vortex files, including Zstd arrays from the compact writer.
+vortex = { version = "=0.99.0", default-features = false, features = ["files", "smol", "zstd"] }
 # Normalize Vortex view types to standard Arrow strings and binary.
 arrow-schema = "60.3"
 

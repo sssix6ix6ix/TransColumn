@@ -48,7 +48,10 @@ pub(super) fn convert(input: &Path, output: &Path, compression: Compression) -> 
         Compression::Lz4Raw => Codec::LZ4_RAW,
         Compression::Zstd => Codec::ZSTD(ZstdLevel::try_new(3)?),
     };
-    let properties = WriterProperties::builder().set_compression(codec).build();
+    let properties = WriterProperties::builder()
+        .set_compression(codec)
+        .set_max_row_group_bytes(Some(64 << 20))
+        .build();
     let mut staged = NamedTempFile::new_in(output.parent().context("missing output filename")?)?;
     let mut writer = ArrowWriter::try_new(&mut staged, schema, Some(properties))
         .context("incompatible Parquet schema")?;
@@ -89,6 +92,7 @@ fn flat_schema(schema: Schema) -> Result<(Arc<Schema>, Arc<Schema>)> {
                     | DataType::Time32(TimeUnit::Second)
                     | DataType::Date64
                     | DataType::Duration(_)
+                    | DataType::FixedSizeBinary(0)
                     | DataType::Interval(_)
                     | DataType::Dictionary(_, _)
             ),

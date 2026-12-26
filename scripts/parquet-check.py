@@ -129,10 +129,59 @@ def unsupported_vortex_columns(root):
             raise ValueError(f"{name} must be rejected before publication: {result}")
 
 
+def zero_width_binary(root):
+    import vortex as vx
+
+    source, output = root / "zero.vortex", root / "zero.parquet"
+    for data in ([b"", None, b""], []):
+        vx.io.write(pa.table({"zero": pa.array(data, pa.binary(0))}), str(source), edition="preview")
+        result = subprocess.run([CLI, "convert", source, output, "--compression", "snappy"],
+                                capture_output=True, text=True)
+        if result.returncode != 1 or "zero" not in result.stderr or output.exists():
+            raise ValueError(f"zero-width binary must be rejected before publication: {result}")
+        source.unlink()
+
+
+def compact_vortex(root):
+    import vortex as vx
+
+    source, output = root / "compact.vortex", root / "compact.parquet"
+    table = pa.table({"data": [("hello world 123456789" * 8 + str(i)).encode() for i in range(8192)]})
+    vx.io.VortexWriteOptions.compact().write(table, str(source))
+    subprocess.run([CLI, "convert", source, output, "--compression", "snappy"], check=True)
+    check(output, table)
+
+
+def bounded_group_bytes(root):
+    import vortex as vx
+
+    # Exceed the Parquet dictionary limit before a long string repeats.
+    values = pa.array([("hello world 123456789" * 195 + str(i)).encode() for i in range(512)])
+    codes = pa.array(list(range(512)) + [0] * (24576 - 512), pa.int32())
+    table = pa.table({"value": pa.DictionaryArray.from_arrays(codes, values)})
+    source, output = root / "repeats.vortex", root / "repeats.parquet"
+    vx.io.write(table, str(source))
+    subprocess.run([CLI, "convert", source, output, "--compression", "uncompressed"], check=True)
+    with pq.ParquetFile(output) as result:
+        if result.num_row_groups < 2:
+            raise ValueError("uncompressed row group was not split by bytes")
+        offset = 0
+        for batch in result.iter_batches(batch_size=1024):
+            expected = values.take(codes.slice(offset, batch.num_rows))
+            if not batch.column(0).equals(expected):
+                raise ValueError("repeated values changed")
+            offset += batch.num_rows
+        if offset != len(codes):
+            raise ValueError("repeated row count changed")
+
+
 def vortex_interoperability(root):
     import vortex as vx
 
     unsupported_vortex_columns(root)
+    zero_width_binary(root)
+    compact_vortex(root)
+    bounded_group_bytes(root)
     run_end = CLI.parent / "examples/run_end"
     generate(root)
     source = root / "mixed.vortex"

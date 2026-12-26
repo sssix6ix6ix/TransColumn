@@ -2124,6 +2124,7 @@ dependencies = [
  "vortex-utils",
  "vortex-uuid",
  "vortex-zigzag",
+ "vortex-zstd",
 ]
 
 [[package]]
@@ -2273,6 +2274,7 @@ checksum = "1c422b22d198b6f974cb3bb60f137bdb8695be02b99be2b73531af98521c0af2"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot",
+ "pco",
  "rand",
  "vortex-aggregates",
  "vortex-alp",
@@ -2289,6 +2291,7 @@ dependencies = [
  "vortex-fsst",
  "vortex-mask",
  "vortex-onpair",
+ "vortex-pco",
  "vortex-pivco",
  "vortex-sequence",
  "vortex-session",
@@ -2296,6 +2299,7 @@ dependencies = [
  "vortex-temporal",
  "vortex-utils",
  "vortex-zigzag",
+ "vortex-zstd",
 ]
 
 [[package]]
@@ -2537,6 +2541,7 @@ dependencies = [
  "vortex-sparse",
  "vortex-utils",
  "vortex-zigzag",
+ "vortex-zstd",
 ]
 
 [[package]]
@@ -2891,6 +2896,24 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "zigzag",
+]
+
+[[package]]
+name = "vortex-zstd"
+version = "0.99.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7055feefd79c680fd40f88eb8f40a61f9f569c5d9262ee3013666ece6dc7267"
+dependencies = [
+ "itertools 0.14.0",
+ "num-traits",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-edition",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+ "zstd",
 ]
 
 [[package]]
