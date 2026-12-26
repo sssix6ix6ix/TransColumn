@@ -49,7 +49,29 @@ def generate(root):
     values = ["China"] * 2048 + ["Japan"] * 1024 + ["Russia"] * 1024
     add_case("sorted", [countries(values)], ["0 country RunEnd 3"])
     random.Random(42).shuffle(values)
-    add_case("shuffled", [countries(values)], ["0 country Arrow bit-packed"])
+    add_case("shuffled", [countries(values)], ["0 country DictArray mixed RLE/bit-packed"])
+
+    # Each page ends in a partial group of eight. Code 0 changes across row groups.
+    packed_schema = pa.schema([COUNTRY, pa.field("id", pa.int64(), False)])
+    groups = [["Japan", "China"] * 78 + ["Japan"],
+              ["Россия", "Japan", "", "España", "中国"] * 31]
+    add_case(
+        "packed", [pa.record_batch([group, range(len(group))], schema=packed_schema)
+                   for group in groups],
+        ["0 country DictArray bit-packed", "0 id Arrow non-UTF8",
+         "1 country DictArray bit-packed", "1 id Arrow non-UTF8"],
+        max_rows_per_page=37, write_batch_size=37, data_page_version="2.0",
+    )
+
+    # A full RLE page, then RLE/packed/RLE and a padded packed tail.
+    def hybrid(a, b, c):
+        return countries([a] * 64 + [b] * 16 + [a, c] * 8 + [c] * 32 + [b, a] * 6 + [c])
+
+    add_case(
+        "hybrid", [hybrid("China", "Japan", "Россия"), hybrid("日本", "", "China")],
+        ["0 country DictArray mixed RLE/bit-packed", "1 country DictArray mixed RLE/bit-packed"],
+        max_rows_per_page=64, write_batch_size=64,
+    )
 
     # Both groups take the direct path, but code 0 changes meaning at the boundary.
     add_case(
@@ -66,7 +88,7 @@ def generate(root):
     add_case(
         "mixed", mixed.to_batches(max_chunksize=4096),
         ["0 country RunEnd 2", "0 note Arrow nullable", "0 id Arrow non-UTF8",
-         "1 country Arrow bit-packed", "1 note Arrow nullable", "1 id Arrow non-UTF8"],
+         "1 country DictArray mixed RLE/bit-packed", "1 note Arrow nullable", "1 id Arrow non-UTF8"],
         data_page_version="2.0",
     )
 

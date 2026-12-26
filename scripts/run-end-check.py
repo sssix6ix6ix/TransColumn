@@ -49,25 +49,28 @@ def benchmark(binary, root, runs):
     n = 65536
     for length in (16, 256, 4096):
         base = (["Russia"] * length + ["China"] * length) * (n // (2 * length))
-        for fallback in (0, 2, 4):
+        for mixed in (0, 2, 4):
             with pq.ParquetWriter(source, schema, compression="snappy",
                                   max_rows_per_page=n) as writer:
                 for g in range(4):
-                    values = base[:-128] + ["Russia", "China"] * 64 if g < fallback else base
+                    values = base[:-128] + ["Russia", "China"] * 64 if g < mixed else base
                     writer.write_table(pa.table([values], schema=schema))
             expected = pq.read_table(source)
             samples = {"auto": [], "arrow": []}
             for i in range(runs + 1):
                 for mode in list(samples)[::(-1 if i % 2 else 1)]:
                     decisions, elapsed = convert(binary, source, output, mode == "arrow")
-                    if mode == "auto" and sum("Arrow" in d for d in decisions) != fallback:
+                    if mode == "auto" and decisions != [
+                        f"{g} country DictArray mixed RLE/bit-packed" if g < mixed
+                        else f"{g} country RunEnd {n // length}" for g in range(4)
+                    ]:
                         raise ValueError(decisions)
                     check(output, expected)
                     if i:
                         samples[mode].append(elapsed)
                     output.unlink()
             medians = {k: statistics.median(v) for k, v in samples.items()}
-            print(json.dumps(dict(rows=n*4, run_length=length, fallback_share=fallback/4,
+            print(json.dumps(dict(rows=n*4, run_length=length, mixed_share=mixed/4, fallback_share=0,
                                   seconds=samples, median=medians,
                                   speedup=medians["arrow"]/medians["auto"])), flush=True)
 

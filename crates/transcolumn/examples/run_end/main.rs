@@ -1,7 +1,7 @@
 //! Experimental per-column Parquet to Vortex conversion for flat schemas.
 mod runs;
 use anyhow::{Context, Result, ensure};
-use arrow_array::UInt32Array;
+use arrow_array::{StringViewArray, UInt32Array};
 use parquet::{
     arrow::{
         ProjectionMask,
@@ -9,7 +9,7 @@ use parquet::{
     },
     file::reader::{FileReader, SerializedFileReader},
 };
-use runs::{Plan, plan};
+use runs::{Layout, Plan, plan};
 use std::{fs::File, io::Write, sync::Arc, time::Instant};
 use vortex::{
     VortexSessionDefault,
@@ -68,6 +68,25 @@ fn fallback(
         .collect()
 }
 
+fn verify_indices(
+    child: &ArrayRef,
+    expected: &[u32],
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> Result<()> {
+    let actual = child.clone().execute_arrow(None, ctx)?;
+    ensure!(
+        actual
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .context("expected UInt32")?
+            .values()
+            .as_ref()
+            == expected,
+        "physical indices changed"
+    );
+    Ok(())
+}
+
 fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> Result<()> {
     let mut ctx = session.create_execution_ctx();
     let mut groups = restored.to_array_iterator();
@@ -75,25 +94,28 @@ fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> R
         let group = groups.next().context("missing group")??;
         let fields = group.as_opt::<Struct>().context("missing struct")?;
         for (i, p) in columns.iter().enumerate() {
-            let Plan::Direct(runs) = p else { continue };
-            let rle = fields
-                .unmasked_field(i)
-                .as_opt::<RunEnd>()
-                .context("lost RunEnd")?;
-            let dict = rle.values().as_opt::<Dict>().context("lost Dict")?;
-            for (child, expected) in [(rle.ends(), &runs.ends), (dict.codes(), &runs.codes)] {
-                let actual = child.clone().execute_arrow(None, &mut ctx)?;
-                ensure!(
-                    actual
-                        .as_any()
-                        .downcast_ref::<UInt32Array>()
-                        .context("expected UInt32")?
-                        .values()
-                        .as_ref()
-                        == expected,
-                    "physical runs changed"
-                );
-            }
+            let Plan::Direct(column) = p else { continue };
+            let field = fields.unmasked_field(i);
+            let encoded = if let Layout::Runs(ends) = &column.layout {
+                let rle = field.as_opt::<RunEnd>().context("lost RunEnd")?;
+                verify_indices(rle.ends(), ends, &mut ctx)?;
+                rle.values()
+            } else {
+                field
+            };
+            let dict = encoded.as_opt::<Dict>().context("lost Dict")?;
+            verify_indices(dict.codes(), &column.codes, &mut ctx)?;
+            let values = dict.values().clone().execute_arrow(None, &mut ctx)?;
+            let strings = values
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .context("expected UTF-8 views")?;
+            ensure!(
+                strings
+                    .iter()
+                    .eq(column.dictionary.iter().map(|s| Some(s.as_str()))),
+                "dictionary changed"
+            );
         }
     }
     ensure!(groups.next().is_none(), "extra group");
@@ -133,7 +155,7 @@ fn convert_group(
     let mut fields = vec![];
     for (i, p) in decisions.iter().enumerate() {
         let array = match p {
-            Plan::Direct(runs) => runs.array(&mut ctx)?,
+            Plan::Direct(column) => column.array(&mut ctx)?,
             Plan::Arrow(_) => decoded.next().context("missing Arrow column")?,
         };
         ensure!(array.len() == rows, "column length mismatch");
@@ -201,7 +223,11 @@ fn main() -> Result<()> {
     for (g, group) in plans.iter().enumerate() {
         for (i, p) in group.iter().enumerate() {
             let reason = match p {
-                Plan::Direct(r) => format!("RunEnd {}", r.ends.len()),
+                Plan::Direct(column) => match &column.layout {
+                    Layout::Runs(ends) => format!("RunEnd {}", ends.len()),
+                    Layout::Packed => "DictArray bit-packed".to_owned(),
+                    Layout::Mixed => "DictArray mixed RLE/bit-packed".to_owned(),
+                },
                 Plan::Arrow(reason) => format!("Arrow {reason}"),
             };
             println!("{g} {} {reason}", schema.field(i).name());
