@@ -1973,6 +1973,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow-array",
+ "arrow-schema",
  "crc32fast",
  "lz4_flex",
  "parquet",

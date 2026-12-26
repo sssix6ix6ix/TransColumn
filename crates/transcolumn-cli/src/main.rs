@@ -3,7 +3,7 @@ use std::{path::PathBuf, process::ExitCode};
 use transcolumn::Compression;
 
 #[derive(Parser)]
-#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet files while preserving page encodings")]
+#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet files or convert Vortex to Parquet")]
 struct Cli {
     /// Report operation time in seconds, excluding startup and argument parsing.
     #[arg(long, global = true)]
@@ -14,7 +14,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Change page compression without decoding column values.
+    /// Recompress Parquet pages or write flat Vortex data to Parquet via Arrow.
     Convert {
         input: PathBuf,
         output: PathBuf,

@@ -7,11 +7,13 @@
 ```sh
 cargo build --release
 ./target/release/transcolumn convert input.parquet output.parquet --compression snappy
+./target/release/transcolumn convert input.vortex output.parquet --compression zstd
 ./target/release/transcolumn merge first.parquet second.parquet -o merged.parquet
 ./target/release/transcolumn compact ./events/ --target-file-size 512MB
 ```
 
-- `convert` поддерживает `zstd` (при новом сжатии уровень 3), `snappy`, `lz4-raw` (`lz4_raw`) и `uncompressed` (`none`). Если кодек совпадает, фрагмент колонки копируется целиком. В остальных случаях меняется сжатие страниц словаря и данных V1/V2. Кодировки, границы страниц и байты после распаковки сохраняются. Уровни V2 остаются без сжатия. При пересжатии проверяются и обновляются имеющиеся CRC32.
+- `convert` поддерживает `zstd` (при новом сжатии уровень 3), `snappy`, `lz4-raw` (`lz4_raw`) и `uncompressed` (`none`). Для входа Parquet при совпадении кодеков фрагмент колонки копируется целиком. В остальных случаях меняется сжатие страниц словаря и данных V1/V2. Кодировки, границы страниц и байты после распаковки сохраняются. Уровни V2 остаются без сжатия. При пересжатии проверяются и обновляются имеющиеся CRC32.
+- `convert` распознаёт Vortex по сигнатуре `VTXF`. Для плоской схемы с хотя бы одной колонкой он читает блоки через Arrow в исходном порядке и создаёт Parquet со стандартными кодировками. Сохраняются имена и порядок полей, допустимость и позиции NULL. Строки и двоичные данные записываются как Arrow `string` и `binary`. Границы групп строк определяет стандартный модуль записи Parquet. При вложенных полях команда сообщает имя и тип колонки и не публикует файл.
 - `merge` переносит группы в порядке аргументов. Каждая колонка сохраняет свой кодек. Для объединения нужны одинаковые схемы, сведения о порядке сравнения колонок и файловые метаданные ключ-значение. Порядок записей с разными ключами может отличаться.
 - `compact` применяет те же правила к файлам `.parquet` непосредственно в указанном каталоге в порядке имён. Результат записывается в новый каталог `events/compacted/` или в путь из `-o`. Имена частей начинаются с `part-00000.parquet`. По умолчанию цель равна 512 MB. Учитывается сумма сжатых размеров колонок без индексов, Bloom-фильтров и футера. Группа крупнее цели занимает отдельный файл. Допустимы байты, KB, MB, GB, KiB, MiB и GiB.
 
@@ -45,9 +47,11 @@ cargo build --release
 ```sh
 python3.12 -m venv /tmp/transcolumn-check
 /tmp/transcolumn-check/bin/python -m pip install -r scripts/parquet-check-requirements.txt
-cargo build --release --locked --bin transcolumn
-/tmp/transcolumn-check/bin/python scripts/parquet-check.py
+cargo build --release --locked --bin transcolumn --example run_end
+/tmp/transcolumn-check/bin/python scripts/parquet-check.py --vortex
 ```
+
+С флагом `--vortex` скрипт создаёт двухблочный файл `mixed` через `run_end` и вызывает `convert` для каждого кодека. PyArrow и DuckDB сверяют результат с эталоном Arrow IPC. Отдельно проверяется отказ при вложенной схеме.
 
 Для запуска бенчмарка вместе с проверкой укажите число повторений и строк.
 

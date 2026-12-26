@@ -14,6 +14,8 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from parquet_fixtures import generate
+
 CLI = Path(__file__).resolve().parents[1] / "target/release/transcolumn"
 
 
@@ -79,6 +81,51 @@ def interoperability(root):
         print(writer, "OK", len(sizes), "groups,", len(parts), "parts", flush=True)
 
 
+def vortex_interoperability(root):
+    run_end = CLI.parent / "examples/run_end"
+    generate(root)
+    source = root / "mixed.vortex"
+    subprocess.run([run_end, root / "mixed.parquet", source], check=True)
+    with pa.ipc.open_file(root / "mixed.arrow") as reference:
+        if reference.num_record_batches < 2:
+            raise ValueError("expected multiple Vortex blocks")
+        expected = reference.read_all()
+
+    output = root / "restored.parquet"
+    nested = root / "nested.vortex"
+    pq.write_table(pa.table({"items": [[1, 2], None]}), root / "nested.parquet")
+    subprocess.run([run_end, root / "nested.parquet", nested, "--arrow"], check=True)
+    failure = subprocess.run([CLI, "convert", nested, output, "--compression", "snappy"],
+                             capture_output=True, text=True)
+    if (failure.returncode != 1 or "flat" not in failure.stderr
+            or "items" not in failure.stderr or output.exists()):
+        raise ValueError(f"expected a flat schema diagnostic without output: {failure}")
+
+    for codec, stored in [("snappy", "SNAPPY"), ("zstd", "ZSTD"),
+                          ("lz4-raw", "LZ4"), ("uncompressed", "UNCOMPRESSED")]:
+        result = root / f"restored-{codec}.parquet"
+        subprocess.run([CLI, "convert", source, result, "--compression", codec], check=True)
+        check(result, expected)
+        meta = pq.read_metadata(result)
+        if any(meta.row_group(i).column(j).compression != stored
+               for i in range(meta.num_row_groups) for j in range(meta.num_columns)):
+            raise ValueError(f"unexpected compression for {codec}")
+    empty = root / "empty.vortex"
+    schema = pa.schema([pa.field("payload", pa.binary())])
+    with pq.ParquetWriter(root / "empty.parquet", schema):
+        pass
+    subprocess.run([run_end, root / "empty.parquet", empty, "--arrow"], check=True)
+    subprocess.run([CLI, "convert", empty, output, "--compression", "snappy"], check=True)
+    check(output, schema.empty_table())
+
+    before = output.read_bytes()
+    collision = subprocess.run([CLI, "convert", source, output, "--compression", "zstd"],
+                               capture_output=True, text=True)
+    if collision.returncode != 1 or output.read_bytes() != before:
+        raise ValueError(f"expected existing destination to be preserved: {collision}")
+    print("Vortex OK", expected.num_rows, "rows, four codecs, nested schema rejected, empty file, no overwrite")
+
+
 def measure(command, output):
     start = time.perf_counter()
     with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
@@ -129,6 +176,7 @@ print(time.perf_counter() - start)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vortex", action="store_true", help="also check the run_end Vortex files")
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--rows", type=int, default=1_000_000)
     args = parser.parse_args()
@@ -137,5 +185,7 @@ if __name__ == "__main__":
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
         interoperability(Path(tmp))
+        if args.vortex:
+            vortex_interoperability(Path(tmp))
         if args.runs:
             benchmark(Path(tmp), args.runs, args.rows)

@@ -21,11 +21,14 @@ tempfile = "3"
 # Publish a complete compacted directory atomically without overwriting it.
 renamore = "0.3.2"
 
-[dev-dependencies]
-# Independent writer and reader for interoperability tests.
+# Write Arrow batches as Parquet with the requested compression.
 parquet = { version = "60.3", default-features = false, features = ["arrow", "snap", "lz4", "zstd", "crc"] }
-# Build and persist the physical array in the run_end experiment.
+# Scan Vortex files locally and export ordered Arrow batches.
 vortex = { version = "=0.99.0", default-features = false, features = ["files", "smol"] }
+# Normalize Vortex view types to standard Arrow strings and binary.
+arrow-schema = "60.3"
+
+[dev-dependencies]
 # Compare the recovered run ends and dictionary codes with Arrow arrays.
 arrow-array = "60.3"
 

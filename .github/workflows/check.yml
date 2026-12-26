@@ -29,10 +29,10 @@ jobs:
         run: python -m pip install -r scripts/parquet-check-requirements.txt
 
       - name: Build TransColumn CLI
-        run: cargo build --release --locked --bin transcolumn
+        run: cargo build --release --locked --bin transcolumn --example run_end
 
       - name: Verify convert, merge and compact
-        run: python scripts/parquet-check.py
+        run: python scripts/parquet-check.py --vortex
 
   workspace:
     name: Workspace checks
