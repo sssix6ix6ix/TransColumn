@@ -18,7 +18,7 @@ struct Runs {
     fallback: Option<&'static str>,
     // Store only explicit literals until the entire chunk has been validated.
     dense: Option<Vec<u32>>,
-    // Number of literals before each run. Pure RLE needs no extra storage.
+    // Literal counts for runs after the first packed block, aligned to the tail of ends.
     before: Vec<usize>,
     ends: Vec<u64>,
     codes: Vec<u32>,
@@ -78,7 +78,6 @@ impl Runs {
         }
         check_buffer_size::<u64>(self.ends.len() as u64 + 1)?;
         if let Some(literals) = &self.dense {
-            self.before.resize(self.ends.len(), 0);
             self.before.push(literals.len());
         }
         self.ends.push(end);
@@ -97,17 +96,13 @@ impl Runs {
         let rows = usize::try_from(self.position)?;
         codes.try_reserve_exact(rows - offset)?;
         codes.resize(rows, 0);
+        let mut offsets = self.before.as_slice();
         for i in (0..self.ends.len()).rev() {
             let end = usize::try_from(self.ends[i])?;
-            let before = self.before.get(i).copied().unwrap_or(0);
+            let before = offsets.split_off_last().copied().unwrap_or(0);
             codes.copy_within(before..offset, end);
             let previous_end = self.ends[..i].last().copied().unwrap_or(0);
-            let previous_count = self
-                .before
-                .get(..i)
-                .and_then(|v| v.last())
-                .copied()
-                .unwrap_or(0);
+            let previous_count = offsets.last().copied().unwrap_or(0);
             let start = usize::try_from(previous_end)? + (before - previous_count);
             codes[start..end].fill(self.codes[i]);
             offset = before;
@@ -264,39 +259,20 @@ fn finish(mut runs: Runs, pack: bool, limit: u64) -> Result<Plan> {
     if let Some(reason) = runs.fallback {
         return Ok(Plan::Arrow(reason));
     }
-    // Bound the serialized representation independently of the temporary
-    // u32 vector. A packed index can be much smaller than four bytes.
-    let views: u64 = runs
-        .dictionary
-        .iter()
-        .map(|s| 16 + if s.len() > 12 { s.len() as u64 } else { 0 })
-        .sum();
-    let indices = match &runs.dense {
-        None => runs.ends.len() as u64 * 12,
-        Some(_) if !pack => runs.position * 4,
-        Some(literals) if runs.position * 4 >= limit.saturating_sub(views) => {
-            let max = literals
-                .iter()
-                .chain(&runs.codes)
-                .copied()
-                .max()
-                .unwrap_or(0);
-            let width = (u32::BITS - max.leading_zeros()).max(1);
-            runs.position.div_ceil(1024) * 128 * u64::from(width)
-        }
-        Some(_) => 0, // The unpacked codes already fit. Check the array after encoding.
-    };
-    // Expanding a repeated string through Arrow can require orders of
-    // magnitude more memory before the group can be compressed again.
-    ensure!(
-        views <= limit && indices <= limit - views,
-        "dictionary segment too large"
-    );
-    let dict = if runs.dense.is_some() {
-        let codes = runs.expand()?;
-        Dictionary::literals(runs.dictionary, codes, pack)?
+    // Check the physical layout before expanding deferred codes. Falling back
+    // to Arrow here could materialize the entire column of repeated strings.
+    let dict = if let Some(literals) = &runs.dense {
+        let max = literals
+            .iter()
+            .chain(&runs.codes)
+            .copied()
+            .max()
+            .context("empty packed column")?;
+        let width = pack.then(|| (u32::BITS - max.leading_zeros()).max(1) as u8);
+        let values = std::mem::take(&mut runs.dictionary);
+        Dictionary::literals(values, runs.position, width, limit, || runs.expand())?
     } else {
-        Dictionary::runs(runs.dictionary, runs.ends, runs.codes)
+        Dictionary::runs(runs.dictionary, runs.ends, runs.codes, limit)?
     };
     Ok(Plan::Direct(dict))
 }
@@ -304,6 +280,41 @@ fn finish(mut runs: Runs, pack: bool, limit: u64) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_segment_needs_space_for_buffer_descriptors() -> Result<()> {
+        let mut pages = Runs {
+            dictionary: vec!["x".repeat(96)],
+            ..Default::default()
+        };
+        pages.page(&[0, 0x81, 2], 1024)?;
+        // The views, string and packed codes fit in 240 bytes. Their three
+        // descriptors alone need another 24, before any array metadata.
+        let error = finish(pages, true, 255)
+            .err()
+            .context("accepted oversized segment")?;
+        assert_eq!(error.to_string(), "dictionary segment too large");
+        Ok(())
+    }
+
+    #[test]
+    fn literal_offsets_skip_the_rle_prefix() -> Result<()> {
+        let mut pages = Runs {
+            dictionary: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        for i in 0..1024u32 {
+            pages.page(&[1, 2, (i % 2) as u8], 1)?;
+        }
+        pages.page(&[1, 3, 0x55, 16, 1], 16)?;
+        assert_eq!(pages.before.len(), 1);
+        assert_eq!(pages.before, [8]);
+        let mut expected: Vec<_> = (0..1024).map(|i| i % 2).collect();
+        expected.extend([1, 0, 1, 0, 1, 0, 1, 0]);
+        expected.extend([1; 8]);
+        assert_eq!(pages.expand()?, expected);
+        Ok(())
+    }
 
     #[cfg(target_pointer_width = "64")]
     #[test]
