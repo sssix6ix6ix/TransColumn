@@ -19,6 +19,7 @@ pub enum Plan {
 }
 #[derive(Default)]
 struct DictionaryPages {
+    fallback: Option<&'static str>,
     packed: Vec<u32>,
     dictionary: Vec<String>,
     ends: Vec<u64>,
@@ -39,7 +40,65 @@ fn header(bytes: &mut &[u8]) -> Result<u32> {
     bail!("unterminated RLE header")
 }
 
+fn packed_offset(i: usize, width: usize) -> (usize, usize) {
+    // Each group of eight codes takes exactly width bytes.
+    let bit = (i % 8) * width;
+    (i / 8 * width + bit / 8, bit % 8)
+}
+
+fn check_buffer_size<T>(len: usize, extra: usize) -> Result<()> {
+    let limit = (u32::MAX as usize).min(isize::MAX as usize) / size_of::<T>();
+    ensure!(
+        len <= limit && extra <= limit - len,
+        "dictionary buffer too large"
+    );
+    Ok(())
+}
+
 impl DictionaryPages {
+    fn use_arrow(&mut self, reason: &'static str) {
+        self.fallback = Some(reason);
+        self.packed = Vec::new();
+        self.ends = Vec::new();
+        self.run_codes = Vec::new();
+    }
+
+    fn packed_block(&mut self, data: &[u8], width: u8, used: usize) -> Result<()> {
+        if !self.ends.is_empty() {
+            self.use_arrow("mixed RLE/bit-packed");
+        }
+        let collect = self.fallback.is_none();
+        if collect {
+            check_buffer_size::<u32>(self.packed.len(), used)?;
+            self.packed.try_reserve(used)?;
+        }
+        if width == 0 {
+            ensure!(
+                !self.dictionary.is_empty(),
+                "invalid packed dictionary code"
+            );
+            if collect {
+                self.packed.resize(self.packed.len() + used, 0);
+            }
+            return Ok(());
+        }
+        for i in 0..used {
+            let (byte, shift) = packed_offset(i, width as usize);
+            let mut word = [0; 8];
+            let len = (shift + width as usize).div_ceil(8);
+            word[..len].copy_from_slice(&data[byte..byte + len]);
+            let id = (u64::from_le_bytes(word) >> shift) & ((1u64 << width) - 1);
+            ensure!(
+                id < self.dictionary.len() as u64,
+                "invalid packed dictionary code"
+            );
+            if collect {
+                self.packed.push(id as u32);
+            }
+        }
+        Ok(())
+    }
+
     fn dictionary(&mut self, mut bytes: &[u8], count: u32) -> Result<()> {
         ensure!(
             self.dictionary.is_empty() && count > 0,
@@ -69,24 +128,15 @@ impl DictionaryPages {
                 let groups = tag >> 1;
                 let n = u64::from(groups) * 8;
                 let remaining = end - position;
-                ensure!(groups > 0 && n <= remaining + 7, "invalid packed length");
-                let data = bytes
-                    .split_off(..groups as usize * width as usize)
-                    .context("short bit-packed block")?;
+                ensure!(
+                    groups > 0 && n <= i32::MAX as u64 && n <= remaining + 7,
+                    "invalid packed length"
+                );
+                let size = usize::try_from(u64::from(groups) * u64::from(width))?;
+                let data = bytes.split_off(..size).context("short bit-packed block")?;
                 // Only the last group may have up to seven padding indices.
                 let used = n.min(remaining);
-                for i in 0..used as usize {
-                    let bit = i * width as usize;
-                    let mut word = [0; 8];
-                    let len = (bit % 8 + width as usize).div_ceil(8);
-                    word[..len].copy_from_slice(&data[bit / 8..bit / 8 + len]);
-                    let id = (u64::from_le_bytes(word) >> (bit % 8)) & ((1u64 << width) - 1);
-                    ensure!(
-                        id < self.dictionary.len() as u64,
-                        "invalid packed dictionary code"
-                    );
-                    self.packed.push(id as u32);
-                }
+                self.packed_block(data, width, used as usize)?;
                 position += used;
                 continue;
             }
@@ -100,8 +150,14 @@ impl DictionaryPages {
                 "invalid dictionary code"
             );
             position += length;
-            self.ends.push(position);
-            self.run_codes.push(code);
+            if !self.packed.is_empty() {
+                self.use_arrow("mixed RLE/bit-packed");
+            }
+            if self.fallback.is_none() {
+                check_buffer_size::<u64>(self.ends.len(), 1)?;
+                self.ends.push(position);
+                self.run_codes.push(code);
+            }
         }
         ensure!(position == end, "short page");
         self.position = end;
@@ -109,12 +165,13 @@ impl DictionaryPages {
     }
 
     fn finish(self) -> Plan {
+        if let Some(reason) = self.fallback {
+            return Plan::Arrow(reason);
+        }
         let (codes, ends) = if self.packed.is_empty() {
             (self.run_codes, Some(self.ends))
-        } else if self.ends.is_empty() {
-            (self.packed, None)
         } else {
-            return Plan::Arrow("mixed RLE/bit-packed");
+            (self.packed, None)
         };
         Plan::Direct(DictionaryColumn {
             dictionary: self.dictionary,
@@ -160,7 +217,6 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
     }
     let mut indices = DictionaryPages::default();
     let mut pages = group.get_column_page_reader(i)?;
-    let mut fallback = None;
     let mut count = 0i64;
     while let Some(page) = pages.get_next_page()? {
         if let Page::DictionaryPage {
@@ -183,20 +239,64 @@ pub fn plan(group: &dyn RowGroupReader, i: usize) -> Result<Plan> {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 indices.page(page.buffer(), page.num_values())?;
             }
-            Encoding::PLAIN => fallback = Some("PLAIN"),
-            _ => fallback = Some("other encoding"),
+            Encoding::PLAIN => indices.use_arrow("PLAIN"),
+            _ => indices.use_arrow("other encoding"),
         }
     }
     ensure!(count == meta.num_rows(), "page row count mismatch");
-    Ok(match fallback {
-        Some(reason) => Plan::Arrow(reason),
-        None => indices.finish(),
-    })
+    Ok(indices.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_offsets_fit_when_the_bit_count_does_not() {
+        assert_eq!(packed_offset(1 << 27, 32), (1 << 29, 0));
+        assert_eq!(
+            packed_offset(usize::MAX / 32 + 1, 32),
+            (usize::MAX / 8 + 1, 0)
+        );
+        assert_eq!(packed_offset(11, 5), (6, 7));
+    }
+
+    #[test]
+    fn oversized_run_is_rejected_before_reading_codes() {
+        let mut pages = DictionaryPages {
+            dictionary: vec!["a".into()],
+            ..Default::default()
+        };
+        let result = pages.page(&[1, 0x81, 0x80, 0x80, 0x80, 2], i32::MAX as u32);
+        assert_eq!(result.unwrap_err().to_string(), "invalid packed length");
+        let zero_width = pages.page(&[0, 0x81, 0x80, 0x80, 0x80, 2], i32::MAX as u32);
+        assert_eq!(zero_width.unwrap_err().to_string(), "invalid packed length");
+        let too_large = pages.page(&[0, 0x81, 0x80, 0x80, 0x80, 1], 1 << 30);
+        assert_eq!(
+            too_large.unwrap_err().to_string(),
+            "dictionary buffer too large"
+        );
+        assert_eq!(pages.packed.capacity(), 0);
+    }
+
+    #[test]
+    fn mixed_pages_release_codes_but_still_validate() {
+        let mut pages = DictionaryPages {
+            dictionary: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        pages.page(&[1, 16, 1], 8).unwrap();
+        pages.page(&[1, 3, 0x55], 8).unwrap();
+        pages.page(&[1, 3, 0xaa], 8).unwrap();
+        assert_eq!(pages.packed.capacity(), 0);
+        assert_eq!(pages.run_codes.capacity(), 0);
+        assert_eq!(pages.ends.capacity(), 0);
+        assert!(pages.page(&[2, 3, 2, 0], 8).is_err());
+        assert!(matches!(
+            pages.finish(),
+            Plan::Arrow("mixed RLE/bit-packed")
+        ));
+    }
 
     #[test]
     fn run_ends_span_more_than_u32_rows() {
@@ -266,12 +366,13 @@ mod tests {
 
     #[test]
     fn checks_length_and_ignores_only_final_packed_padding() {
-        let mut indices = DictionaryPages {
+        let fresh = || DictionaryPages {
             dictionary: vec!["one".into()],
             ..Default::default()
         };
-        assert!(indices.page(&[1, 16, 0], 7).is_err());
-        assert!(indices.page(&[1, 16, 0], 9).is_err());
+        assert!(fresh().page(&[1, 16, 0], 7).is_err());
+        assert!(fresh().page(&[1, 16, 0], 9).is_err());
+        let mut indices = fresh();
         indices.page(&[1, 3, 0xfe], 1).unwrap();
         assert_eq!(indices.packed, [0]);
         assert!(indices.page(&[1, 3, 0, 3, 0], 8).is_err());
