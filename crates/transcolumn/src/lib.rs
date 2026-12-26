@@ -5,6 +5,9 @@ mod metadata;
 mod pages;
 mod writer;
 
+#[cfg(feature = "vortex")]
+pub mod parquet_to_vortex;
+
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
