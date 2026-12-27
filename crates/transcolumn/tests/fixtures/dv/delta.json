@@ -1,0 +1,34 @@
+[ {
+  "storageType" : "u",
+  "pathOrInlineDv" : "00000002m:Fb/MH00011",
+  "offset" : 1,
+  "sizeInBytes" : 12,
+  "cardinality" : 0
+}, {
+  "storageType" : "i",
+  "pathOrInlineDv" : "",
+  "sizeInBytes" : 0,
+  "cardinality" : 0
+}, {
+  "storageType" : "p",
+  "pathOrInlineDv" : "file:///table/deletion_vector_00000000-0000-4000-8000-000000000056.bin",
+  "offset" : 21,
+  "sizeInBytes" : 82,
+  "cardinality" : 7
+}, {
+  "storageType" : "i",
+  "pathOrInlineDv" : "^Bg9^0SSi20000000000iXQKl0@@r3000310rr91%nJ60aohxwbME/Acia2C00062009600rr91iXQKl0rr91000625c8Xg000l72MK&8",
+  "sizeInBytes" : 82,
+  "cardinality" : 7
+}, {
+  "storageType" : "u",
+  "pathOrInlineDv" : "00000002m:Fb/MH00011",
+  "offset" : 111,
+  "sizeInBytes" : 96,
+  "cardinality" : 32
+}, {
+  "storageType" : "i",
+  "pathOrInlineDv" : "^Bg9^0rr910000000000iXQKl0rr910018v5c8Xgwb{fvw=MDzxAh-Dy5&2HyYFqLzuaOPz#:>TASydXBo3B-B]VZ^CMr0?Dh@o(D&OM{EGj&$Fb>c2F=HA6",
+  "sizeInBytes" : 96,
+  "cardinality" : 32
+} ]

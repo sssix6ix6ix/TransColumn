@@ -2314,10 +2314,12 @@ dependencies = [
  "polars-parquet-format",
  "prost",
  "renamore",
+ "roaring",
  "serde_json",
  "snap",
  "tempfile",
  "vortex",
+ "z85",
  "zstd",
 ]
 
@@ -3338,6 +3340,12 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "z85"
+version = "3.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6e61e59a957b7ccee15d2049f86e8bfd6f66968fcd88f018950662d9b86e675"
 
 [[package]]
 name = "zerocopy"
