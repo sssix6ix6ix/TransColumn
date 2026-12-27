@@ -179,6 +179,39 @@ psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_numeric
 cargo test --locked -p transcolumn --features pg-copy-arrow --test pg_copy_arrow
 ```
 
+### Индекс шарда Zarr v3
+
+С возможностью `zarr` библиотека читает [индекс sharding_indexed](https://zarr-specs.readthedocs.io/en/latest/v3/codecs/sharding-indexed/) из источника `Read + Seek`. Разберите `zarr.json` один раз для массива. Для каждого шарда передайте его координаты во внешней сетке. Например, для образца `crates/transcolumn/tests/fixtures/zarr/start` код выглядит так.
+
+```rust
+use std::{fs, path::Path};
+use transcolumn::zarr::ShardLayout;
+
+fn inspect(root: &Path) -> anyhow::Result<()> {
+    let layout = ShardLayout::from_json(&fs::read(root.join("zarr.json"))?)?;
+    let mut shard = fs::File::open(root.join("c/1/0"))?;
+    let index = layout.read_index(&mut shard, &[1, 0])?;
+    assert_eq!(layout.chunks_per_shard(), [2, 3]);
+    assert_eq!(index.visible_chunks(), [2, 2]);
+    assert_eq!(index.chunk_range(&[0, 1])?, None);
+    assert_eq!(index.chunk_range(&[1, 1])?, Some(112..120));
+    Ok(())
+}
+```
+
+Массив имеет форму `[7, 3]`, шард — `[4, 6]`, внутренний чанк — `[2, 2]`. На краю индекс сохраняет полную сетку. Координаты в `chunk_range` локальны для шарда. Выход за край массива вызывает ошибку. Пара `(u64::MAX, u64::MAX)` означает пропуск и возвращает `None`, то есть значение заполнения массива. Диапазоны отсчитываются от начала шарда и не включают правую границу.
+
+Поддерживаются регулярная сетка, стандартные числовые и логические типы фиксированной ширины и один внешний кодек `sharding_indexed` без преобразований хранилища. Внутри ожидается `bytes`, за ним могут идти `zstd`, `gzip`, `blosc` и `crc32c`. Индекс может находиться в начале или конце шарда (по умолчанию в конце). Он использует `bytes` с порядком байтов `little` или `big` и необязательную контрольную сумму `crc32c`. Порядок байтов индекса и данных задаётся независимо.
+
+Библиотека читает только индекс порциями до 8 КиБ. Память для записей растёт с числом позиций в сетке. До выдачи диапазонов проверяются контрольная сумма индекса при её наличии, маркеры пропусков, длины, границы и пересечения. Для сжатых чанков проверяется минимальная длина с учётом обрамления. Содержимое чанков, параметры сжатия и контрольные суммы самих данных требуют отдельной проверки.
+
+Тесты используют готовые образцы. Для их повторного создания в новом каталоге нужен Python с `zarr==3.5.0`.
+
+```sh
+cargo test --locked -p transcolumn --features zarr --test zarr
+python crates/transcolumn/tests/fixtures/zarr/generate.py zarr-samples
+```
+
 ### ORC → Parquet
 
 ```sh
