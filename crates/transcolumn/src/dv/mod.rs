@@ -1,9 +1,14 @@
-//! Direct transfer of one portable Delta deletion vector to an Iceberg v3 Puffin file.
+//! Direct transfer of portable deletion vectors between Delta and Iceberg v3 Puffin.
+mod delta;
 mod portable;
+
+pub use delta::{DeltaSidecar, DeltaTarget, PuffinVector, to_delta};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::ops::Range;
+
+const ROW_POSITION_ID: i32 = 2147483645;
 
 /// Trusted identity from the table snapshot, with the physical row count before deletes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +61,7 @@ pub fn to_puffin(
     let (payload, record) = match dv.storage {
         Storage::External { file, offset } => {
             let frame = external(file, offset, size)?;
-            (&frame[4..4 + size], Some(frame))
+            (frame_payload(frame)?, Some(frame))
         }
         Storage::Inline(text) => {
             decoded = inline(text, size)?;
@@ -124,21 +129,25 @@ fn external(file: &[u8], offset: u32, size: usize) -> Result<&[u8]> {
         (1..=i32::MAX as u32).contains(&offset),
         "invalid Delta offset"
     );
-    let frame = file
-        .get(offset as usize..)
+    file.get(offset as usize..)
         .and_then(|tail| tail.get(..size + 8))
-        .context("truncated Delta record")?;
+        .context("truncated Delta record")
+}
+
+// The two formats use the same big-endian length prefix and CRC around the bitmap.
+fn frame_payload(frame: &[u8]) -> Result<&[u8]> {
+    let size = frame.len().checked_sub(8).context("truncated DV frame")?;
     let (length, rest) = frame.split_at(4);
     let (data, crc) = rest.split_at(size);
     ensure!(
-        length == (size as u32).to_be_bytes(),
-        "Delta length mismatch"
+        length == u32::try_from(size)?.to_be_bytes(),
+        "DV length mismatch"
     );
     ensure!(
         crc == crc32fast::hash(data).to_be_bytes(),
-        "Delta CRC mismatch"
+        "DV CRC mismatch"
     );
-    Ok(frame)
+    Ok(data)
 }
 
 fn inline(text: &str, size: usize) -> Result<Vec<u8>> {
@@ -161,7 +170,7 @@ fn inline(text: &str, size: usize) -> Result<Vec<u8>> {
 fn footer(length: usize, uri: &str, count: u64) -> Result<Vec<u8>> {
     let metadata = json!({"blobs": [{
         "type": "deletion-vector-v1",
-        "fields": [2147483645],
+        "fields": [ROW_POSITION_ID],
         "snapshot-id": -1,
         "sequence-number": -1,
         "offset": 4,

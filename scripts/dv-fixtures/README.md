@@ -39,3 +39,19 @@ TRANSCOLUMN_DV_READER_CP="$cp" cargo test --locked -p transcolumn --features dv 
 Тест Rust создаёт три файла Puffin во временном каталоге и сверяет байты для внешнего и inline-хранения. [CheckVisible.java](CheckVisible.java) читает исходные записи через Delta Spark, а результат — через `PuffinReader` и `PositionDeleteIndex` Iceberg. Сверяются все удалённые позиции. Затем `Deletes.filterDeleted` Iceberg отбирает видимые строки с уникальными номерами, а Delta проверяет их по исходному вектору.
 
 Для двух наборов из 136 строк проверены все строки. В пустом случае видны 136, после удаления позиций 100…131 видны 104. Для большого набора проверены диапазоны `0..136`, `65534..65539` и `4294967293..4294967305`. Они включают все семь удалений, видны 146 из 153 строк. Это проверка читателей на синтетических строках без создания таблиц или файлов данных Parquet.
+
+## Чтение временной таблицы Delta
+
+Из корня репозитория выполните команды с Python 3.12. Для этой проверки достаточно сохранённого эталона Iceberg. Пакет `pyarrow` создаёт временный Parquet из трёх групп строк, а `deltalake` читает журнал, вектор удаления и видимые строки.
+
+```bash
+venv=$(mktemp -d)
+python3 -m venv "$venv"
+"$venv/bin/python" -m pip install deltalake==1.7.0 pyarrow==27.0.0
+TRANSCOLUMN_DELTA_PYTHON="$venv/bin/python" cargo test --locked -p transcolumn --features dv \
+  --test deletion_vectors reverse::delta_descriptor_points_to_the_original_iceberg_record -- --nocapture
+```
+
+Тест подставляет URI временного Parquet в свойства третьего blob эталона, сохраняя байты записи Iceberg. Версию файла задаёт SHA-256 его содержимого. После вызова `to_delta` скрипт [check_delta.py](check_delta.py) сверяет URI, версию и число строк, создаёт журнал Delta с полученным дескриптором и открывает таблицу через `DeltaTable`.
+
+Маска `deletion_vectors()` должна исключить ровно позиции 100…131, включая границу групп на позиции 120. Число исключённых строк должно совпасть с кардинальностью дескриптора. Отдельный SQL-запрос проверяет все оставшиеся ID от 0 до 99 и от 132 до 135 включительно. Успешный запуск выводит `Delta OK: 32 deleted, 104 visible`.
