@@ -1,6 +1,8 @@
-//! Locate encoded inner chunks of a regular Zarr v3 `sharding_indexed` array.
-//! The caller supplies the array's zarr.json and one immutable shard object.
-//! Only the index is read. No payload is decompressed or checked here.
+//! Locate and regroup encoded inner chunks of regular Zarr v3 arrays.
+//! Index inspection never reads payloads. Resharding copies them as opaque bytes.
+
+mod reshard;
+pub use reshard::{ReshardStats, reshard};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
