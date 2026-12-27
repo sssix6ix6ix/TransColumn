@@ -36,6 +36,18 @@ class BenchmarkReports(unittest.TestCase):
             self.assertGreater(sample["conversion_seconds"], 0)
             self.assertLessEqual(sample["conversion_seconds"], sample["seconds"])
 
+    def test_orc_direct_reports_length_cost_and_reuse(self):
+        results = reports("--orc-runs", "1", "--rows", "20003")
+        self.assertCountEqual([r["tool"] for r in results], ["transcolumn", "pyarrow"])
+        for result in results:
+            sample = result["median"]
+            self.assertEqual(result["samples"], [sample])
+            self.assertGreater(sample["conversion_seconds"], 0)
+            if result["tool"] == "transcolumn":
+                self.assertGreater(sample["reused_bytes"], 0)
+                self.assertGreater(sample["length_seconds"], 0)
+                self.assertLessEqual(sample["length_seconds"], sample["conversion_seconds"])
+
     def test_whole_groups_use_process_timers(self):
         results = reports("--group-runs", "1")
         tools = ["merge", "compact", "duckdb", "parquet-rs"]

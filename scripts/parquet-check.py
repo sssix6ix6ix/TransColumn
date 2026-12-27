@@ -12,6 +12,7 @@ import time
 
 import duckdb
 import pyarrow as pa
+import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
 from parquet_fixtures import set_cpp_writer
@@ -33,6 +34,234 @@ def check(path, expected):
 def groups(path):
     meta = pq.read_metadata(path)
     return [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
+
+
+def check_ipc(root):
+    schema = pa.schema([
+        pa.field("id", pa.uint64(), nullable=False),
+        pa.field("flag", pa.bool_()),
+        pa.field("amount", pa.float64()),
+        pa.field("city", pa.string(), metadata={b"language": b"ru"}),
+    ], metadata={b"source": b"ipc"})
+    data = pa.Table.from_pydict({
+        "id": [0, 2**64 - 1, 42, 13, 9],
+        "flag": [True, None, False, None, True],
+        "amount": [None, 1.5, -42., 0., None],
+        "city": ["", None, "Москва 🚂", "a\x00b", None],
+    }, schema=schema)
+    empty = pa.RecordBatch.from_arrays([pa.array([], f.type) for f in schema], schema=schema)
+    first, second = data.to_batches(max_chunksize=3)
+    for name, batches, codec in [("multi", [first, empty, second], "zstd"),
+                                 ("empty", [empty], "lz4"), ("schema", [], None)]:
+        src = root / f"{name}.arrow"
+        out = root / f"{name}.parquet"
+        options = pa.ipc.IpcWriteOptions(compression=codec)
+        with pa.ipc.new_file(str(src), schema, options=options) as writer:
+            for batch in batches:
+                writer.write_batch(batch)
+        subprocess.run([CLI, "ipc-to-parquet", src, out], check=True)
+        expected = pa.Table.from_batches(batches, schema=schema)
+        check(out, expected)
+        if groups(out) != [b.num_rows for b in batches if b.num_rows]:
+            raise ValueError("unexpected IPC batch partition")
+
+        # Start from an independent Parquet writer, including dictionary-only
+        # and zero-byte chunks in its empty row groups.
+        source = root / f"{name}-source.parquet"
+        result = root / f"{name}-result.arrow"
+        pq.write_table(expected, source, row_group_size=2, use_dictionary=name != "schema")
+        subprocess.run([CLI, "parquet-to-ipc", source, result], check=True)
+        with pa.ipc.open_file(str(result)) as reader:
+            if not reader.read_all().equals(expected, check_metadata=True):
+                raise ValueError(f"IPC mismatch: {result}")
+    print("Arrow IPC ↔ Parquet OK", flush=True)
+
+
+def check_codecs(root):
+    # PyArrow calls Parquet LZ4_RAW "LZ4" and writes UNCOMPRESSED as "NONE".
+    codecs = {"uncompressed": "UNCOMPRESSED", "snappy": "SNAPPY", "zstd": "ZSTD",
+              "lz4-raw": "LZ4", "gzip": "GZIP", "brotli": "BROTLI"}
+    table = pa.table({"id": range(2048), "s": [None, "", "東京", "a\x00b"] * 512})
+    for source, name in codecs.items():
+        path = root / f"source-{source}.parquet"
+        pq.write_table(table, path, compression="NONE" if source == "uncompressed" else name,
+                       row_group_size=1024, data_page_version="2.0", write_page_checksum=True,
+                       write_page_index=True, use_dictionary=["s"])
+        original = encodings(path, name)
+        for target, expected in codecs.items():
+            out = root / f"{source}-to-{target}.parquet"
+            subprocess.run([CLI, "convert", path, out, "--compression", target], check=True)
+            check(out, table)
+            if encodings(out, expected) != original or groups(out) != groups(path):
+                raise ValueError(f"changed encodings or row groups: {out}")
+        if source in ("gzip", "brotli"):
+            result = path.with_suffix(".arrow")
+            subprocess.run([CLI, "parquet-to-ipc", path, result], check=True)
+            with pa.ipc.open_file(str(result)) as reader:
+                if not reader.read_all().equals(table, check_metadata=True):
+                    raise ValueError(f"IPC mismatch: {result}")
+    print("Parquet compression matrix OK", flush=True)
+
+
+def check_utf8(root):
+    # Exercise a required column, a page containing only NULLs, empty strings,
+    # and a string larger than the page target. Compare both external readers.
+    rows = 20_005
+    schema = pa.schema([pa.field("required", pa.string(), nullable=False),
+                        pa.field("optional", pa.string())])
+    table = pa.Table.from_arrays([
+        pa.array(["x" * (2**20 + 1)] + ["東京", "", "a", "é"] * 5001),
+        pa.array([None] * 20_000 + ["", "a", None, "東京", ""]),
+    ], schema=schema)
+    source = root / "utf8.arrow"
+    result = root / "utf8.parquet"
+    with pa.ipc.new_file(str(source), schema) as writer:
+        writer.write_table(table)
+    subprocess.run([CLI, "ipc-to-parquet", source, result], check=True)
+    check(result, table)
+    group = pq.read_metadata(result).row_group(0)
+    for i in range(2):
+        column = group.column(i)
+        if ("DELTA_LENGTH_BYTE_ARRAY" not in column.encodings
+                or column.has_dictionary_page or not column.has_offset_index):
+            raise ValueError("expected indexed delta-length UTF-8 pages")
+    stats = group.column(1).statistics
+    if stats.null_count != rows - 4 or stats.min != "" or stats.max != "東京":
+        raise ValueError("incorrect UTF-8 statistics")
+    print("UTF-8 delta lengths OK", flush=True)
+
+
+def orc_sample(source, output):
+    result = subprocess.run([CLI, "--timing", "orc-to-parquet", source, output],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+    stats = dict(pair.split("=") for pair in result.stderr.strip().split())
+    return float(result.stdout), int(stats["reused_bytes"]), float(stats["length_seconds"])
+
+
+def check_orc(root):
+    root = root / "orc"
+    root.mkdir()
+    text = ["x" * 65535, "東京", "", None, "🙂", "z\x00a"] + [
+        None if i % 13 == 0 else "д" * (i % 17) for i in range(40001)]
+    table = pa.table({"text": text, "empty": [""] * len(text),
+                      "missing": pa.nulls(len(text), type=pa.string())})
+    for version, codec in [("0.11", "uncompressed"), ("0.12", "uncompressed"),
+                           ("0.11", "zlib"), ("0.12", "zlib"),
+                           ("0.12", "snappy"), ("0.12", "zstd"), ("0.12", "lz4")]:
+        source = root / f"{version}-{codec}.orc"
+        result = source.with_suffix(".parquet")
+        orc.write_table(table, source, file_version=version, compression=codec,
+                        stripe_size=131072, dictionary_key_size_threshold=0)
+        stripes = orc.ORCFile(source).nstripes
+        _, reused, _ = orc_sample(source, result)
+        check(result, table)
+        meta = pq.read_metadata(result)
+        if meta.num_row_groups != stripes or (codec == "uncompressed" and stripes < 2):
+            raise ValueError("unexpected ORC stripe partition")
+        for i in range(stripes):
+            for j in range(table.num_columns):
+                if "DELTA_LENGTH_BYTE_ARRAY" not in meta.row_group(i).column(j).encodings:
+                    raise ValueError("expected ORC Direct to use delta lengths")
+        expected = table.column(0).chunk(0).buffers()[2].size if codec == "uncompressed" else 0
+        if reused != expected:
+            raise ValueError("incorrect DATA reuse count")
+        print("ORC Direct OK", version, codec, stripes, "stripes", reused, "bytes")
+
+    empty = table.slice(0, 0)
+    source, result = root / "empty.orc", root / "empty.parquet"
+    orc.write_table(empty, source)
+    orc_sample(source, result)
+    check(result, empty)
+    check_orc_dictionary(root)
+    source, result = root / "unsupported.orc", root / "unsupported.parquet"
+    orc.write_table(pa.table({"s": ["repeat"] * 1024, "id": range(1024)}), source,
+                    dictionary_key_size_threshold=1)
+    rejected = subprocess.run([CLI, "orc-to-parquet", source, result], capture_output=True)
+    if not rejected.returncode or b"expected flat ORC STRING column 2" not in rejected.stderr or result.exists():
+        raise ValueError("unsupported ORC schema was not rejected safely")
+
+
+def check_orc_dictionary(root):
+    # Each stripe has its own dictionary. Keys change meaning across stripes
+    # and NULLs skip a key, including across the writer's batch boundary.
+    n = 40960
+    values = [None if i % 7 == 1 else ["東京", "", "z\x00a", f"город {i // 1024}"][i % 4]
+              for i in range(n)]
+    table = pa.table({"unique": [f"row-{i}" for i in range(n)], "city": values,
+                      "single": [""] * n, "missing": pa.nulls(n, type=pa.string())})
+    for version, codec in [("0.11", "uncompressed"), ("0.12", "uncompressed"),
+                           ("0.11", "zlib"), ("0.12", "zlib"),
+                           ("0.12", "snappy"), ("0.12", "zstd"), ("0.12", "lz4")]:
+        source = root / f"dict-{version}-{codec}.orc"
+        output = source.with_suffix(".parquet")
+        orc.write_table(table, source, file_version=version, compression=codec,
+                        stripe_size=131072, dictionary_key_size_threshold=0.5)
+        reader = orc.ORCFile(source)
+        _, reused, _ = orc_sample(source, output)
+        check(output, table)
+        expected = table.column(0).chunk(0).buffers()[2].size if codec == "uncompressed" else 0
+        if reused != expected:
+            raise ValueError("dictionary keys or entries counted as reused string bytes")
+        if codec == "uncompressed" and reader.nstripes < 2:
+            raise ValueError("expected multiple ORC dictionaries")
+        metadata = pq.read_metadata(output)
+        if metadata.num_row_groups != reader.nstripes:
+            raise ValueError("lost ORC stripe")
+        for i in range(reader.nstripes):
+            group = metadata.row_group(i)
+            if "DELTA_LENGTH_BYTE_ARRAY" not in group.column(0).encodings:
+                raise ValueError("mixed ORC stripe lost Direct encoding")
+            column = group.column(1)
+            if not column.has_dictionary_page or "RLE_DICTIONARY" not in column.encodings:
+                raise ValueError("missing Parquet dictionary or dictionary indexes")
+            stripe = reader.read_stripe(i)
+            if group.num_rows != stripe.num_rows or column.statistics.null_count != stripe.column(1).null_count:
+                raise ValueError("inconsistent ORC stripe boundaries or NULL count")
+        print("ORC Dictionary OK", version, codec, reader.nstripes, "stripes", flush=True)
+
+    # Force the first 4096 distinct entries past parquet-rs's default 1 MiB
+    # threshold. The remaining entries must still fit in the same dictionary.
+    entries = [f"key-{i}-" + "x" * 300 for i in range(5000)]
+    table = pa.table({"s": entries * 4})
+    source, output = root / "large-dict.orc", root / "large-dict.parquet"
+    orc.write_table(table, source, dictionary_key_size_threshold=1)
+    orc_sample(source, output)
+    check(output, table)
+    column = pq.read_metadata(output).row_group(0).column(0)
+    plain_size = sum(4 + len(s.encode()) for s in entries)
+    if not column.has_dictionary_page or column.data_page_offset - column.dictionary_page_offset < plain_size:
+        raise ValueError("incomplete large ORC dictionary")
+
+
+def benchmark_orc(root, runs, rows):
+    table = pa.table({"s": [None if i % 13 == 0 else "" if i % 17 == 0
+                            else f"Место {i} 東京" for i in range(rows)]},
+                     schema=pa.schema([("s", pa.string())]))
+    source, output = root / "bench.orc", root / "bench.parquet"
+    orc.write_table(table, source, dictionary_key_size_threshold=0, compression="uncompressed")
+    results = {"transcolumn": [], "pyarrow": []}
+    for i in range(runs + 1):
+        for tool in (list(results) if i % 2 == 0 else list(reversed(results))):
+            if tool == "transcolumn":
+                seconds, reused, lengths = orc_sample(source, output)
+                sample = dict(conversion_seconds=seconds, reused_bytes=reused, length_seconds=lengths)
+            else:
+                start = time.perf_counter()
+                reader = orc.ORCFile(source)
+                with pq.ParquetWriter(output, reader.schema, compression="NONE", use_dictionary=False,
+                                      column_encoding="DELTA_LENGTH_BYTE_ARRAY", write_page_index=True) as writer:
+                    for stripe in range(reader.nstripes):
+                        batch = reader.read_stripe(stripe)
+                        writer.write_batch(batch, row_group_size=batch.num_rows)
+                sample = dict(conversion_seconds=time.perf_counter() - start)
+            check(output, table)
+            sample["output_bytes"] = output.stat().st_size
+            output.unlink()
+            if i:
+                results[tool].append(sample)
+    report(results, rows=rows, input_bytes=source.stat().st_size, format="ORC Direct")
 
 
 def interoperability(root):
@@ -60,7 +289,7 @@ def interoperability(root):
                                    write_page_index=True, write_page_checksum=True)
             sources.append(path)
             tables.append(pq.read_table(path))
-            for codec in ["snappy", "zstd", "lz4-raw", "uncompressed"]:
+            for codec in ["snappy", "zstd", "lz4-raw", "uncompressed", "gzip", "brotli"]:
                 out = root / f"{writer}-{i}-{codec}.parquet"
                 subprocess.run([CLI, "convert", path, out, "--compression", codec], check=True)
                 check(out, tables[-1])
@@ -299,13 +528,14 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--runs", type=int, default=0)
     mode.add_argument("--group-runs", type=int, default=0, help="benchmark whole row groups")
-    parser.add_argument("--rows", type=int, help="convert benchmark rows (default 1000000)")
+    mode.add_argument("--orc-runs", type=int, default=0, help="compare ORC Direct with Arrow rewrite")
+    parser.add_argument("--rows", type=int, help="convert or ORC benchmark rows (default 1000000)")
     args = parser.parse_args()
     if args.group_runs and args.rows is not None:
         parser.error("--group-runs uses a fixed row count")
     if args.rows is None:
         args.rows = 1_000_000
-    if args.rows < 1 or min(args.runs, args.group_runs) < 0:
+    if args.rows < 1 or min(args.runs, args.group_runs, args.orc_runs) < 0:
         parser.error("expected positive rows and nonnegative runs")
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
@@ -314,6 +544,12 @@ if __name__ == "__main__":
             check_legacy_writer(Path(tmp) / str(version), version)
         check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
+        check_codecs(Path(tmp))
+        check_ipc(Path(tmp))
+        check_utf8(Path(tmp))
+        check_orc(Path(tmp))
+        if args.orc_runs:
+            benchmark_orc(Path(tmp), args.orc_runs, args.rows)
         if args.group_runs:
             check_rewrite_failure(Path(tmp))
             for size in (8192, 131072):

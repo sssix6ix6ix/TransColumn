@@ -38,6 +38,20 @@ fn fixture() -> Result<tempfile::NamedTempFile> {
     Ok(file)
 }
 
+fn assert_pure_runs(plan: &ColumnPlan) {
+    let ColumnPlan::RunEnd {
+        values,
+        ends,
+        codes,
+    } = plan
+    else {
+        panic!("expected pure runs");
+    };
+    assert_eq!(values, &["a", "b", "c"]);
+    assert_eq!(ends, &[16, 24, 40]);
+    assert_eq!(codes, &[0, 1, 2]);
+}
+
 #[test]
 fn plans_runs_and_projects_only_fallback_columns_per_group() -> Result<()> {
     let file = fixture()?;
@@ -46,17 +60,7 @@ fn plans_runs_and_projects_only_fallback_columns_per_group() -> Result<()> {
     assert!(first.arrow_columns().eq([1]));
     assert_eq!(first.columns[1].reason(), "non-UTF8");
     assert_eq!(first.columns[0].reason(), "pure RLE");
-    let ColumnPlan::RunEnd {
-        values,
-        ends,
-        codes,
-    } = &first.columns[0]
-    else {
-        panic!("expected pure runs");
-    };
-    assert_eq!(values, &["a", "b", "c"]);
-    assert_eq!(ends, &[16, 24, 40]);
-    assert_eq!(codes, &[0, 1, 2]);
+    assert_pure_runs(&first.columns[0]);
 
     let second = reader.get_row_group(1)?;
     let mixed = plan_group(&*second, Policy::RunEndOrArrow)?;
@@ -68,6 +72,22 @@ fn plans_runs_and_projects_only_fallback_columns_per_group() -> Result<()> {
         preserved.columns[0],
         ColumnPlan::Dictionary { .. }
     ));
+    Ok(())
+}
+
+#[test]
+fn plans_dictionary_pages_with_gzip_and_brotli() -> Result<()> {
+    use transcolumn::{Compression, convert};
+
+    let file = fixture()?;
+    let dir = tempfile::tempdir()?;
+    for codec in [Compression::Gzip, Compression::Brotli] {
+        let path = dir.path().join(format!("{codec:?}.parquet"));
+        convert(file.path(), &path, codec)?;
+        let reader = SerializedFileReader::new(fs::File::open(path)?)?;
+        let plan = plan_group(&*reader.get_row_group(0)?, Policy::RunEndOrArrow)?;
+        assert_pure_runs(&plan.columns[0]);
+    }
     Ok(())
 }
 

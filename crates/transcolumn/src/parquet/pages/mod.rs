@@ -44,7 +44,9 @@ pub(super) fn check_flat_pages(
                         .dictionary_page_header
                         .as_ref()
                         .is_some_and(|d| d.num_values >= 0)
-                    && next == chunk.data_page_offset as u64,
+                    && (next == chunk.data_page_offset as u64
+                        // PyArrow writes a dictionary alone for an empty group.
+                        || (chunk.num_values == 0 && chunk.data_page_offset == 0 && next == limit)),
                 "invalid first data page offset"
             );
         } else {
