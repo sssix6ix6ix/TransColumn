@@ -54,14 +54,17 @@ arrow-array = { optional = true, version = "60.3" }
 arrow-schema = { optional = true, version = "60.3" }
 # Decode inline Delta vectors and encode relative sidecar UUIDs.
 z85 = { optional = true, version = "3.0.7" }
-# Reject missing, duplicate and mistyped fields while parsing Puffin blob metadata.
+# Deserialize typed Puffin blob metadata and Zarr array/codec configurations.
 serde = { optional = true, version = "1", features = ["derive"] }
+# Zarr index checksums use Castagnoli CRC32C, distinct from Parquet CRC32.
+crc32c = { optional = true, version = "0.6" }
 # Generate a fresh v4 identifier for each Delta deletion vector file.
 uuid = { optional = true, version = "1", features = ["v4"] }
 # Deduplicate v2 position deletes and serialize portable Roaring64 for Puffin DVs.
 roaring = { optional = true, version = "0.11.5" }
 
 [features]
+zarr = ["dep:serde", "dep:crc32c"]
 # Build typed Arrow batches from PostgreSQL COPY, including the canonical UUID extension.
 pg-copy-arrow = ["dep:arrow-array", "dep:arrow-schema", "arrow-schema/canonical_extension_types"]
 # Use the same Parquet writer, UUID mapping and staged publication as the IPC conversions.

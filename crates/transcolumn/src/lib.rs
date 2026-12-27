@@ -4,6 +4,9 @@ mod parquet;
 pub mod pg_copy;
 pub mod run_end;
 
+#[cfg(feature = "zarr")]
+pub mod zarr;
+
 #[cfg(feature = "dv")]
 pub mod dv;
 
