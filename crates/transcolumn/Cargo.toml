@@ -17,6 +17,10 @@ polars-arrow-format = { version = "0.2", features = ["ipc"] }
 snap = "1"
 lz4_flex = "0.14"
 zstd = "0.14"
+# RFC 1952 GZIP members for Parquet and raw RFC 1951 Deflate blocks for ORC.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# Encode and decode RFC 7932 Brotli streams in Parquet pages.
+brotli = "9.1.6"
 # Verify and regenerate optional Parquet page checksums.
 crc32fast = "1"
 # Attach file and column context to format and I/O errors.
@@ -27,7 +31,7 @@ tempfile = "3"
 renamore = "0.3.2"
 
 # Decode projected columns for Vortex and read/write Parquet record batches for IPC.
-parquet = { optional = true, version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
+parquet = { optional = true, version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
 # Read Arrow IPC files (including compressed batches) and write the file footer.
 arrow-ipc = { optional = true, version = "60.3", features = ["lz4", "zstd"] }
 # ChunkReader returns Bytes for random reads of encoded column ranges.
@@ -51,7 +55,7 @@ vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 
 [dev-dependencies]
 # Independent Parquet reader/writer for tests and examples.
-parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
+parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
 
 [[example]]
 required-features = ["vortex"]

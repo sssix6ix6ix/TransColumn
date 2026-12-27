@@ -1,6 +1,7 @@
 //! ORC streams have independent compression blocks with 3-byte headers.
 use super::proto::PostScript;
 use anyhow::{Context, Result, bail, ensure};
+use flate2::{Decompress, FlushDecompress, Status};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -10,9 +11,29 @@ use std::{
 #[derive(Clone, Copy)]
 enum Codec {
     None,
+    Deflate,
     Snappy,
     Lz4,
     Zstd,
+}
+
+// ORC calls compression kind 1 ZLIB but stores a raw Deflate stream per
+// block. Neither a zlib header/Adler-32 nor a GZIP member belongs here.
+fn inflate_block(block: &[u8], buf: &mut [u8]) -> Result<usize> {
+    let mut decoder = Decompress::new(false);
+    let status = decoder
+        .decompress(block, buf, FlushDecompress::Finish)
+        .context("invalid ORC raw Deflate block")?;
+    ensure!(
+        status == Status::StreamEnd,
+        "truncated ORC Deflate block or decompressed size exceeds {} bytes",
+        buf.len()
+    );
+    ensure!(
+        decoder.total_in() == block.len() as u64,
+        "trailing bytes in ORC Deflate block"
+    );
+    Ok(decoder.total_out() as usize)
 }
 
 pub(super) struct Streams {
@@ -37,6 +58,7 @@ impl Streams {
     pub(super) fn new(ps: &PostScript) -> Result<Self> {
         let codec = match ps.compression {
             0 => Codec::None,
+            1 => Codec::Deflate,
             2 => Codec::Snappy,
             4 => Codec::Lz4,
             5 => Codec::Zstd,
@@ -81,6 +103,7 @@ impl Streams {
                 out.resize(start + self.block_size.min(limit - start), 0);
                 let buf = &mut out[start..];
                 let n = match self.codec {
+                    Codec::Deflate => inflate_block(block, buf)?,
                     Codec::Snappy => snap::raw::Decoder::new().decompress(block, buf)?,
                     Codec::Lz4 => lz4_flex::block::decompress_into(block, buf)?,
                     Codec::Zstd => zstd::bulk::decompress_to_buffer(block, buf)?,
@@ -90,5 +113,26 @@ impl Streams {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deflate_requires_one_complete_raw_block_within_the_limit() -> Result<()> {
+        // Python zlib.compress(b"A" * 64) and gzip.compress(..., mtime=0).
+        let zlib = b"x\x9cst\xa4\x0c\x00\x00\x10~\x10A";
+        let gzip = b"\x1f\x8b\x08\0\0\0\0\0\x02\x03st\xa4\x0c\0\0<bLA@\0\0\0";
+        let raw = &zlib[2..8];
+        let mut buf = [0; 64];
+        assert_eq!(inflate_block(raw, &mut buf)?, 64);
+        assert_eq!(buf, [b'A'; 64]);
+        assert!(inflate_block(raw, &mut buf[..63]).is_err());
+        for invalid in [&zlib[..], &gzip[..], &raw[..5], &zlib[2..9]] {
+            assert!(inflate_block(invalid, &mut buf).is_err());
+        }
+        Ok(())
     }
 }

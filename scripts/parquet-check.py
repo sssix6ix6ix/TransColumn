@@ -77,6 +77,32 @@ def check_ipc(root):
     print("Arrow IPC ↔ Parquet OK", flush=True)
 
 
+def check_codecs(root):
+    # PyArrow calls Parquet LZ4_RAW "LZ4" and writes UNCOMPRESSED as "NONE".
+    codecs = {"uncompressed": "UNCOMPRESSED", "snappy": "SNAPPY", "zstd": "ZSTD",
+              "lz4-raw": "LZ4", "gzip": "GZIP", "brotli": "BROTLI"}
+    table = pa.table({"id": range(2048), "s": [None, "", "東京", "a\x00b"] * 512})
+    for source, name in codecs.items():
+        path = root / f"source-{source}.parquet"
+        pq.write_table(table, path, compression="NONE" if source == "uncompressed" else name,
+                       row_group_size=1024, data_page_version="2.0", write_page_checksum=True,
+                       write_page_index=True, use_dictionary=["s"])
+        original = encodings(path, name)
+        for target, expected in codecs.items():
+            out = root / f"{source}-to-{target}.parquet"
+            subprocess.run([CLI, "convert", path, out, "--compression", target], check=True)
+            check(out, table)
+            if encodings(out, expected) != original or groups(out) != groups(path):
+                raise ValueError(f"changed encodings or row groups: {out}")
+        if source in ("gzip", "brotli"):
+            result = path.with_suffix(".arrow")
+            subprocess.run([CLI, "parquet-to-ipc", path, result], check=True)
+            with pa.ipc.open_file(str(result)) as reader:
+                if not reader.read_all().equals(table, check_metadata=True):
+                    raise ValueError(f"IPC mismatch: {result}")
+    print("Parquet compression matrix OK", flush=True)
+
+
 def check_utf8(root):
     # Exercise a required column, a page containing only NULLs, empty strings,
     # and a string larger than the page target. Compare both external readers.
@@ -122,6 +148,7 @@ def check_orc(root):
     table = pa.table({"text": text, "empty": [""] * len(text),
                       "missing": pa.nulls(len(text), type=pa.string())})
     for version, codec in [("0.11", "uncompressed"), ("0.12", "uncompressed"),
+                           ("0.11", "zlib"), ("0.12", "zlib"),
                            ("0.12", "snappy"), ("0.12", "zstd"), ("0.12", "lz4")]:
         source = root / f"{version}-{codec}.orc"
         result = source.with_suffix(".parquet")
@@ -165,6 +192,7 @@ def check_orc_dictionary(root):
     table = pa.table({"unique": [f"row-{i}" for i in range(n)], "city": values,
                       "single": [""] * n, "missing": pa.nulls(n, type=pa.string())})
     for version, codec in [("0.11", "uncompressed"), ("0.12", "uncompressed"),
+                           ("0.11", "zlib"), ("0.12", "zlib"),
                            ("0.12", "snappy"), ("0.12", "zstd"), ("0.12", "lz4")]:
         source = root / f"dict-{version}-{codec}.orc"
         output = source.with_suffix(".parquet")
@@ -261,7 +289,7 @@ def interoperability(root):
                                    write_page_index=True, write_page_checksum=True)
             sources.append(path)
             tables.append(pq.read_table(path))
-            for codec in ["snappy", "zstd", "lz4-raw", "uncompressed"]:
+            for codec in ["snappy", "zstd", "lz4-raw", "uncompressed", "gzip", "brotli"]:
                 out = root / f"{writer}-{i}-{codec}.parquet"
                 subprocess.run([CLI, "convert", path, out, "--compression", codec], check=True)
                 check(out, tables[-1])
@@ -516,6 +544,7 @@ if __name__ == "__main__":
             check_legacy_writer(Path(tmp) / str(version), version)
         check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
+        check_codecs(Path(tmp))
         check_ipc(Path(tmp))
         check_utf8(Path(tmp))
         check_orc(Path(tmp))

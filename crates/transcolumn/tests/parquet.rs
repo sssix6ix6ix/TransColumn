@@ -281,6 +281,8 @@ fn recompress_preserves_encoded_pages_and_nullable_rows() -> Result<()> {
         let original = rows(&input)?;
         for (target, codec) in [
             (Compression::Zstd, Codec::ZSTD(Default::default())),
+            (Compression::Gzip, Codec::GZIP(Default::default())),
+            (Compression::Brotli, Codec::BROTLI(Default::default())),
             (Compression::Lz4Raw, Codec::LZ4_RAW),
             (Compression::Uncompressed, Codec::UNCOMPRESSED),
             (Compression::Snappy, Codec::SNAPPY),
@@ -313,6 +315,26 @@ fn chunks(path: &Path) -> Result<Vec<Vec<u8>>> {
             bytes[start as usize..(start + len) as usize].to_vec()
         })
         .collect())
+}
+
+#[test]
+fn corrupt_gzip_trailer_fails_recompression_but_copy_is_verbatim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    let gzip = dir.path().join("gzip");
+    let output = dir.path().join("output");
+    fixture(&input, true, true, 10, "id")?;
+    convert(&input, &gzip, Compression::Gzip)?;
+    let mut bytes = fs::read(&gzip)?;
+    let (start, len) = open(&gzip)?.metadata().row_group(1).column(0).byte_range();
+    bytes[(start + len - 8) as usize] ^= 1;
+    fs::write(&gzip, bytes)?;
+    let error = convert(&gzip, &output, Compression::Brotli).unwrap_err();
+    assert!(format!("{error:#}").contains("GZIP"), "{error:#}");
+    assert!(!output.exists());
+    convert(&gzip, &output, Compression::Gzip)?;
+    assert_eq!(chunks(&gzip)?, chunks(&output)?);
+    Ok(())
 }
 
 fn transform_fixture(dir: &Path, input: &Path) -> Result<[PathBuf; 3]> {

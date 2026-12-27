@@ -84,7 +84,8 @@ fn rejects_invalid_options() {
             "--target-file-size",
             "18446744073709551615GB",
         ],
-        &["convert", "a", "b", "--compression", "gzip"],
+        &["convert", "a", "b", "--compression", "deflate"],
+        &["convert", "a", "b", "--compression", "zlib"],
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_transcolumn"))
             .args(args)
