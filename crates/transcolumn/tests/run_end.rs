@@ -68,10 +68,19 @@ fn plans_runs_and_projects_only_fallback_columns_per_group() -> Result<()> {
     assert_eq!(mixed.columns[0].reason(), "bit-packed indices");
     let preserved = plan_group(&*second, Policy::PreserveDictionary)?;
     assert!(preserved.arrow_columns().eq([1]));
-    assert!(matches!(
-        preserved.columns[0],
-        ColumnPlan::Dictionary { .. }
-    ));
+    let ColumnPlan::Dictionary { values, codes } = &preserved.columns[0] else {
+        panic!("expected dictionary");
+    };
+    assert_eq!(values, &["a", "b", "c"]);
+    let expected = [0; 16]
+        .into_iter()
+        .chain([1, 2, 0, 1, 0, 1, 0, 1])
+        .chain([2; 16]);
+    assert!(codes.iter().copied().eq(expected));
+
+    let forced = plan_group(&*second, Policy::ForceArrow)?;
+    assert!(forced.arrow_columns().eq([0, 1]));
+    assert!(forced.columns.iter().all(|plan| plan.reason() == "forced"));
     Ok(())
 }
 

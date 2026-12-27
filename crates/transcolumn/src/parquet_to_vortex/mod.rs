@@ -2,7 +2,7 @@
 #[cfg(feature = "alp")]
 pub mod alp;
 mod dictionary;
-use crate::run_end::{ColumnPlan, Policy, plan_group};
+use crate::run_end::{EncodedColumn, Policy, plan_columns};
 use anyhow::{Context, Result, ensure};
 use arrow_schema::DataType;
 use dictionary::Dictionary;
@@ -146,9 +146,32 @@ pub enum Mode {
     Stock,
 }
 
-enum OutputColumn {
+pub(crate) enum OutputColumn {
     Direct(Dictionary),
     Arrow(&'static str),
+}
+
+impl OutputColumn {
+    pub(crate) fn new(column: EncodedColumn, pack: bool, limit: u64) -> Result<Self> {
+        let dict = match column {
+            EncodedColumn::Arrow(reason) => return Ok(Self::Arrow(reason)),
+            EncodedColumn::RunEnd {
+                values,
+                ends,
+                codes,
+            } => Dictionary::runs(values, ends, codes, limit)?,
+            EncodedColumn::Packed { values, codes } => {
+                // Check the physical segment before expanding deferred runs.
+                let width = if pack {
+                    Some(codes.packed_width()?)
+                } else {
+                    None
+                };
+                Dictionary::literals(values, codes.rows(), width, limit, || codes.expand())?
+            }
+        };
+        Ok(Self::Direct(dict))
+    }
 }
 
 fn verify(restored: ArrayRef, plans: &[Vec<OutputColumn>], session: &VortexSession) -> Result<()> {
@@ -266,28 +289,28 @@ fn convert_group(
         Mode::Arrow | Mode::Stock => Policy::ForceArrow,
         Mode::Auto | Mode::U32 => Policy::PreserveDictionary,
     };
-    let plan = plan_group(&group, policy)?;
-    let projected: Vec<_> = plan.arrow_columns().collect();
+    let decisions = plan_columns(&group, policy, |column| {
+        OutputColumn::new(column, mode != Mode::U32, u64::from(u32::MAX))
+    })?;
+    let projected: Vec<_> = decisions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, column)| matches!(column, OutputColumn::Arrow(_)).then_some(i))
+        .collect();
     let mut decoded = fallback(source, metadata, session, g, &projected, rows, mode)?.into_iter();
     let mut fields = vec![];
-    let mut decisions = vec![];
-    for (i, column) in plan.columns.into_iter().enumerate() {
-        let output = match column {
-            ColumnPlan::RunEnd {
-                values,
-                ends,
-                codes,
-            } => OutputColumn::Direct(Dictionary::runs(values, ends, codes)),
-            ColumnPlan::Dictionary { values, codes } => {
-                OutputColumn::Direct(Dictionary::literals(values, codes, mode != Mode::U32)?)
+    for (i, p) in decisions.iter().enumerate() {
+        let array = match p {
+            OutputColumn::Direct(dict) => {
+                let array = dict.array(&mut ctx)?;
+                ensure!(
+                    dictionary::fits_segment(&array, session, u64::from(u32::MAX))?,
+                    "dictionary segment too large"
+                );
+                array
             }
-            ColumnPlan::Arrow(reason) => OutputColumn::Arrow(reason),
-        };
-        let array = match &output {
-            OutputColumn::Direct(dict) => dict.array(&mut ctx)?,
             OutputColumn::Arrow(_) => decoded.next().context("missing Arrow column")?,
         };
-        decisions.push(output);
         ensure!(array.len() == rows, "column length mismatch");
         fields.push((schema.field(i).name().as_str(), array));
     }
