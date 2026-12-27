@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use arrow_array::{
     Array, RecordBatch,
     cast::AsArray,
-    types::{Int32Type, Int64Type, TimestampMicrosecondType},
+    types::{Decimal128Type, Int32Type, Int64Type, TimestampMicrosecondType},
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit, extension::Uuid};
 use transcolumn::pg_copy::{CHUNK_SIZE, read_binary_copy_batches};
@@ -143,6 +143,108 @@ fn append_row(input: &mut Vec<u8>, fields: &[&[u8]]) {
         input.extend((field.len() as i32).to_be_bytes());
         input.extend_from_slice(field);
     }
+}
+
+#[test]
+fn numeric_keeps_all_38_digits_with_partial_base_10000_groups() -> Result<()> {
+    let sample = include_bytes!("fixtures/pg_copy_numeric.bin");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("n", DataType::Int32, false),
+        Field::new("amount", DataType::Decimal128(38, 5), true),
+        Field::new("exact", DataType::Decimal128(38, 38), true),
+    ]));
+    let limit = 10i128.pow(38) - 1;
+    let amount = [
+        Some(0),
+        Some(-1_234_000),
+        Some(1),
+        Some(10i128.pow(13)),
+        None,
+        Some(limit),
+        Some(-limit),
+    ];
+    let exact = [
+        Some(0),
+        None,
+        Some(-1),
+        Some(limit),
+        Some(1234 * 10i128.pow(34)),
+        Some(-5 * 10i128.pow(37)),
+        Some(10i128.pow(29)),
+    ];
+    for size in [1, 3, 7] {
+        let mut start = 0;
+        let rows = read_binary_copy_batches(&sample[..], schema.clone(), size, |batch| {
+            assert_eq!(batch.schema(), schema);
+            let end = start + batch.num_rows();
+            for (i, expected) in [&amount, &exact].into_iter().enumerate() {
+                let values = batch.column(i + 1).as_primitive::<Decimal128Type>();
+                assert_eq!(values.iter().collect::<Vec<_>>(), expected[start..end]);
+            }
+            start = end;
+            Ok(())
+        })?;
+        assert_eq!((rows, start), (7, 7));
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_rescales_only_when_exact_and_checks_the_declared_precision() -> Result<()> {
+    let ty = DataType::Decimal128(4, 2);
+    // 12.34000, -99.99, 1, and zero with a large display scale.
+    let mut input = HEADER.to_vec();
+    for words in [
+        &[2u16, 0, 0, 5, 12, 3400][..],
+        &[2, 0, 0x4000, 2, 99, 9900],
+        &[1, 0, 0, 0, 1],
+        &[0, 0, 0, 16383],
+    ] {
+        let bytes = words
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect::<Vec<_>>();
+        append_row(&mut input, &[&bytes]);
+    }
+    input.extend((-1i16).to_be_bytes());
+    let schema = Schema::new(vec![Field::new("n", ty.clone(), false)]);
+    let count = read_binary_copy_batches(&input[..], Arc::new(schema), 4, |batch| {
+        let values = batch.column(0).as_primitive::<Decimal128Type>();
+        assert_eq!(values.values().as_ref(), &[1234, -9999, 100, 0]);
+        Ok(())
+    })?;
+    assert_eq!(count, 4);
+    for (words, reason) in [
+        (&[0u16, 0, 0xc000, 0][..], "NaN"),
+        (&[0, 0, 0xd000, 32], "Infinity"),
+        (&[0, 0, 0xf000, 32], "-Infinity"),
+        (&[1, 0, 0, 0, 100], "precision"),
+        (&[1, 32767, 0, 0, 9999], "precision"),
+        (&[2, 0, 0x4000, 3, 99, 9990], "scale"),
+        (&[1, 0xffff, 0, 4, 1], "scale"),
+        (&[2, 0, 0, 1, 1, 1111], "dscale"),
+        (&[1, 0, 0, 0, 10000], "digit"),
+        (&[0, 0, 1, 0], "sign"),
+        (&[0, 0, 0, 0x4000], "dscale"),
+        (&[1, 0, 0, 0], "length"),
+        (&[0, 0, 0, 0, 1], "length"),
+    ] {
+        let bytes = words
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect::<Vec<_>>();
+        let error = single_field(ty.clone(), Some(&bytes)).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("row 1, column 1") && message.contains(reason),
+            "{message}"
+        );
+    }
+    for len in [0, 7, 9, CHUNK_SIZE + 1] {
+        assert!(single_field(ty.clone(), Some(&vec![0; len])).is_err());
+    }
+    assert!(single_field(ty, None).is_err());
+    Ok(())
 }
 
 #[test]
@@ -341,6 +443,10 @@ fn validates_schema_and_batch_size_even_without_rows() -> Result<()> {
     for ty in [
         DataType::FixedSizeBinary(15),
         DataType::Float64,
+        DataType::Decimal128(0, 0),
+        DataType::Decimal128(39, 0),
+        DataType::Decimal128(4, 5),
+        DataType::Decimal128(4, -1),
         DataType::Timestamp(TimeUnit::Millisecond, None),
         DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
         DataType::Timestamp(TimeUnit::Microsecond, Some("America/New_York".into())),

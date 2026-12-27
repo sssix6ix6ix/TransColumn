@@ -3,8 +3,8 @@ use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{
     ArrayRef, RecordBatch, RecordBatchOptions, StringArray,
     builder::{
-        ArrayBuilder, BinaryBuilder, BooleanBuilder, FixedSizeBinaryBuilder, Int32Builder,
-        Int64Builder, TimestampMicrosecondBuilder,
+        ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal128Builder, FixedSizeBinaryBuilder,
+        Int32Builder, Int64Builder, TimestampMicrosecondBuilder,
     },
 };
 use arrow_schema::{DataType, Field, SchemaRef, TimeUnit, extension::Uuid};
@@ -17,9 +17,11 @@ use std::{
 ///
 /// Supply the COPY columns in wire order as Int32 (INTEGER), Int64 (BIGINT),
 /// Boolean (BOOLEAN), FixedSizeBinary(16) (UUID, optionally marked arrow.uuid),
-/// Utf8 (TEXT in UTF-8), Binary (BYTEA) or microsecond timestamps without a
+/// Utf8 (TEXT in UTF-8), Binary (BYTEA), Decimal128 (NUMERIC) or microsecond timestamps without a
 /// timezone (TIMESTAMP) or with UTC (TIMESTAMPTZ). Timestamps retain their
 /// precision. Infinities and values outside the PostgreSQL or Arrow range fail.
+/// NUMERIC requires precision 1..=38 and scale 0..=precision. NaN, infinities
+/// and values that would require rounding or exceed the precision are rejected.
 /// Each variable-width column must fit within i32::MAX bytes of values per batch.
 /// The schema, including nullability, is preserved. Legacy rows with OIDs are rejected.
 ///
@@ -130,9 +132,69 @@ fn timestamp_micros(bytes: &[u8]) -> Result<i64> {
     }
 }
 
+// PostgreSQL numeric_send writes a four-word header followed by big-endian
+// base-10000 digits. Return the exact integer coefficient at the target scale.
+fn numeric(bytes: &[u8], scale: i8, limit: i128) -> Result<i128> {
+    let (header, digits) = bytes
+        .split_first_chunk::<8>()
+        .context("short NUMERIC header")?;
+    let count = u16::from_be_bytes([header[0], header[1]]);
+    let weight = i16::from_be_bytes([header[2], header[3]]);
+    let sign = u16::from_be_bytes([header[4], header[5]]);
+    let dscale = u16::from_be_bytes([header[6], header[7]]);
+    ensure!(
+        digits.len() == 2 * usize::from(count),
+        "invalid NUMERIC length"
+    );
+    ensure!(dscale <= 0x3fff, "invalid NUMERIC dscale");
+    let negative = match sign {
+        0x0000 => false,
+        0x4000 => true,
+        0xc000 => bail!("Decimal128 cannot represent NUMERIC NaN"),
+        0xd000 => bail!("Decimal128 cannot represent NUMERIC Infinity"),
+        0xf000 => bail!("Decimal128 cannot represent NUMERIC -Infinity"),
+        _ => bail!("invalid NUMERIC sign"),
+    };
+
+    let mut value = 0i128;
+    for (index, &pair) in digits.as_chunks::<2>().0.iter().enumerate() {
+        let mut digit = u16::from_be_bytes(pair);
+        ensure!(digit < 10_000, "invalid NUMERIC digit");
+        if digit == 0 {
+            continue;
+        }
+        // Group i contributes digit * 10^(4 * (weight - i)). Remove padding
+        // before scaling so even a 38-digit value never needs a wider temporary.
+        let mut power = 4 * (i32::from(weight) - index as i32);
+        while digit.is_multiple_of(10) {
+            digit /= 10;
+            power += 1;
+        }
+        ensure!(
+            power >= -i32::from(dscale),
+            "NUMERIC digits exceed wire dscale"
+        );
+        let Ok(shift) = u32::try_from(power + i32::from(scale)) else {
+            bail!("NUMERIC would lose precision at scale {scale}");
+        };
+        value = 10i128
+            .checked_pow(shift)
+            .and_then(|factor| factor.checked_mul(i128::from(digit)))
+            .and_then(|part| value.checked_add(part))
+            .filter(|&n| n < limit)
+            .context("NUMERIC exceeds Decimal128 precision")?;
+    }
+    Ok(if negative { -value } else { value })
+}
+
 enum Column {
     Integer(Int32Builder),
     Bigint(Int64Builder),
+    Numeric {
+        builder: Decimal128Builder,
+        scale: i8,
+        limit: i128,
+    },
     Timestamp(TimestampMicrosecondBuilder),
     Boolean(BooleanBuilder),
     Uuid(FixedSizeBinaryBuilder),
@@ -149,6 +211,16 @@ impl Column {
         Ok(match field.data_type() {
             DataType::Int32 => Self::Integer(Int32Builder::with_capacity(0)),
             DataType::Int64 => Self::Bigint(Int64Builder::with_capacity(0)),
+            DataType::Decimal128(precision, scale) => {
+                ensure!(*scale >= 0, "negative NUMERIC scale is not supported");
+                let builder = Decimal128Builder::with_capacity(0)
+                    .with_precision_and_scale(*precision, *scale)?;
+                Self::Numeric {
+                    builder,
+                    scale: *scale,
+                    limit: 10i128.pow(u32::from(*precision)),
+                }
+            }
             DataType::Timestamp(TimeUnit::Microsecond, zone)
                 if matches!(zone.as_deref(), None | Some("UTC")) =>
             {
@@ -183,9 +255,23 @@ impl Column {
                     b.write_all(bytes)?;
                 }
             }
+            (
+                Self::Numeric {
+                    builder,
+                    scale,
+                    limit,
+                },
+                Some(bytes),
+            ) => {
+                // PostgreSQL strips leading and trailing zero groups. At most
+                // eleven groups can intersect a Decimal128's 38 digits.
+                ensure!(remaining == 0, "NUMERIC too large for Decimal128");
+                builder.append_value(numeric(bytes, *scale, *limit)?);
+            }
             _ if remaining != 0 => bail!("oversized fixed-width COPY field"),
             (Self::Integer(b), None) => b.append_null(),
             (Self::Bigint(b), None) => b.append_null(),
+            (Self::Numeric { builder, .. }, None) => builder.append_null(),
             (Self::Timestamp(b), None) => b.append_null(),
             (Self::Boolean(b), None) => b.append_null(),
             (Self::Uuid(b), None) => b.append_null(),
@@ -214,6 +300,7 @@ impl Column {
         Ok(match self {
             Self::Integer(b) => ArrayBuilder::finish(b),
             Self::Bigint(b) => ArrayBuilder::finish(b),
+            Self::Numeric { builder, .. } => ArrayBuilder::finish(builder),
             Self::Timestamp(b) => ArrayBuilder::finish(b),
             Self::Boolean(b) => ArrayBuilder::finish(b),
             Self::Uuid(b) => ArrayBuilder::finish(b),
