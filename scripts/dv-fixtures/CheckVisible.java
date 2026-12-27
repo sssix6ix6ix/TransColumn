@@ -18,14 +18,16 @@ import org.apache.spark.sql.delta.storage.dv.DeletionVectorStore;
 
 /** Compare the rows selected by Delta Spark and Iceberg from the Rust test outputs. */
 public class CheckVisible {
-  static PositionDeleteIndex read(File output, String uri) throws Exception {
+  static PositionDeleteIndex read(File output, String uri, int expectedCount) throws Exception {
     try (var reader = Puffin.read(Files.localInput(output)).build()) {
-      var blobs = reader.fileMetadata().blobs();
+      var all = reader.fileMetadata().blobs();
+      if (all.size() != expectedCount) throw new AssertionError("Unexpected DV count");
+      var blobs = all.stream()
+          .filter(b -> uri.equals(b.properties().get("referenced-data-file"))).toList();
       if (blobs.size() != 1) throw new AssertionError("Expected a single DV");
       var blob = blobs.get(0);
-      if (!blob.type().equals("deletion-vector-v1")
-          || !uri.equals(blob.properties().get("referenced-data-file"))) {
-        throw new AssertionError("Incorrect binding for " + uri);
+      if (!blob.type().equals("deletion-vector-v1")) {
+        throw new AssertionError("Incorrect blob type for " + uri);
       }
       var file = FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
           .ofPositionDeletes().withPath(output.toURI().toString()).withFormat(FileFormat.PUFFIN)
@@ -39,6 +41,15 @@ public class CheckVisible {
     }
   }
 
+  static List<Long> visibleRows(List<Long> rows, PositionDeleteIndex iceberg) throws Exception {
+    var actual = new ArrayList<Long>();
+    try (var visible = Deletes.filterDeleted(
+        CloseableIterable.withNoopClose(rows), iceberg::isDeleted, new DeleteCounter())) {
+      visible.forEach(actual::add);
+    }
+    return actual;
+  }
+
   public static void main(String[] args) throws Exception {
     var descriptors = new ObjectMapper().readTree(new File(args[0], "delta.json"));
     var sidecar = new File(args[0], Generate.FILE);
@@ -50,7 +61,7 @@ public class CheckVisible {
         var payload = DeletionVectorStore.readRangeFromStream(in, desc.get("sizeInBytes").asInt());
         delta = RoaringBitmapArray.readFrom(payload);
       }
-      var iceberg = read(new File(args[1], i + ".puffin"), "file:///table/" + i + ".parquet");
+      var iceberg = read(new File(args[1], i + ".puffin"), "file:///table/" + i + ".parquet", 1);
       var deleted = LongStream.builder();
       iceberg.forEach(deleted::add);
       if (!Arrays.equals(delta.toArray(), deleted.build().toArray())) {
@@ -65,11 +76,7 @@ public class CheckVisible {
         LongStream.range(4294967293L, 4294967305L).forEach(rows::add);
       }
       var expected = rows.stream().filter(pos -> !delta.contains(pos)).toList();
-      var actual = new ArrayList<Long>();
-      try (var visible = Deletes.filterDeleted(
-          CloseableIterable.withNoopClose(rows), iceberg::isDeleted, new DeleteCounter())) {
-        visible.forEach(actual::add);
-      }
+      var actual = visibleRows(rows, iceberg);
       if (!actual.equals(expected)) throw new AssertionError("Different visible rows for " + i);
       System.out.println(i + ".puffin: " + actual.size() + " visible rows OK");
     }

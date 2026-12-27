@@ -1,6 +1,5 @@
-use super::{DataFile, ROW_POSITION_ID, check_binding, frame_payload, portable};
-use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use super::{DataFile, check_binding, frame_payload, portable, puffin};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::ops::Range;
 use uuid::Uuid;
@@ -74,7 +73,7 @@ pub fn to_delta(
     );
     check_binding(source.data_file, target.data_file, source_ranges)?;
 
-    let frame = select_frame(source)?;
+    let frame = puffin::select_frame(source)?;
     let payload = frame_payload(frame)?;
     portable::validate(payload, source.cardinality, source.data_file.rows)?;
 
@@ -122,96 +121,4 @@ fn check_protocol(target: DeltaTarget<'_>) -> Result<()> {
         "cannot replace an existing Delta DV"
     );
     Ok(())
-}
-
-#[derive(Deserialize)]
-struct Footer {
-    blobs: Vec<Blob>,
-}
-
-// Fail closed on compression-codec and other extensions outside this subset.
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct Blob {
-    r#type: String,
-    fields: Vec<i32>,
-    snapshot_id: i64,
-    sequence_number: i64,
-    offset: u64,
-    length: u64,
-    properties: Properties,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct Properties {
-    referenced_data_file: String,
-    cardinality: String,
-}
-
-fn read_footer(file: &[u8]) -> Result<(&[u8], Footer)> {
-    ensure!(
-        file.len() >= 20 && file.starts_with(b"PFA1") && file.ends_with(b"PFA1"),
-        "expected Puffin PFA1"
-    );
-    let (prefix, tail) = file.split_at(file.len() - 12);
-    ensure!(
-        tail[4..8] == [0; 4],
-        "unsupported Puffin footer flags or compression"
-    );
-    let size = usize::try_from(i32::from_le_bytes(tail[..4].try_into()?))
-        .context("invalid Puffin footer length")?;
-    let start = prefix
-        .len()
-        .checked_sub(size)
-        .context("truncated Puffin footer")?;
-    ensure!(
-        start >= 8 && &prefix[start - 4..start] == b"PFA1",
-        "missing Puffin footer magic"
-    );
-    Ok((
-        &file[..start - 4],
-        serde_json::from_slice(&prefix[start..])?,
-    ))
-}
-
-// Match both the manifest location and the file URI. Require tightly packed
-// records so another blob cannot overlap the selected DV or point into the footer.
-fn select_frame(source: PuffinVector<'_>) -> Result<&[u8]> {
-    let (prefix, footer) = read_footer(source.file)?;
-    let mut next = 4;
-    let mut selected = None;
-    for blob in footer.blobs {
-        ensure!(
-            blob.r#type == "deletion-vector-v1" && blob.fields == [ROW_POSITION_ID],
-            "expected a row-position deletion-vector-v1"
-        );
-        ensure!(
-            blob.snapshot_id == -1 && blob.sequence_number == -1,
-            "expected inherited snapshot and sequence numbers"
-        );
-        ensure!(
-            blob.offset == next && (20..=i32::MAX as u64).contains(&blob.length),
-            "invalid Puffin DV offset or length"
-        );
-        next = blob
-            .offset
-            .checked_add(blob.length)
-            .context("Puffin range overflow")?;
-        ensure!(next <= prefix.len() as u64, "DV enters Puffin footer");
-        if blob.properties.referenced_data_file == source.data_file.uri {
-            ensure!(selected.is_none(), "multiple DVs for the same data file");
-            ensure!(
-                (blob.offset, blob.length) == (source.offset, source.length),
-                "DV location differs from manifest"
-            );
-            ensure!(
-                blob.properties.cardinality == source.cardinality.to_string(),
-                "DV cardinality differs from manifest"
-            );
-            selected = Some(&prefix[blob.offset as usize..next as usize]);
-        }
-    }
-    ensure!(next == prefix.len() as u64, "unaccounted Puffin bytes");
-    selected.context("missing DV for the referenced data file")
 }

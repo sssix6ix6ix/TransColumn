@@ -5,6 +5,9 @@ use roaring::RoaringTreemap;
 use serde_json::{Value, json};
 
 #[cfg(feature = "dv")]
+#[path = "dv/positions.rs"]
+mod position_deletes;
+#[cfg(feature = "dv")]
 #[path = "dv/reverse.rs"]
 mod reverse;
 #[cfg(feature = "dv")]
