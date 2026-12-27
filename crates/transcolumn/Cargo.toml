@@ -64,6 +64,8 @@ roaring = { optional = true, version = "0.11.5" }
 [features]
 # Build typed Arrow batches from PostgreSQL COPY, including the canonical UUID extension.
 pg-copy-arrow = ["dep:arrow-array", "dep:arrow-schema", "arrow-schema/canonical_extension_types"]
+# Use the same Parquet writer, UUID mapping and staged publication as the IPC conversions.
+pg-copy-parquet = ["pg-copy-arrow", "ipc"]
 # Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
 ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema"]
 orc = ["ipc", "dep:arrow-buffer", "dep:prost"]

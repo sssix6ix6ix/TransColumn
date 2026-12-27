@@ -27,6 +27,16 @@ pub fn read_binary_copy_batches(
     input: impl Read,
     schema: SchemaRef,
     batch_size: usize,
+    emit: impl FnMut(RecordBatch) -> Result<()>,
+) -> Result<u64> {
+    read_batches(input, schema, batch_size, usize::MAX, emit)
+}
+
+pub(super) fn read_batches(
+    input: impl Read,
+    schema: SchemaRef,
+    batch_size: usize,
+    target_bytes: usize,
     mut emit: impl FnMut(RecordBatch) -> Result<()>,
 ) -> Result<u64> {
     ensure!(batch_size > 0, "COPY batch size must be positive");
@@ -36,6 +46,7 @@ pub fn read_binary_copy_batches(
         .map(|field| Column::new(field).with_context(|| format!("COPY column {}", field.name())))
         .collect::<Result<Vec<_>>>()?;
     let mut rows = 0;
+    let mut bytes = 0usize;
     let total = read_binary_copy(input, schema.fields(), |event| {
         match event {
             CopyEvent::Field {
@@ -49,13 +60,19 @@ pub fn read_binary_copy_batches(
                     "NULL in non-nullable column"
                 );
                 columns[index].append(data, remaining)?;
+                // Account for payload chunks and one length word per field, including NULL.
+                bytes = bytes.saturating_add(data.map_or(0, <[u8]>::len));
+                if remaining == 0 {
+                    bytes = bytes.saturating_add(4);
+                }
             }
             CopyEvent::RowEnd { oid } => {
                 ensure!(oid.is_none(), "COPY batches do not support legacy OIDs");
                 rows += 1;
-                if rows == batch_size {
+                if rows == batch_size || bytes >= target_bytes {
                     emit(finish_batch(&schema, &mut columns, rows)?)?;
                     rows = 0;
+                    bytes = 0;
                 }
             }
         }

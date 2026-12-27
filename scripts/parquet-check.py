@@ -39,6 +39,35 @@ def groups(path):
     return [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
 
 
+def check_pg_copy(root):
+    fixtures = Path(__file__).resolve().parents[1] / "crates/transcolumn/tests/fixtures"
+    out = root / "copy.parquet"
+    subprocess.run([CLI, "pg-copy-to-parquet", fixtures / "pg_copy.bin", out,
+                    "--schema", "id:INTEGER,city:TEXT,data:BYTEA", "--batch-size", "2"],
+                   check=True)
+    check(out, pa.table({
+        "id": pa.array([42, -7, None], type=pa.int32()),
+        "city": ["Привет", "", None],
+        "data": [b"\x00\xff", None, b""],
+    }))
+
+    out = root / "copy-fixed.parquet"
+    with (fixtures / "pg_copy_fixed.bin").open("rb") as source:
+        subprocess.run([CLI, "pg-copy-to-parquet", "-", out, "--batch-size", "3",
+                        "--schema", "n:INTEGER,big:BIGINT,flag:BOOLEAN,id:UUID"],
+                       stdin=source, check=True)
+    # Match the PostgreSQL values in pg_copy_fixed.sql, including UUID byte order.
+    check(out, pa.table({
+        "n": pa.array([-(2**31), 2**31 - 1, -2, None, -4, -5, -6, -7, -8, -9], type=pa.int32()),
+        "big": [2**63 - 1, -(2**63)] + [None if i == 4 else 2**32 + i for i in range(2, 10)],
+        "flag": [None if i in (2, 9) else i % 2 == 0 for i in range(10)],
+        "id": pa.array([bytes.fromhex("00112233445566778899aabbccddeeff")] +
+                       [None if i == 5 else i.to_bytes(16, "big") for i in range(1, 10)],
+                       type=pa.uuid()),
+    }))
+    print("PostgreSQL Binary COPY OK", "6 types, file and stdin")
+
+
 def check_ipc(root):
     schema = pa.schema([
         pa.field("id", pa.uint64(), nullable=False),
@@ -711,6 +740,7 @@ if __name__ == "__main__":
         check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
         check_codecs(Path(tmp))
+        check_pg_copy(Path(tmp))
         check_ipc(Path(tmp))
         check_utf8(Path(tmp))
         check_orc(Path(tmp))
