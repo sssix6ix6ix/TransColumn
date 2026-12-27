@@ -10,7 +10,9 @@ name = "transcolumn"
 path = "src/main.rs"
 
 [dependencies]
-transcolumn = { path = "../transcolumn", features = ["ipc", "orc", "vortex"] }
+transcolumn = { path = "../transcolumn", features = ["ipc", "orc", "vortex", "pg-copy-parquet"] }
+# Translate --schema column declarations into Arrow fields, including canonical UUIDs.
+arrow-schema = { version = "60.3", features = ["canonical_extension_types"] }
 # Parse subcommands, paths and typed options.
 clap = { version = "4", features = ["derive"] }
 

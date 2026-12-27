@@ -1,6 +1,6 @@
 # TransColumn
 
-Библиотека и CLI на Rust для преобразования физических представлений колоночных данных. Помимо операций с Parquet из версии 0.1 доступны преобразования между Parquet и файлами Arrow IPC и перенос данных ORC и Vortex в Parquet.
+Библиотека и CLI на Rust для преобразования физических представлений колоночных данных. Помимо операций с Parquet из версии 0.1 доступны преобразования между Parquet и файлами Arrow IPC и перенос данных PostgreSQL Binary COPY, ORC и Vortex в Parquet.
 
 ## Матрица преобразований
 
@@ -10,6 +10,7 @@
 |---|---|---|---|
 | **Parquet** | `convert`, `merge`, `compact` | `parquet-to-ipc` | [Эксперимент `run_end` в PR #2](https://github.com/sssix6ix6ix/TransColumn/pull/2) |
 | **Arrow IPC** | `ipc-to-parquet` | — | — |
+| **PostgreSQL Binary COPY** | [`pg-copy-to-parquet`](#postgresql-binary-copy--parquet) | — | — |
 | **ORC Direct и Dictionary** | `orc-to-parquet` | — | — |
 | **Vortex** | `convert` через Arrow в v0.2 | — | — |
 
@@ -85,6 +86,28 @@ CLI включает возможность `ipc` библиотеки с фун
 Для `Utf8` команда `ipc-to-parquet` вычисляет длины строк по соседним смещениям и пишет страницы `DELTA_LENGTH_BYTE_ARRAY`. Длины и уровни определения кодируются отдельно. Для самих строк писатель использует срез исходного буфера Arrow без сборки второй копии всех строк. Пустая строка даёт длину 0, а NULL пропускается в потоке длин. Если хотя бы один NULL занимает ненулевой диапазон байтов, для этой колонки в текущей группе используется обычный писатель Arrow. Остальные колонки обрабатываются независимо. Для `LargeUtf8` всегда используется обычный писатель.
 
 Поддерживаются плоские схемы с уникальными именами колонок, целые и вещественные числа, Boolean, Utf8 и LargeUtf8, Binary и LargeBinary, FixedSizeBinary, Date32, Timestamp с точностью от миллисекунд до наносекунд и Decimal128 с неотрицательным масштабом. Вложенные и расширенные типы, словарные массивы IPC и Parquet с INT96 не поддерживаются. Словарная кодировка страниц Parquet декодируется. Проверка входного Parquet отклоняет виртуальный RangeIndex pandas.
+
+### PostgreSQL Binary COPY → Parquet
+
+Команда `pg-copy-to-parquet` читает одну выгрузку из файла или стандартного ввода (`-`). Оба примера используют схему из трёх колонок в порядке выгрузки.
+
+```bash
+./target/release/transcolumn pg-copy-to-parquet \
+  crates/transcolumn/tests/fixtures/pg_copy.bin cities.parquet \
+  --schema 'id:INTEGER,city:TEXT,payload:BYTEA' --batch-size 8192
+
+set -o pipefail
+psql -Xq -v ON_ERROR_STOP=1 \
+  -c "COPY (SELECT 42, 'Привет'::text, decode('00ff','hex')) TO STDOUT (FORMAT BINARY, ENCODING 'UTF8')" \
+  | ./target/release/transcolumn pg-copy-to-parquet - example.parquet \
+      --schema 'id:INTEGER,city:TEXT,payload:BYTEA'
+```
+
+В `--schema` перечислите пары `имя:тип` через запятую. Имена должны быть непустыми и уникальными, без запятых и двоеточий. Все колонки CLI допускают `NULL`. Типы из таблицы ниже можно указывать в любом регистре. Binary COPY не содержит описания типов, поэтому сверьте схему с запросом. Например, байты `TEXT` могут быть корректным значением `BYTEA`.
+
+`--batch-size` задаёт положительный предел строк в пакете Arrow, по умолчанию 8192. При достижении 8 МиБ данных полей с учётом длин пакет завершается после текущей строки. Одна строка может быть больше этого порога. Писатель Parquet собирает группы отдельно, до 65 536 строк с ориентиром 64 МиБ. Пиковая память также зависит от ширины строк и метаданных групп. Для `TEXT` и `BYTEA` статистика отключена, чтобы длинные значения не оставались в памяти до закрытия файла.
+
+В Rust возможность `pg-copy-parquet` открывает `transcolumn::pg_copy::copy_to_parquet(input, output, schema, batch_size)`. Функция принимает источник `Read` и схему `arrow_schema::SchemaRef`. Она пишет во временный файл рядом с назначением и публикует его без замены после проверки конца потока, закрытия писателя и сверки числа строк. Пустая выгрузка сохраняет схему. При ошибке записи или обрыве последней строки временный файл удаляется.
 
 ### Чтение PostgreSQL Binary COPY
 

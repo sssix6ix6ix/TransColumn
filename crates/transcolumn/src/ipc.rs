@@ -34,6 +34,8 @@ pub(crate) fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>)
         tempfile::NamedTempFile::new_in(output.parent().context("missing output name")?)?;
     write(file.as_file_mut())?;
     file.persist_noclobber(output)
+        // PersistError owns the temporary file. Drop it before returning the I/O error.
+        .map_err(|error| error.error)
         .with_context(|| format!("publishing {}", output.display()))?;
     Ok(())
 }

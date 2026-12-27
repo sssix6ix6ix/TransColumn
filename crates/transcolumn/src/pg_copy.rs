@@ -9,6 +9,11 @@ mod batches;
 #[cfg(feature = "pg-copy-arrow")]
 pub use batches::read_binary_copy_batches;
 
+#[cfg(feature = "pg-copy-parquet")]
+mod writer;
+#[cfg(feature = "pg-copy-parquet")]
+pub use writer::copy_to_parquet;
+
 /// Maximum input request and field chunk size, in bytes.
 pub const CHUNK_SIZE: usize = 8192;
 const SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";

@@ -1,9 +1,10 @@
+use arrow_schema::{DataType, Field, Schema, extension::Uuid};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use std::{path::PathBuf, process::ExitCode};
+use std::{fs::File, io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 use transcolumn::Compression;
 
 #[derive(Parser)]
-#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, ORC and Vortex files")]
+#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, PostgreSQL COPY, ORC and Vortex data")]
 struct Cli {
     /// Report operation time in seconds, excluding startup and argument parsing.
     #[arg(long, global = true)]
@@ -25,6 +26,18 @@ enum Command {
     IpcToParquet { input: PathBuf, output: PathBuf },
     /// Convert flat ORC Direct and Dictionary string columns to Parquet.
     OrcToParquet { input: PathBuf, output: PathBuf },
+    /// Stream PostgreSQL binary COPY into a new Parquet file.
+    PgCopyToParquet {
+        /// Binary COPY file, or - to read standard input.
+        input: PathBuf,
+        output: PathBuf,
+        /// Columns in COPY order. Types: INTEGER, BIGINT, BOOLEAN, UUID, TEXT (UTF-8), BYTEA.
+        #[arg(long, required = true, value_delimiter = ',', value_parser = parse_copy_field, value_name = "NAME:TYPE,...")]
+        schema: Vec<Field>,
+        /// Maximum rows per Arrow batch.
+        #[arg(long, default_value = "8192")]
+        batch_size: NonZeroUsize,
+    },
     /// Decode flat Parquet row groups into an Arrow IPC file.
     ParquetToIpc { input: PathBuf, output: PathBuf },
     /// Copy row groups into one file in argument order.
@@ -71,6 +84,30 @@ impl From<Codec> for Compression {
     }
 }
 
+fn parse_copy_field(value: &str) -> Result<Field, String> {
+    let (name, ty) = value
+        .split_once(':')
+        .ok_or_else(|| format!("expected NAME:TYPE, got {value}"))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("empty COPY column name".into());
+    }
+    let data_type = match ty.trim().to_ascii_uppercase().as_str() {
+        "INTEGER" => DataType::Int32,
+        "BIGINT" => DataType::Int64,
+        "BOOLEAN" => DataType::Boolean,
+        "UUID" => {
+            return Ok(
+                Field::new(name, DataType::FixedSizeBinary(16), true).with_extension_type(Uuid)
+            );
+        }
+        "TEXT" => DataType::Utf8,
+        "BYTEA" => DataType::Binary,
+        _ => return Err(format!("unsupported COPY type {ty} for {name}")),
+    };
+    Ok(Field::new(name, data_type, true))
+}
+
 fn parse_size(value: &str) -> Result<u64, String> {
     let (digits, unit) = value.split_at(
         value
@@ -114,6 +151,26 @@ fn main() -> ExitCode {
             compression,
         } => transcolumn::convert(input, output, compression.into()),
         Command::IpcToParquet { input, output } => transcolumn::ipc_to_parquet(input, output),
+        Command::PgCopyToParquet {
+            input,
+            output,
+            schema,
+            batch_size,
+        } => {
+            let schema = Schema::new(schema).into();
+            if input.as_os_str() == "-" {
+                transcolumn::pg_copy::copy_to_parquet(
+                    io::stdin().lock(),
+                    output,
+                    schema,
+                    batch_size.get(),
+                )
+            } else {
+                File::open(input).map_err(Into::into).and_then(|file| {
+                    transcolumn::pg_copy::copy_to_parquet(file, output, schema, batch_size.get())
+                })
+            }
+        }
         Command::OrcToParquet { input, output } => {
             transcolumn::orc_to_parquet(input, output).map(|stats| {
                 if cli.timing {
