@@ -105,6 +105,115 @@ fn single_field(data_type: DataType, data: Option<&[u8]>) -> Result<u64> {
 }
 
 #[test]
+fn postgres_text_and_bytea_preserve_empty_values_nulls_and_raw_bytes() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("n", DataType::Int32, true),
+        Field::new("text", DataType::Utf8, true),
+        Field::new("bytes", DataType::Binary, true),
+    ]));
+    let sample = include_bytes!("fixtures/pg_copy.bin");
+    let expected_ints = [Some(42), Some(-7), None];
+    let expected_text = [Some("Привет"), Some(""), None];
+    let expected_bytes: [Option<&[u8]>; 3] = [Some(&[0, 255]), None, Some(&[])];
+    for size in [1, 2, 3, 4] {
+        let mut start = 0;
+        let rows = read_binary_copy_batches(&sample[..], schema.clone(), size, |batch| {
+            assert_eq!(batch.schema(), schema);
+            assert_eq!(batch.num_rows(), size.min(3 - start));
+            let end = start + batch.num_rows();
+            let ints = batch.column(0).as_primitive::<Int32Type>();
+            let text = batch.column(1).as_string::<i32>();
+            let bytes = batch.column(2).as_binary::<i32>();
+            assert_eq!(ints.iter().collect::<Vec<_>>(), expected_ints[start..end]);
+            assert_eq!(text.iter().collect::<Vec<_>>(), expected_text[start..end]);
+            assert_eq!(bytes.iter().collect::<Vec<_>>(), expected_bytes[start..end]);
+            assert_eq!(text.value_offsets()[0], 0);
+            assert_eq!(bytes.value_offsets()[0], 0);
+            start = end;
+            Ok(())
+        })?;
+        assert_eq!((rows, start), (3, 3));
+    }
+    Ok(())
+}
+
+fn append_row(input: &mut Vec<u8>, fields: &[&[u8]]) {
+    input.extend((fields.len() as i16).to_be_bytes());
+    for field in fields {
+        input.extend((field.len() as i32).to_be_bytes());
+        input.extend_from_slice(field);
+    }
+}
+
+#[test]
+fn chunks_share_one_offset_per_value_and_batches_own_their_buffers() -> Result<()> {
+    let text = format!("{}язык", "x".repeat(CHUNK_SIZE - 1));
+    let bytes = [0, 255].repeat(CHUNK_SIZE);
+    let mut input = HEADER.to_vec();
+    append_row(&mut input, &[b"a", b""]);
+    append_row(&mut input, &[text.as_bytes(), &bytes]);
+    append_row(&mut input, &[b"", &[0]]);
+    input.extend((-1i16).to_be_bytes());
+    let schema = Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new("bytes", DataType::Binary, false),
+    ]);
+    let mut batches = Vec::new();
+    read_binary_copy_batches(&input[..], Arc::new(schema), 2, |batch| {
+        batches.push(batch);
+        Ok(())
+    })?;
+    assert_eq!(batches.len(), 2);
+    let strings = batches[0].column(0).as_string::<i32>();
+    let binary = batches[0].column(1).as_binary::<i32>();
+    assert_eq!(strings.value_offsets(), &[0, 1, 1 + text.len() as i32]);
+    assert_eq!(strings.value(1), text);
+    assert_eq!(binary.value_offsets(), &[0, 0, bytes.len() as i32]);
+    assert_eq!(binary.value(1), bytes);
+    assert_eq!(
+        batches[1].column(0).as_string::<i32>().value_offsets(),
+        &[0, 0]
+    );
+    assert_eq!(batches[1].column(1).as_binary::<i32>().value_data(), &[0]);
+    Ok(())
+}
+
+#[test]
+fn invalid_utf8_cannot_cross_rows_or_reach_the_consumer() {
+    // Together these bytes form one valid character, but each row is invalid.
+    let mut input = HEADER.to_vec();
+    for value in [b"ok".as_slice(), b"", &[0xd1], &[0x8f]] {
+        append_row(&mut input, &[value]);
+    }
+    input.extend((-1i16).to_be_bytes());
+    let schema = Schema::new(vec![Field::new("txt", DataType::Utf8, true)]);
+    let mut rows = 0;
+    let err = read_binary_copy_batches(&input[..], Arc::new(schema), 2, |batch| {
+        rows += batch.num_rows();
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(rows, 2);
+    assert!(format!("{err:#}").contains("UTF-8"), "{err:#}");
+    assert!(single_field(DataType::Utf8, Some(&[0xff])).is_err());
+}
+
+#[test]
+fn rejects_offset_overflow_on_first_chunk_without_allocating_declared_length() {
+    let mut input = HEADER.to_vec();
+    append_row(&mut input, &[b"x"]);
+    input.extend(1i16.to_be_bytes());
+    input.extend(i32::MAX.to_be_bytes());
+    input.extend([0; CHUNK_SIZE]);
+    for ty in [DataType::Utf8, DataType::Binary] {
+        let schema = Schema::new(vec![Field::new("col", ty, false)]);
+        let err =
+            read_binary_copy_batches(&input[..], Arc::new(schema), 2, |_| panic!()).unwrap_err();
+        assert!(format!("{err:#}").contains("offset"), "{err:#}");
+    }
+}
+
+#[test]
 fn rejects_wrong_lengths_invalid_booleans_and_unexpected_nulls() {
     for (ty, width) in [
         (DataType::Int32, 4),
@@ -120,6 +229,9 @@ fn rejects_wrong_lengths_invalid_booleans_and_unexpected_nulls() {
     }
     for value in [2, 127, 255] {
         assert!(single_field(DataType::Boolean, Some(&[value])).is_err());
+    }
+    for ty in [DataType::Utf8, DataType::Binary] {
+        assert!(single_field(ty, None).is_err());
     }
 }
 
