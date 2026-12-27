@@ -8,6 +8,12 @@ mod ipc;
 #[cfg(feature = "ipc")]
 pub use ipc::{ipc_to_parquet, parquet_to_ipc};
 
+#[cfg(feature = "orc")]
+mod orc;
+
+#[cfg(feature = "orc")]
+pub use orc::{OrcStats, orc_to_parquet};
+
 #[cfg(feature = "vortex")]
 pub mod parquet_to_vortex;
 

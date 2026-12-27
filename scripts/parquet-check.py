@@ -12,6 +12,7 @@ import time
 
 import duckdb
 import pyarrow as pa
+import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
 from parquet_fixtures import set_cpp_writer
@@ -102,6 +103,85 @@ def check_utf8(root):
     if stats.null_count != rows - 4 or stats.min != "" or stats.max != "東京":
         raise ValueError("incorrect UTF-8 statistics")
     print("UTF-8 delta lengths OK", flush=True)
+
+
+def orc_sample(source, output):
+    result = subprocess.run([CLI, "--timing", "orc-to-parquet", source, output],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+    stats = dict(pair.split("=") for pair in result.stderr.strip().split())
+    return float(result.stdout), int(stats["reused_bytes"]), float(stats["length_seconds"])
+
+
+def check_orc(root):
+    root = root / "orc"
+    root.mkdir()
+    text = ["x" * 65535, "東京", "", None, "🙂", "z\x00a"] + [
+        None if i % 13 == 0 else "д" * (i % 17) for i in range(40001)]
+    table = pa.table({"text": text, "empty": [""] * len(text),
+                      "missing": pa.nulls(len(text), type=pa.string())})
+    for version, codec in [("0.11", "uncompressed"), ("0.12", "uncompressed"),
+                           ("0.12", "snappy"), ("0.12", "zstd"), ("0.12", "lz4")]:
+        source = root / f"{version}-{codec}.orc"
+        result = source.with_suffix(".parquet")
+        orc.write_table(table, source, file_version=version, compression=codec,
+                        stripe_size=131072, dictionary_key_size_threshold=0)
+        stripes = orc.ORCFile(source).nstripes
+        _, reused, _ = orc_sample(source, result)
+        check(result, table)
+        meta = pq.read_metadata(result)
+        if meta.num_row_groups != stripes or (codec == "uncompressed" and stripes < 2):
+            raise ValueError("unexpected ORC stripe partition")
+        for i in range(stripes):
+            for j in range(table.num_columns):
+                if "DELTA_LENGTH_BYTE_ARRAY" not in meta.row_group(i).column(j).encodings:
+                    raise ValueError("expected ORC Direct to use delta lengths")
+        expected = table.column(0).chunk(0).buffers()[2].size if codec == "uncompressed" else 0
+        if reused != expected:
+            raise ValueError("incorrect DATA reuse count")
+        print("ORC Direct OK", version, codec, stripes, "stripes", reused, "bytes")
+
+    empty = table.slice(0, 0)
+    source, result = root / "empty.orc", root / "empty.parquet"
+    orc.write_table(empty, source)
+    orc_sample(source, result)
+    check(result, empty)
+    # A dictionary DATA stream contains indexes, never UTF-8 payload bytes.
+    source, result = root / "dict.orc", root / "dict.parquet"
+    orc.write_table(pa.table({"s": ["repeat"] * 1024}), source, dictionary_key_size_threshold=1)
+    rejected = subprocess.run([CLI, "orc-to-parquet", source, result], capture_output=True)
+    if not rejected.returncode or b"expected ORC DIRECT" not in rejected.stderr or result.exists():
+        raise ValueError("ORC dictionary was not rejected safely")
+
+
+def benchmark_orc(root, runs, rows):
+    table = pa.table({"s": [None if i % 13 == 0 else "" if i % 17 == 0
+                            else f"Место {i} 東京" for i in range(rows)]},
+                     schema=pa.schema([("s", pa.string())]))
+    source, output = root / "bench.orc", root / "bench.parquet"
+    orc.write_table(table, source, dictionary_key_size_threshold=0, compression="uncompressed")
+    results = {"transcolumn": [], "pyarrow": []}
+    for i in range(runs + 1):
+        for tool in (list(results) if i % 2 == 0 else list(reversed(results))):
+            if tool == "transcolumn":
+                seconds, reused, lengths = orc_sample(source, output)
+                sample = dict(conversion_seconds=seconds, reused_bytes=reused, length_seconds=lengths)
+            else:
+                start = time.perf_counter()
+                reader = orc.ORCFile(source)
+                with pq.ParquetWriter(output, reader.schema, compression="NONE", use_dictionary=False,
+                                      column_encoding="DELTA_LENGTH_BYTE_ARRAY", write_page_index=True) as writer:
+                    for stripe in range(reader.nstripes):
+                        batch = reader.read_stripe(stripe)
+                        writer.write_batch(batch, row_group_size=batch.num_rows)
+                sample = dict(conversion_seconds=time.perf_counter() - start)
+            check(output, table)
+            sample["output_bytes"] = output.stat().st_size
+            output.unlink()
+            if i:
+                results[tool].append(sample)
+    report(results, rows=rows, input_bytes=source.stat().st_size, format="ORC Direct")
 
 
 def interoperability(root):
@@ -368,13 +448,14 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--runs", type=int, default=0)
     mode.add_argument("--group-runs", type=int, default=0, help="benchmark whole row groups")
-    parser.add_argument("--rows", type=int, help="convert benchmark rows (default 1000000)")
+    mode.add_argument("--orc-runs", type=int, default=0, help="compare ORC Direct with Arrow rewrite")
+    parser.add_argument("--rows", type=int, help="convert or ORC benchmark rows (default 1000000)")
     args = parser.parse_args()
     if args.group_runs and args.rows is not None:
         parser.error("--group-runs uses a fixed row count")
     if args.rows is None:
         args.rows = 1_000_000
-    if args.rows < 1 or min(args.runs, args.group_runs) < 0:
+    if args.rows < 1 or min(args.runs, args.group_runs, args.orc_runs) < 0:
         parser.error("expected positive rows and nonnegative runs")
     print(platform.platform(), platform.python_version(), duckdb.__version__, pa.__version__)
     with tempfile.TemporaryDirectory() as tmp:
@@ -385,6 +466,9 @@ if __name__ == "__main__":
         interoperability(Path(tmp))
         check_ipc(Path(tmp))
         check_utf8(Path(tmp))
+        check_orc(Path(tmp))
+        if args.orc_runs:
+            benchmark_orc(Path(tmp), args.orc_runs, args.rows)
         if args.group_runs:
             check_rewrite_failure(Path(tmp))
             for size in (8192, 131072):

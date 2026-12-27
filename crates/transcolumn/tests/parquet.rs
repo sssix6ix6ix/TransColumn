@@ -92,6 +92,69 @@ fn pages(path: &Path) -> Result<Vec<EncodedPage>> {
 }
 
 #[test]
+#[cfg(feature = "orc")]
+fn orc_direct_preserves_data_across_runs_and_pages() -> Result<()> {
+    // PyArrow 27, orc.write_table(pa.table({"s": ["é"]*511 + ["", None, "中"]
+    // + [""]*19486 + ["", None, "東京"]}), path, dictionary_key_size_threshold=0)
+    let source = include_bytes!("fixtures/direct.orc");
+    let expected = format!("{}中東京", "é".repeat(511));
+    let data = source
+        .windows(expected.len())
+        .find(|s| *s == expected.as_bytes())
+        .unwrap();
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.orc");
+    let output = dir.path().join("output.parquet");
+    fs::write(&input, source)?;
+    let stats = transcolumn::orc_to_parquet(&input, &output)?;
+    assert_eq!(stats.reused_bytes, data.len() as u64);
+    let encoded = pages(&output)?;
+    assert_eq!(encoded.len(), 2);
+    for (EncodedPage(kind, encoding, count, page), (rows, payload)) in encoded
+        .iter()
+        .zip([(20_000, &data[..1025]), (3, &data[1025..])])
+    {
+        assert_eq!(*kind, PageType::DATA_PAGE);
+        assert_eq!(*encoding, Encoding::DELTA_LENGTH_BYTE_ARRAY);
+        assert_eq!(*count, rows);
+        assert!(page.ends_with(payload));
+    }
+    let values = rows(&output)?;
+    assert_eq!(values[511].get_string(0)?, "");
+    assert!(values[512].is_null(0)?);
+    assert_eq!(values[513].get_string(0)?, "中");
+    assert_eq!(values[20000].get_string(0)?, "");
+    assert!(values[20001].is_null(0)?);
+    assert_eq!(values[20002].get_string(0)?, "東京");
+    let original = fs::read(&output)?;
+    assert!(transcolumn::orc_to_parquet(&input, &output).is_err());
+    assert_eq!(fs::read(&output)?, original);
+    assert_eq!(fs::read(&input)?, source);
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "orc")]
+fn invalid_orc_does_not_publish_a_partial_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.orc");
+    let output = dir.path().join("output.parquet");
+    let mut source = include_bytes!("fixtures/direct.orc").to_vec();
+    let start = source
+        .windows(16)
+        .position(|w| w == "é".repeat(8).as_bytes())
+        .unwrap();
+    source[start] = 0xff;
+    for invalid in [&source[..], &source[..source.len() - 1], b"ORC\xff", b""] {
+        fs::write(&input, invalid)?;
+        assert!(transcolumn::orc_to_parquet(&input, &output).is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(feature = "ipc")]
 fn ipc_utf8_page_boundaries_and_payloads_survive_recompression() -> Result<()> {
     use arrow_array::{ArrayRef, RecordBatch, StringArray};
