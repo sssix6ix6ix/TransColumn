@@ -24,6 +24,10 @@ enum Command {
     },
     /// Encode Arrow IPC file batches as Parquet row groups.
     IpcToParquet { input: PathBuf, output: PathBuf },
+    /// Preserve dictionaries and run ends from an Arrow IPC file in Vortex.
+    IpcToVortex { input: PathBuf, output: PathBuf },
+    /// Write flat Vortex columns to an Arrow IPC file.
+    VortexToIpc { input: PathBuf, output: PathBuf },
     /// Convert flat ORC Direct and Dictionary string columns to Parquet.
     OrcToParquet { input: PathBuf, output: PathBuf },
     /// Stream PostgreSQL binary COPY into a new Parquet file.
@@ -151,6 +155,8 @@ fn main() -> ExitCode {
             compression,
         } => transcolumn::convert(input, output, compression.into()),
         Command::IpcToParquet { input, output } => transcolumn::ipc_to_parquet(input, output),
+        Command::IpcToVortex { input, output } => transcolumn::ipc_to_vortex(input, output),
+        Command::VortexToIpc { input, output } => transcolumn::vortex_to_ipc(input, output),
         Command::PgCopyToParquet {
             input,
             output,

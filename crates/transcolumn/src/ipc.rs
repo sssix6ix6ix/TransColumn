@@ -40,13 +40,20 @@ pub(crate) fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>)
     Ok(())
 }
 
-fn check_schema(schema: &Schema) -> Result<()> {
-    use DataType::*;
+pub(crate) fn check_field_names(schema: &Schema) -> Result<()> {
     ensure!(!schema.fields().is_empty(), "expected at least one column");
     let mut names = HashSet::new();
     for field in schema.fields() {
         let name = field.name();
         ensure!(names.insert(name), "duplicate column {name}");
+    }
+    Ok(())
+}
+
+fn check_schema(schema: &Schema) -> Result<()> {
+    use DataType::*;
+    check_field_names(schema)?;
+    for field in schema.fields() {
         let ty = field.data_type();
         let supported = ty.is_integer()
             || ty.is_floating()
@@ -75,7 +82,7 @@ fn check_schema(schema: &Schema) -> Result<()> {
 
 // FileReader allocates from the signed lengths in the footer index. Check
 // those ranges against the file before it loads dictionary or record blocks.
-fn check_ipc_index(file: &mut File) -> Result<()> {
+pub(crate) fn check_ipc_index(file: &mut File) -> Result<()> {
     let mut magic = [0; 6];
     file.read_exact(&mut magic)?;
     ensure!(&magic == b"ARROW1", "expected Arrow IPC file");
@@ -101,10 +108,32 @@ fn check_ipc_index(file: &mut File) -> Result<()> {
             let metadata = u64::try_from(block.metaDataLength())?;
             let body = u64::try_from(block.bodyLength())?;
             ensure!(
-                offset >= 8 && metadata >= 4 && offset <= end && metadata + body <= end - offset,
+                offset >= 8 && metadata >= 8 && offset <= end && metadata + body <= end - offset,
                 "invalid IPC block range"
             );
         }
+    }
+    // FileReader loads every dictionary before the first batch. A second base
+    // with the same id would silently change the meaning of earlier indices.
+    let mut ids = HashSet::new();
+    for block in footer.dictionaries().into_iter().flatten() {
+        file.seek(SeekFrom::Start(block.offset() as u64))?;
+        let mut metadata = vec![0; block.metaDataLength() as usize];
+        file.read_exact(&mut metadata)?;
+        let prefix = if metadata.starts_with(&[0xff; 4]) {
+            8
+        } else {
+            4
+        };
+        let message = arrow_ipc::root_as_message(&metadata[prefix..])?;
+        let dict = message
+            .header_as_dictionary_batch()
+            .context("expected IPC dictionary")?;
+        ensure!(
+            dict.isDelta() || ids.insert(dict.id()),
+            "replacement of IPC dictionary {}",
+            dict.id()
+        );
     }
     Ok(())
 }
