@@ -25,3 +25,17 @@ java -jar "$tmp/ecj.jar" -17 -proc:none -cp "$cp" -d "$tmp/classes" "$src/Genera
 java -cp "$cp" org.apache.iceberg.deletes.Generate "$tmp/output"
 diff -qr crates/transcolumn/tests/fixtures/dv "$tmp/output"
 ```
+
+## Проверка видимых строк
+
+Продолжите в том же сеансе Bash из корня репозитория. Переменная `TRANSCOLUMN_DV_READER_CP` включает дополнительную проверку Java в тесте переноса.
+
+```bash
+java -jar "$tmp/ecj.jar" -17 -proc:none -cp "$cp" -d "$tmp/classes" "$src/CheckVisible.java"
+TRANSCOLUMN_DV_READER_CP="$cp" cargo test --locked -p transcolumn --features dv \
+  --test deletion_vectors transfer::copies_original_records_and_wraps_inline_payloads -- --nocapture
+```
+
+Тест Rust создаёт три файла Puffin во временном каталоге и сверяет байты для внешнего и inline-хранения. [CheckVisible.java](CheckVisible.java) читает исходные записи через Delta Spark, а результат — через `PuffinReader` и `PositionDeleteIndex` Iceberg. Сверяются все удалённые позиции. Затем `Deletes.filterDeleted` Iceberg отбирает видимые строки с уникальными номерами, а Delta проверяет их по исходному вектору.
+
+Для двух наборов из 136 строк проверены все строки. В пустом случае видны 136, после удаления позиций 100…131 видны 104. Для большого набора проверены диапазоны `0..136`, `65534..65539` и `4294967293..4294967305`. Они включают все семь удалений, видны 146 из 153 строк. Это проверка читателей на синтетических строках без создания таблиц или файлов данных Parquet.
