@@ -482,9 +482,55 @@ def bounded_group_bytes(root):
             raise ValueError("repeated row count changed")
 
 
+def check_ipc_vortex(root):
+    import vortex as vx
+
+    runs = pa.RunEndEncodedArray.from_arrays(pa.array([2, 3, 5, 6], type=pa.int16()),
+                                              pa.array(["юг", None, "北", "北"]))
+    for key_type in (pa.int8(), pa.uint16(), pa.uint32(), pa.int64()):
+        src = root / f"encoded-{key_type}.arrow"
+        encoded = src.with_suffix(".vortex")
+        result = root / f"restored-{key_type}.arrow"
+        keys = pa.array([1, 0, None, 1, 0, 0], type=key_type)
+        cities = pa.DictionaryArray.from_arrays(keys, pa.array(["a", "б", "unused"]))
+        missing = pa.DictionaryArray.from_arrays(pa.nulls(6, type=key_type), pa.array([], type=pa.string()))
+        batch = pa.record_batch({"city": cities, "zone": runs, "empty": missing})
+        options = pa.ipc.IpcWriteOptions(compression="zstd")
+        with pa.ipc.new_file(src, batch.schema, options=options) as writer:
+            writer.write_batch(batch)
+            writer.write_batch(batch.slice(1, 3))
+        with pa.ipc.open_file(src) as reader:
+            expected = reader.read_all()
+        subprocess.run([CLI, "ipc-to-vortex", src, encoded], check=True)
+        actual = vx.open(str(encoded)).to_arrow().read_all()
+        if (actual.schema != pa.schema([(name, pa.string_view()) for name in batch.schema.names])
+                or actual.to_pydict() != expected.to_pydict()):
+            raise ValueError(f"Vortex decoded values or schema changed for {key_type}")
+        subprocess.run([CLI, "vortex-to-ipc", encoded, result], check=True)
+        with pa.ipc.open_file(result) as reader:
+            restored = reader.read_all()
+        if not restored.equals(expected, check_metadata=True):
+            raise ValueError(f"IPC round trip changed data for {key_type}")
+
+    # The first batch is valid. Bad codes in the next one must prevent publication.
+    for key in (-1, 2):
+        src, output = root / "bad-code.arrow", root / "bad-code.vortex"
+        domain = pa.array(["a", "b"])
+        with pa.ipc.new_file(src, pa.schema([("d", pa.dictionary(pa.int8(), pa.string()))])) as writer:
+            for index in (1, key):
+                indices = pa.array([0, index], type=pa.int8())
+                column = pa.DictionaryArray.from_arrays(indices, domain, safe=False)
+                writer.write_batch(pa.record_batch({"d": column}))
+        failure = subprocess.run([CLI, "ipc-to-vortex", src, output], capture_output=True, text=True)
+        if failure.returncode != 1 or "batch 1" not in failure.stderr or output.exists():
+            raise ValueError(f"expected invalid dictionary index diagnostic: {failure}")
+    print("Arrow IPC ↔ Vortex OK")
+
+
 def vortex_interoperability(root):
     import vortex as vx
 
+    check_ipc_vortex(root)
     unsupported_vortex_columns(root)
     invalid_vortex_values(root)
     zero_width_binary(root)
