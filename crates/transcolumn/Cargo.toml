@@ -36,7 +36,7 @@ parquet = { optional = true, version = "60.3", default-features = false, feature
 arrow-ipc = { optional = true, version = "60.3", features = ["lz4", "zstd"] }
 # ChunkReader returns Bytes for random reads of encoded column ranges.
 bytes = { optional = true, version = "1" }
-# Decode the ORC postscript, footer and stripe descriptors as protobuf.
+# Decode ORC descriptors and the Lance file, column and page metadata.
 prost = { optional = true, version = "0.14" }
 # Wrap ORC DATA, offsets and PRESENT in a checked Arrow string view.
 arrow-buffer = { optional = true, version = "60.3" }
@@ -51,11 +51,16 @@ arrow-schema = { optional = true, version = "60.3" }
 # Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
 ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 orc = ["ipc", "dep:arrow-buffer", "dep:prost"]
+lance = ["dep:prost"]
 vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 
 [dev-dependencies]
 # Independent Parquet reader/writer for tests and examples.
 parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
+
+[[example]]
+name = "lance_blocks"
+required-features = ["lance"]
 
 [[example]]
 required-features = ["vortex"]
