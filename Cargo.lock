@@ -2187,6 +2187,7 @@ dependencies = [
  "arrow-schema",
  "base64 0.22.1",
  "brotli",
+ "bytemuck",
  "bytes",
  "crc32fast",
  "flate2",

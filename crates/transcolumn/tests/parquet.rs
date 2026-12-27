@@ -682,3 +682,59 @@ fn legacy_bloom_filter_without_length_is_relocated() -> Result<()> {
     assert_eq!(fs::read(output)?[start..start + len], expected);
     Ok(())
 }
+
+#[cfg(all(feature = "lance-delta", target_endian = "little"))]
+#[test]
+fn lance_delta_wraps_and_continues_across_source_pages() -> Result<()> {
+    use transcolumn::lance::write_delta_i32;
+
+    // pylance 15, version 2.2, required Int32 "v", data_cache_bytes=1.
+    // Page one ends in MIN -> MAX, page two starts with MIN again.
+    let input = include_bytes!("fixtures/delta.lance").to_vec();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("out.parquet");
+    write_delta_i32(&input, &path)?;
+    let expected = (i32::MIN..=i32::MIN + 127)
+        .rev()
+        .chain([i32::MAX, i32::MIN, i32::MIN + 1]);
+    assert!(
+        rows(&path)?
+            .iter()
+            .map(|r| r.get_int(0).unwrap())
+            .eq(expected)
+    );
+    assert_eq!(
+        pages(&path)?,
+        [EncodedPage(
+            PageType::DATA_PAGE_V2,
+            Encoding::DELTA_BINARY_PACKED,
+            131,
+            vec![
+                128, 1, 4, 131, 1, // 128 deltas, four mini-blocks, 131 values
+                129, 254, 255, 255, 15, // ZigZag(MIN + 127)
+                1, 0, 0, 0, 0, // 128 deltas of -1, all widths zero
+                2, 0, 0, 0, 0, // two deltas of +1, all widths zero
+            ],
+        )]
+    );
+    let original = fs::read(&path)?;
+    assert!(write_delta_i32(&input, &path).is_err());
+    assert_eq!(fs::read(path)?, original);
+    Ok(())
+}
+
+#[cfg(feature = "lance-delta")]
+#[test]
+fn lance_delta_rejects_mixed_or_truncated_input_without_output() -> Result<()> {
+    use transcolumn::lance::write_delta_i32;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("out.parquet");
+    let mixed = include_bytes!("fixtures/int32.lance");
+    assert!(write_delta_i32(mixed, &path).is_err());
+    assert!(write_delta_i32(&mixed[..mixed.len() - 1], &path).is_err());
+    let mut shifted = vec![0];
+    shifted.extend_from_slice(include_bytes!("fixtures/delta.lance"));
+    assert!(write_delta_i32(&shifted[1..], &path).is_err());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+    Ok(())
+}

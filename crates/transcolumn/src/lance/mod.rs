@@ -1,5 +1,10 @@
 //! Inspect a standalone Lance 2.1/2.2 file with one flat Int32 column.
 //! All ranges are half-open. Byte ranges refer to the original file.
+#[cfg(feature = "lance-delta")]
+mod delta;
+#[cfg(feature = "lance-delta")]
+pub use delta::write_delta_i32;
+
 mod file;
 mod mini;
 mod proto;
@@ -49,7 +54,11 @@ pub enum Fallback {
 /// Locate encoded blocks without materializing values. The input may be a
 /// memory-mapped file. Unsupported page encodings never expose payload ranges.
 pub fn inspect_i32(bytes: &[u8]) -> Result<Vec<Block>> {
-    let file = file::parse(bytes)?;
+    inspect(file::parse(bytes)?)
+}
+
+fn inspect(file: file::File<'_>) -> Result<Vec<Block>> {
+    let nullable = file.schema.fields[0].nullable;
     let mut blocks = Vec::new();
     let mut next_row = 0;
     let mut previous_end = 0;
@@ -96,15 +105,8 @@ pub fn inspect_i32(bytes: &[u8]) -> Result<Vec<Block>> {
                     layout.large == (file.minor_version == 2),
                     "mini-block index width does not match Lance version"
                 );
-                mini::inspect(
-                    file.data,
-                    layout,
-                    &buffers,
-                    block,
-                    file.nullable,
-                    &mut blocks,
-                )
-                .with_context(|| format!("Lance page {page}"))?;
+                mini::inspect(file.data, layout, &buffers, block, nullable, &mut blocks)
+                    .with_context(|| format!("Lance page {page}"))?;
                 continue;
             }
             Layout::Constant(c) if buffers.is_empty() => {
@@ -116,7 +118,7 @@ pub fn inspect_i32(bytes: &[u8]) -> Result<Vec<Block>> {
                     ([ALL_VALID], Some(v)) if file.minor_version == 2 => Some(i32::from_le_bytes(
                         v.try_into().ok().context("invalid Lance Int32 constant")?,
                     )),
-                    ([NULLABLE], None) if file.nullable => None,
+                    ([NULLABLE], None) if nullable => None,
                     _ => bail!("invalid Lance constant"),
                 };
                 block.representation = Representation::Constant(value);
