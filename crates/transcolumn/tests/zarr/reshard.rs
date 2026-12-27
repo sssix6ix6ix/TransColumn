@@ -110,6 +110,37 @@ fn incompatible_array_or_inner_encoding_leaves_no_output() -> Result<()> {
 }
 
 #[test]
+fn distinct_numeric_attributes_are_rejected_before_publication() -> Result<()> {
+    let template = std::str::from_utf8(END_META)?;
+    let metadata = |number: &str| {
+        template.replace(
+            r#""attributes": {}"#,
+            &format!(r#""attributes": {{"calibration":[{{"gain":{number}}}]}}"#),
+        )
+    };
+    let mut published = Vec::new();
+    for (before, after) in [
+        ("9007199254740992.0", "9007199254740993.0"),
+        ("9007199254740992.0", "9007199254740992.1"),
+        ("1.00000000000000001", "1.00000000000000002"),
+        ("-0.0", "0.0"),
+    ] {
+        let (dir, src) = source(metadata(before).as_bytes(), END)?;
+        let out = dir.path().join("out");
+        if reshard(&src, &out, metadata(after).as_bytes()).is_ok() || out.exists() {
+            published.push((before, after));
+        }
+    }
+    assert!(published.is_empty(), "published changes: {published:?}");
+    let attrs = r#""attributes": {}"#;
+    let before = template.replace(attrs, r#""attributes": {"x": [1, -0.0], "y": "a"}"#);
+    let after = template.replace(attrs, r#""attributes":{"y":"\u0061","x":[1,-0.0]}"#);
+    let (dir, src) = source(before.as_bytes(), END)?;
+    reshard(&src, dir.path().join("result"), after.as_bytes())?;
+    Ok(())
+}
+
+#[test]
 fn rejects_corrupt_input_nested_destinations_and_collisions() -> Result<()> {
     let (dir, src) = source(END_META, END)?;
     let out = dir.path().join("out");

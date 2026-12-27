@@ -1,7 +1,6 @@
 use super::{Endian, IndexLocation, ShardIndex, ShardLayout};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use serde_json::{Map, Value, value::RawValue};
+use serde_json::{Value, value::RawValue};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -81,32 +80,79 @@ pub fn reshard(
     Ok(stats)
 }
 
-#[derive(Deserialize)]
-struct Metadata<'a> {
-    // Preserve distinctions such as +0.0 vs -0.0 even for absent chunks.
-    #[serde(borrow)]
-    fill_value: &'a RawValue,
-    #[serde(flatten)]
-    fields: Map<String, Value>,
+type Object<'a> = BTreeMap<String, &'a RawValue>;
+
+// Both documents have already passed ShardLayout validation. Exclude the
+// outer grid and index settings, retaining the complete inner codec chain.
+fn invariant_fields(json: &[u8]) -> Result<Object<'_>> {
+    let mut fields: Object = serde_json::from_slice(json)?;
+    ensure!(fields.contains_key("fill_value"), "missing fill_value");
+    fields.remove("chunk_grid");
+    let codecs = fields.remove("codecs").context("missing codecs")?;
+    let [sharding]: [&RawValue; 1] = serde_json::from_str(codecs.get())?;
+    let outer: Object = serde_json::from_str(sharding.get())?;
+    let config: Object = serde_json::from_str(
+        outer
+            .get("configuration")
+            .context("missing sharding configuration")?
+            .get(),
+    )?;
+    fields.insert(
+        "codecs".into(),
+        config.get("codecs").context("missing inner codecs")?,
+    );
+    Ok(fields)
+}
+
+// Compare numbers by their original JSON tokens, including the sign of zero.
+// Object order, string escapes and whitespace are not part of the value.
+fn same_value(a: &RawValue, b: &RawValue) -> Result<bool> {
+    let mut pending = vec![(a, b)];
+    while let Some((a, b)) = pending.pop() {
+        let (a, b) = (a.get(), b.get());
+        if a == b {
+            continue;
+        }
+        match (a.as_bytes()[0], b.as_bytes()[0]) {
+            (b'{', b'{') => {
+                let left: Object = serde_json::from_str(a)?;
+                let right: Object = serde_json::from_str(b)?;
+                if !left.keys().eq(right.keys()) {
+                    return Ok(false);
+                }
+                pending.extend(left.into_values().zip(right.into_values()));
+            }
+            (b'[', b'[') => {
+                let left: Vec<&RawValue> = serde_json::from_str(a)?;
+                let right: Vec<&RawValue> = serde_json::from_str(b)?;
+                if left.len() != right.len() {
+                    return Ok(false);
+                }
+                pending.extend(left.into_iter().zip(right));
+            }
+            (b'"', b'"')
+                if serde_json::from_str::<String>(a)? == serde_json::from_str::<String>(b)? => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 fn compatible_metadata(source: &[u8], target: &[u8]) -> Result<char> {
-    let mut a: Metadata = serde_json::from_slice(source)?;
-    let mut b: Metadata = serde_json::from_slice(target)?;
-    ensure!(
-        a.fill_value.get() == b.fill_value.get(),
-        "incompatible fill_value"
-    );
-    // ShardLayout already checked the grid type and both codec pipelines.
-    for doc in [&mut a, &mut b] {
-        doc.fields.remove("chunk_grid");
-        doc.fields.remove("codecs");
+    let a = invariant_fields(source)?;
+    let b = invariant_fields(target)?;
+    ensure!(a.keys().eq(b.keys()), "incompatible Zarr array fields");
+    for (name, value) in &a {
+        ensure!(
+            same_value(value, b[name])?,
+            "incompatible Zarr field {name}"
+        );
     }
-    ensure!(a.fields == b.fields, "incompatible Zarr array metadata");
-    let keys = a
-        .fields
-        .get("chunk_key_encoding")
-        .context("missing chunk_key_encoding")?;
+    let keys: Value = serde_json::from_str(
+        a.get("chunk_key_encoding")
+            .context("missing chunk_key_encoding")?
+            .get(),
+    )?;
     ensure!(
         keys["name"] == "default",
         "unsupported Zarr chunk key encoding"

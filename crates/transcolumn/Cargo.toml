@@ -64,7 +64,7 @@ uuid = { optional = true, version = "1", features = ["v4"] }
 roaring = { optional = true, version = "0.11.5" }
 
 [features]
-# Compare the original fill value without converting its JSON numbers to f64.
+# Compare metadata numerics, including fill values, without conversion to f64.
 zarr = ["dep:serde", "dep:crc32c", "serde_json/raw_value"]
 # Build typed Arrow batches from PostgreSQL COPY, including the canonical UUID extension.
 pg-copy-arrow = ["dep:arrow-array", "dep:arrow-schema", "arrow-schema/canonical_extension_types"]
