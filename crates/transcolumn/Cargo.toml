@@ -40,6 +40,10 @@ bytes = { optional = true, version = "1" }
 prost = { optional = true, version = "0.14" }
 # Borrow aligned Lance Flat payloads as Int32 slices without a value copy.
 bytemuck = { optional = true, version = "1" }
+# Use Vortex's symbol type and decoder without depending on the container writer.
+vortex-fsst-codec = { package = "fsst-rs", optional = true, version = "=0.7.0" }
+# Encode incompatible blocks and independently read the resulting Lance FSST page.
+lance-fsst = { package = "fsst", optional = true, version = "=15.0.0" }
 # Wrap ORC DATA, offsets and PRESENT in a checked Arrow string view.
 arrow-buffer = { optional = true, version = "60.3" }
 # Compress Arrow columns and persist mixed physical arrays.
@@ -55,6 +59,7 @@ ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "dep:parquet", "dep
 orc = ["ipc", "dep:arrow-buffer", "dep:prost"]
 lance = ["dep:prost"]
 lance-delta = ["lance", "ipc", "dep:bytemuck"]
+fsst = ["dep:vortex-fsst-codec", "dep:lance-fsst"]
 vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 
 [dev-dependencies]
@@ -77,3 +82,7 @@ test = true
 [[example]]
 name = "vortex_bytes"
 required-features = ["vortex"]
+
+[[example]]
+name = "fsst"
+required-features = ["fsst"]

@@ -10,7 +10,7 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom",
+ "getrandom 0.4.4",
  "once_cell",
  "version_check",
  "zerocopy",
@@ -149,13 +149,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4c6778ab19619c2a6cf80281a43098e62df63f7f8548afe7f4f97653083baab"
 dependencies = [
  "arrow-arith",
- "arrow-array",
- "arrow-buffer",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
  "arrow-cast",
- "arrow-data",
+ "arrow-data 60.3.0",
  "arrow-ord",
  "arrow-row",
- "arrow-schema",
+ "arrow-schema 60.3.0",
  "arrow-select",
  "arrow-string",
 ]
@@ -166,11 +166,29 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b6f3b1f14ce838a1974356d47b220cbe1c0b700c1c6b1f4451e99202cc29c0e"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
+ "arrow-data 60.3.0",
+ "arrow-schema 60.3.0",
  "chrono",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-array"
+version = "59.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48fd7dff6ff36252331feeb62a29b343e75f24d07f5519fd8ef0b175d06570fc"
+dependencies = [
+ "ahash",
+ "arrow-buffer 59.3.3",
+ "arrow-data 59.3.3",
+ "arrow-schema 59.3.3",
+ "chrono",
+ "half",
+ "hashbrown 0.17.2",
+ "num-complex",
+ "num-integer",
  "num-traits",
 ]
 
@@ -181,9 +199,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "617229e31cd7297c2f2f3a978cf065abbae894b879f8cadaf510dac6446e38c3"
 dependencies = [
  "ahash",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
+ "arrow-buffer 60.3.0",
+ "arrow-data 60.3.0",
+ "arrow-schema 60.3.0",
  "chrono",
  "half",
  "hashbrown 0.17.2",
@@ -198,6 +216,18 @@ name = "arrow-bit-utils"
 version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91a5c54f45d166a778c736babd16f39200d0a738ac62c6dc301e0fef15e1ee5c"
+
+[[package]]
+name = "arrow-buffer"
+version = "59.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2efd8a063bdc2e88c67a6f5fa130346bb0ec9089754dea276380858535030c5"
+dependencies = [
+ "bytes",
+ "half",
+ "num-bigint",
+ "num-traits",
+]
 
 [[package]]
 name = "arrow-buffer"
@@ -218,11 +248,11 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d593e15b74a28c3ee33cd9db441b563bc117388e81bd1d96d4fb1afbc664baef"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
+ "arrow-data 60.3.0",
  "arrow-ord",
- "arrow-schema",
+ "arrow-schema 60.3.0",
  "arrow-select",
  "atoi",
  "base64 0.23.1",
@@ -239,9 +269,22 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a1e79782d1f6549e80a63ff41967d6d16bc6b0449b0f3ee8f59b3f9aeeae77c"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-schema",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
+ "arrow-schema 60.3.0",
+]
+
+[[package]]
+name = "arrow-data"
+version = "59.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aee86955e4b574e821fd64d65bd9bf41c2c61b863750671ecb38c75fa56de5d"
+dependencies = [
+ "arrow-buffer 59.3.3",
+ "arrow-schema 59.3.3",
+ "half",
+ "num-integer",
+ "num-traits",
 ]
 
 [[package]]
@@ -250,8 +293,8 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2b355948b7f221eb92baa7e13e16b1735434fccf3abde7e59dad0c313818129"
 dependencies = [
- "arrow-buffer",
- "arrow-schema",
+ "arrow-buffer 60.3.0",
+ "arrow-schema 60.3.0",
  "half",
  "num-integer",
  "num-traits",
@@ -263,10 +306,10 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a7217218ea4024f263eda3a276ec53a752ee3a9ba5f99014ff1c42f4bd77568"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
+ "arrow-data 60.3.0",
+ "arrow-schema 60.3.0",
  "arrow-select",
  "flatbuffers",
  "lz4_flex",
@@ -279,11 +322,11 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0a82540ec9a64212d0f1998add9046230f0f64331936e842d863c3e647e05af"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
  "arrow-cmp",
- "arrow-data",
- "arrow-schema",
+ "arrow-data 60.3.0",
+ "arrow-schema 60.3.0",
  "arrow-select",
 ]
 
@@ -293,12 +336,18 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a82cf57c6c7bc573d7743f470e565c7efd1ee5e43a3c505985675d7453e8f191"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
+ "arrow-data 60.3.0",
+ "arrow-schema 60.3.0",
  "half",
 ]
+
+[[package]]
+name = "arrow-schema"
+version = "59.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56aa009563c7100bafca7f0c4259b9ae83a439d676a6314b3a8c96f12a92f51"
 
 [[package]]
 name = "arrow-schema"
@@ -318,11 +367,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "429c215c4d78816600f01f7eb3418fe4ed5b210df6a55a20a83a3789236de818"
 dependencies = [
  "ahash",
- "arrow-array",
- "arrow-buffer",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
  "arrow-cmp",
- "arrow-data",
- "arrow-schema",
+ "arrow-data 60.3.0",
+ "arrow-schema 60.3.0",
  "num-traits",
 ]
 
@@ -332,10 +381,10 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d50d80a35f35a6b9ada986a143a2991b66d4e9df0d9bb01724f445a0a937a971"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
+ "arrow-data 60.3.0",
+ "arrow-schema 60.3.0",
  "arrow-select",
  "memchr",
  "num-traits",
@@ -754,7 +803,7 @@ version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.4",
  "tiny-keccak",
 ]
 
@@ -965,6 +1014,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "fsst"
+version = "15.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f851f9d63bccacd8fe54561412b56f24db48f0b2d9fa707437db6bb788d6222f"
+dependencies = [
+ "arrow-array 59.3.3",
+ "rand 0.9.5",
+]
+
+[[package]]
 name = "fsst-rs"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1076,6 +1135,18 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 5.3.0",
+ "wasip2",
+]
+
+[[package]]
+name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
@@ -1083,7 +1154,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi",
+ "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
@@ -1290,7 +1361,7 @@ version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -1504,7 +1575,7 @@ dependencies = [
  "fearless_simd",
  "hashbrown 0.17.2",
  "memchr",
- "rand",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -1543,12 +1614,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe4ce4d87b2083aa44267f17c3256bc447de565459f2676d7d2d2755f794c9f2"
 dependencies = [
  "ahash",
- "arrow-array",
+ "arrow-array 60.3.0",
  "arrow-bit-utils",
- "arrow-buffer",
- "arrow-data",
+ "arrow-buffer 60.3.0",
+ "arrow-data 60.3.0",
  "arrow-ipc",
- "arrow-schema",
+ "arrow-schema 60.3.0",
  "arrow-select",
  "base64 0.23.1",
  "brotli",
@@ -1575,7 +1646,7 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d92d0f99756a333b6228d69cb2e9853f198e79e905dfa94e500283b5970afc4"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 60.3.0",
  "chrono",
  "half",
  "indexmap",
@@ -1590,7 +1661,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f9b58d5a9d26438670fd102e0eeae662e2d48582e0ffd7e989ae13062807a9"
 dependencies = [
  "arrow",
- "arrow-schema",
+ "arrow-schema 60.3.0",
  "chrono",
  "half",
  "lexical-core",
@@ -1607,7 +1678,7 @@ version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d1c196a073022f1c74c34019ea11b5cfc7a4599fdd2e8e87f3cfb532f464810"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 60.3.0",
  "base64 0.23.1",
  "chrono",
  "parquet-variant",
@@ -1728,6 +1799,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ppv-lite86"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
+dependencies = [
+ "zerocopy",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1788,9 +1868,25 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
+
+[[package]]
+name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "rand"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
+dependencies = [
+ "rand_chacha",
+ "rand_core 0.9.5",
+]
 
 [[package]]
 name = "rand"
@@ -1799,8 +1895,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
- "getrandom",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_chacha"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -1808,6 +1914,15 @@ name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+
+[[package]]
+name = "rand_core"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
+dependencies = [
+ "getrandom 0.3.4",
+]
 
 [[package]]
 name = "rand_core"
@@ -2087,7 +2202,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -2181,16 +2296,18 @@ name = "transcolumn"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arrow-array",
- "arrow-buffer",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
  "arrow-ipc",
- "arrow-schema",
+ "arrow-schema 60.3.0",
  "base64 0.22.1",
  "brotli",
  "bytemuck",
  "bytes",
  "crc32fast",
  "flate2",
+ "fsst",
+ "fsst-rs",
  "lz4_flex",
  "parquet",
  "polars-arrow-format",
@@ -2220,7 +2337,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -2241,7 +2358,7 @@ version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.4",
  "js-sys",
  "uuid-rng-internal",
  "wasm-bindgen",
@@ -2253,7 +2370,7 @@ version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d90d96a7f8195eef73b28dbfe2934da0b4c8b605407bf8c6abd58d7e00ed68cb"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.4",
 ]
 
 [[package]]
@@ -2354,7 +2471,7 @@ checksum = "e343042a9a795b60793660aea0078518859a5dd1037b10b6334cb90edc6540a1"
 dependencies = [
  "arc-swap",
  "arcref",
- "arrow-buffer",
+ "arrow-buffer 60.3.0",
  "bytes",
  "enum-iterator",
  "fearless_simd",
@@ -2372,7 +2489,7 @@ dependencies = [
  "pin-project-lite",
  "prost",
  "prost-types",
- "rand",
+ "rand 0.10.5",
  "rustc-hash",
  "simdutf8",
  "smallvec",
@@ -2404,11 +2521,11 @@ version = "0.99.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2df00510324881a0ebe7e9ae70cea96d5b02765a37954284792eba0f078580a1"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
+ "arrow-array 60.3.0",
+ "arrow-buffer 60.3.0",
  "arrow-cast",
- "arrow-data",
- "arrow-schema",
+ "arrow-data 60.3.0",
+ "arrow-schema 60.3.0",
  "base64 0.23.1",
  "futures",
  "itertools 0.14.0",
@@ -2451,7 +2568,7 @@ checksum = "1c422b22d198b6f974cb3bb60f137bdb8695be02b99be2b73531af98521c0af2"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot",
- "rand",
+ "rand 0.10.5",
  "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
@@ -2483,7 +2600,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c009071b9a0c44337e48919832ac50bb2b19a131d4dae140bc7c21a6d4446c2"
 dependencies = [
  "allocator-api2",
- "arrow-buffer",
+ "arrow-buffer 60.3.0",
  "bytes",
  "fearless_simd",
  "fearless_simd_macros",
@@ -2516,7 +2633,7 @@ checksum = "d0c9b78319505609a71eec41c775725022d89ec2b5c511dc1d18fac712b0cd96"
 dependencies = [
  "num-traits",
  "parking_lot",
- "rand",
+ "rand 0.10.5",
  "rustc-hash",
  "tracing",
  "vortex-aggregates",
@@ -2623,7 +2740,7 @@ version = "0.99.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "618f89b2c6a19f71af2d6143a086e92a477086904dba32ae05f46057e532110e"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 60.3.0",
  "flatbuffers",
  "jiff",
  "prost",
@@ -2674,8 +2791,8 @@ version = "0.99.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d89a59631d679aae43964836f086efeaa9dc484057c74955af31542b5ce1a144"
 dependencies = [
- "arrow-array",
- "arrow-schema",
+ "arrow-array 60.3.0",
+ "arrow-schema 60.3.0",
  "async-channel",
  "async-trait",
  "bytes",
@@ -2743,7 +2860,7 @@ version = "0.99.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74e2ce84d728f386096a079079a9b33fe4f15cca3370d7e691c5b4c47d4ac7b7"
 dependencies = [
- "arrow-buffer",
+ "arrow-buffer 60.3.0",
  "itertools 0.14.0",
  "memchr",
  "num-traits",
@@ -2818,8 +2935,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ac3d1d17e53cf5bdf76e88fe4a105abe17f5e4fb589abc0a5a1af6546f0395b"
 dependencies = [
  "arcref",
- "arrow-array",
- "arrow-schema",
+ "arrow-array 60.3.0",
+ "arrow-schema 60.3.0",
  "async-channel",
  "async-lock",
  "async-stream",
@@ -3043,8 +3160,8 @@ version = "0.99.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bde6e74556afc17a443a1e8c7866a685969e07b1b631f6c594b37c8a9aa1b91"
 dependencies = [
- "arrow-array",
- "arrow-schema",
+ "arrow-array 60.3.0",
+ "arrow-schema 60.3.0",
  "uuid",
  "vortex-aggregates",
  "vortex-array",
@@ -3069,6 +3186,15 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "zigzag",
+]
+
+[[package]]
+name = "wasip2"
+version = "1.0.4+wasi-0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
+dependencies = [
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -3206,6 +3332,12 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "wit-bindgen"
+version = "0.57.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "zerocopy"
