@@ -1,4 +1,6 @@
 //! File-to-file conversions via Arrow record batches.
+mod utf8;
+
 use std::{
     collections::HashSet,
     fs::File,
@@ -7,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use arrow_array::{RecordBatch, StringArray};
 use arrow_ipc::{
     reader::{FileReader, read_footer_length},
     writer::FileWriter,
@@ -16,10 +19,14 @@ use parquet::{
     arrow::{
         ArrowWriter,
         arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
+        arrow_writer::{ArrowRowGroupWriterFactory, compute_leaves},
         parquet_to_arrow_schema,
     },
     basic::{ConvertedType, LogicalType, Type},
-    file::metadata::ParquetMetaDataReader,
+    file::{
+        metadata::ParquetMetaDataReader, properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT,
+        writer::SerializedFileWriter,
+    },
 };
 
 fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
@@ -110,18 +117,54 @@ pub fn ipc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
     let schema = reader.schema();
     check_schema(&schema)?;
     staged(output.as_ref(), |out| {
-        let mut writer = ArrowWriter::try_new(out, schema, None)?;
+        let (mut writer, factory) =
+            ArrowWriter::try_new(out, schema, None)?.into_serialized_writer()?;
+        let descriptors = writer.schema_descr().columns().to_vec();
         for i in 0..reader.num_batches() {
             let batch = reader
                 .next()
                 .context("missing IPC batch")?
                 .with_context(|| format!("reading IPC batch {i}"))?;
-            writer.write(&batch)?;
-            writer.flush()?;
+            for start in (0..batch.num_rows()).step_by(DEFAULT_MAX_ROW_GROUP_ROW_COUNT) {
+                let rows = (batch.num_rows() - start).min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT);
+                write_group(
+                    &mut writer,
+                    &factory,
+                    &descriptors,
+                    &batch.slice(start, rows),
+                )?;
+            }
         }
         writer.close()?;
         Ok(())
     })
+}
+
+// The schema check above establishes one Parquet leaf per Arrow field.
+fn write_group(
+    writer: &mut SerializedFileWriter<&mut File>,
+    factory: &ArrowRowGroupWriterFactory,
+    descriptors: &[parquet::schema::types::ColumnDescPtr],
+    batch: &RecordBatch,
+) -> Result<()> {
+    let columns = factory.create_column_writers(writer.flushed_row_groups().len())?;
+    let schema = batch.schema();
+    let mut group = writer.next_row_group()?;
+    for (i, mut column) in columns.into_iter().enumerate() {
+        let array = batch.column(i);
+        if let Some(strings) = array.as_any().downcast_ref::<StringArray>()
+            && let Some(chunk) = utf8::try_encode(strings, descriptors[i].clone())?
+        {
+            chunk.append(&mut group)?;
+        } else {
+            for leaf in compute_leaves(schema.field(i), array)? {
+                column.write(&leaf)?;
+            }
+            column.close()?.append_to_row_group(&mut group)?;
+        }
+    }
+    group.close()?;
+    Ok(())
 }
 
 // A stored Arrow schema can provide wider offsets and a time zone, but

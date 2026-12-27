@@ -76,6 +76,34 @@ def check_ipc(root):
     print("Arrow IPC ↔ Parquet OK", flush=True)
 
 
+def check_utf8(root):
+    # Exercise a required column, a page containing only NULLs, empty strings,
+    # and a string larger than the page target. Compare both external readers.
+    rows = 20_005
+    schema = pa.schema([pa.field("required", pa.string(), nullable=False),
+                        pa.field("optional", pa.string())])
+    table = pa.Table.from_arrays([
+        pa.array(["x" * (2**20 + 1)] + ["東京", "", "a", "é"] * 5001),
+        pa.array([None] * 20_000 + ["", "a", None, "東京", ""]),
+    ], schema=schema)
+    source = root / "utf8.arrow"
+    result = root / "utf8.parquet"
+    with pa.ipc.new_file(str(source), schema) as writer:
+        writer.write_table(table)
+    subprocess.run([CLI, "ipc-to-parquet", source, result], check=True)
+    check(result, table)
+    group = pq.read_metadata(result).row_group(0)
+    for i in range(2):
+        column = group.column(i)
+        if ("DELTA_LENGTH_BYTE_ARRAY" not in column.encodings
+                or column.has_dictionary_page or not column.has_offset_index):
+            raise ValueError("expected indexed delta-length UTF-8 pages")
+    stats = group.column(1).statistics
+    if stats.null_count != rows - 4 or stats.min != "" or stats.max != "東京":
+        raise ValueError("incorrect UTF-8 statistics")
+    print("UTF-8 delta lengths OK", flush=True)
+
+
 def interoperability(root):
     for writer in ["duckdb", "pyarrow"]:
         directory = root / writer
@@ -356,6 +384,7 @@ if __name__ == "__main__":
         check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
         check_ipc(Path(tmp))
+        check_utf8(Path(tmp))
         if args.group_runs:
             check_rewrite_failure(Path(tmp))
             for size in (8192, 131072):
