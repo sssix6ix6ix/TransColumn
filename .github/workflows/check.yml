@@ -59,3 +59,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/vortex-check"
           "$RUNNER_TEMP/vortex-check/bin/python" -m pip install pyarrow==27.0.0 vortex-data==0.99.0
           "$RUNNER_TEMP/vortex-check/bin/python" scripts/run-end-check.py
+
+      - name: Verify Int32 blocks with Lance
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lance-check"
+          "$RUNNER_TEMP/lance-check/bin/python" -m pip install pyarrow==27.0.0 pylance==15.0.0
+          "$RUNNER_TEMP/lance-check/bin/python" scripts/lance-check.py

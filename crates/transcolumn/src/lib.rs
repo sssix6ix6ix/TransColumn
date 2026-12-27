@@ -2,6 +2,9 @@
 
 mod parquet;
 
+#[cfg(feature = "lance")]
+pub mod lance;
+
 #[cfg(feature = "ipc")]
 mod ipc;
 
