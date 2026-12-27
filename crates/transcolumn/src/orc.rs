@@ -1,5 +1,6 @@
-//! Flat ORC Direct STRING streams to Parquet DELTA_LENGTH_BYTE_ARRAY.
+//! Flat ORC STRING streams to Parquet delta-length or dictionary pages.
 mod blocks;
+mod dictionary;
 mod proto;
 mod rle;
 
@@ -19,7 +20,9 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use blocks::Streams;
 use parquet::{
-    arrow::ArrowWriter, file::writer::SerializedRowGroupWriter, schema::types::ColumnDescPtr,
+    arrow::{ArrowWriter, arrow_writer::ArrowRowGroupWriterFactory},
+    file::{properties::WriterProperties, writer::SerializedFileWriter},
+    schema::types::ColumnDescPtr,
 };
 use prost::Message;
 use proto::{Footer, PostScript, Stripe, StripeFooter};
@@ -32,9 +35,9 @@ const MAX_ROWS: usize = 1 << 26;
 /// Per-conversion measurements, excluding command startup.
 #[derive(Debug, Default)]
 pub struct OrcStats {
-    /// Uncompressed DATA bytes used directly by the Parquet page writer.
+    /// Uncompressed Direct DATA bytes used directly by the Parquet page writer.
     pub reused_bytes: u64,
-    /// RLE decoding, offset construction and delta encoding, excluding I/O.
+    /// LENGTH decoding, offset construction and Direct delta encoding, excluding I/O.
     pub length_time: Duration,
 }
 
@@ -101,18 +104,42 @@ struct Column {
     present: Option<Range<u64>>,
     data: Option<Range<u64>>,
     length: Option<Range<u64>>,
+    dictionary_data: Option<Range<u64>>,
+    dictionary_size: Option<usize>,
     v2: bool,
 }
 
+enum Values {
+    Direct(StringArray),
+    Dictionary(dictionary::Dictionary),
+}
+
 impl Column {
-    fn new(encoding: Option<i32>) -> Result<Self> {
-        let v2 = match encoding {
-            Some(0) => false,
-            Some(2) => true,
-            _ => bail!("expected ORC DIRECT or DIRECT_V2 encoding"),
+    fn new(column: &proto::Column) -> Result<Self> {
+        let kind = column.encoding.context("missing ORC STRING encoding")?;
+        let dictionary_size = match kind {
+            0 | 2 => {
+                ensure!(
+                    column.dictionary_size.unwrap_or_default() == 0,
+                    "dictionary size on ORC Direct column"
+                );
+                None
+            }
+            1 | 3 => {
+                let size = column
+                    .dictionary_size
+                    .context("missing ORC dictionary size")? as usize;
+                ensure!(
+                    size <= MAX_ROWS,
+                    "ORC dictionary exceeds {MAX_ROWS} entries"
+                );
+                Some(size)
+            }
+            _ => bail!("unsupported ORC STRING encoding {kind}"),
         };
         Ok(Self {
-            v2,
+            v2: matches!(kind, 2 | 3),
+            dictionary_size,
             ..Self::default()
         })
     }
@@ -122,34 +149,53 @@ impl Column {
             0 => &mut self.present,
             1 => &mut self.data,
             2 => &mut self.length,
-            _ => bail!("unexpected ORC Direct stream {kind}"),
+            3 if self.dictionary_size.is_some() => &mut self.dictionary_data,
+            _ => bail!("unexpected ORC STRING stream {kind}"),
         };
         ensure!(slot.replace(range).is_none(), "duplicate ORC stream {kind}");
         Ok(())
     }
 
-    fn strings(
+    fn read(
         self,
         file: &mut File,
         streams: &Streams,
         rows: usize,
         stats: &mut OrcStats,
-    ) -> Result<StringArray> {
+    ) -> Result<Values> {
         let valid = self
             .present
             .map(|range| rle::present(&streams.load(file, range, MAX_STREAM)?, rows))
             .transpose()?;
         let bytes = streams.load(file, self.length.unwrap_or_default(), MAX_STREAM)?;
         let start = Instant::now();
-        let offsets =
-            rle::offsets(&bytes, self.v2, rows, valid.as_ref()).context("invalid ORC LENGTH")?;
+        // Dictionary LENGTH describes the entries, independently of the row
+        // bitmap. Only the row index stream skips NULLs in this encoding.
+        let offsets = match self.dictionary_size {
+            Some(size) => rle::offsets(&bytes, self.v2, size, None),
+            None => rle::offsets(&bytes, self.v2, rows, valid.as_ref()),
+        }
+        .context("invalid ORC LENGTH")?;
         stats.length_time += start.elapsed();
         drop(bytes);
+        if self.dictionary_size.is_some() {
+            let payload =
+                streams.load(file, self.dictionary_data.unwrap_or_default(), MAX_STREAM)?;
+            let entries =
+                string_view(payload, offsets, None).context("invalid ORC DICTIONARY_DATA")?;
+            let data = streams.load(file, self.data.unwrap_or_default(), MAX_STREAM)?;
+            return Ok(Values::Dictionary(dictionary::Dictionary {
+                entries,
+                data,
+                valid,
+                v2: self.v2,
+            }));
+        }
         let data = streams.load(file, self.data.unwrap_or_default(), MAX_STREAM)?;
         if streams.uncompressed() {
             stats.reused_bytes += data.len() as u64;
         }
-        string_view(data, offsets, valid)
+        string_view(data, offsets, valid).map(Values::Direct)
     }
 }
 
@@ -173,7 +219,7 @@ fn columns(stripe: &Stripe, footer: StripeFooter, count: usize, end: u64) -> Res
     );
     let mut columns = footer.columns[1..]
         .iter()
-        .map(|c| Column::new(c.encoding))
+        .map(Column::new)
         .collect::<Result<Vec<_>>>()?;
     let mut offset = stripe.offset;
     let data_start = offset + stripe.index_length; // checked by stripe_range
@@ -216,27 +262,72 @@ fn stripe_range(stripe: &Stripe, previous: u64, limit: u64) -> Result<Range<u64>
     Ok(start..end)
 }
 
-fn write_columns(
-    file: &mut File,
-    streams: &Streams,
-    rows: usize,
-    columns: Vec<Column>,
-    descriptors: &[ColumnDescPtr],
-    group: &mut SerializedRowGroupWriter<'_, &mut File>,
-    stats: &mut OrcStats,
-) -> Result<()> {
-    for (i, (column, desc)) in columns.into_iter().zip(descriptors).enumerate() {
-        let strings = column
-            .strings(file, streams, rows, stats)
-            .with_context(|| format!("ORC column {}", i + 1))?;
-        let chunk = utf8::try_encode(&strings, desc.clone())?.context("non-contiguous ORC DATA")?;
-        stats.length_time += chunk.length_time;
-        chunk.append(group)?;
-    }
-    Ok(())
+struct ParquetOutput<'a> {
+    writer: SerializedFileWriter<&'a mut File>,
+    factory: ArrowRowGroupWriterFactory,
+    descriptors: Vec<ColumnDescPtr>,
 }
 
-/// Convert flat ORC Direct STRING columns, one row group per nonempty stripe.
+impl<'a> ParquetOutput<'a> {
+    fn new(out: &'a mut File, schema: Arc<Schema>) -> Result<Self> {
+        // A PLAIN dictionary adds one 4-byte length per entry. Keep a complete
+        // stripe dictionary even when it exceeds the default 1 MiB threshold.
+        let props = WriterProperties::builder()
+            .set_dictionary_page_size_limit(MAX_STREAM + 4 * MAX_ROWS + 1)
+            .build();
+        let (writer, factory) =
+            ArrowWriter::try_new(out, schema, Some(props))?.into_serialized_writer()?;
+        let descriptors = writer.schema_descr().columns().to_vec();
+        Ok(Self {
+            writer,
+            factory,
+            descriptors,
+        })
+    }
+
+    fn write_columns(
+        &mut self,
+        file: &mut File,
+        streams: &Streams,
+        rows: usize,
+        columns: Vec<Column>,
+        stats: &mut OrcStats,
+    ) -> Result<()> {
+        let mut writers = if columns.iter().any(|c| c.dictionary_size.is_some()) {
+            self.factory
+                .create_column_writers(self.writer.flushed_row_groups().len())?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+        let mut group = self.writer.next_row_group()?;
+        for (i, (column, desc)) in columns.into_iter().zip(&self.descriptors).enumerate() {
+            let column_writer = writers.next();
+            let context = || format!("ORC column {}", i + 1);
+            match column
+                .read(file, streams, rows, stats)
+                .with_context(context)?
+            {
+                Values::Direct(strings) => {
+                    let chunk = utf8::try_encode(&strings, desc.clone())?
+                        .context("non-contiguous ORC DATA")?;
+                    stats.length_time += chunk.length_time;
+                    chunk.append(&mut group)?;
+                }
+                Values::Dictionary(dict) => {
+                    let column_writer = column_writer.context("missing Parquet column writer")?;
+                    dict.encode(column_writer, desc.name(), rows)
+                        .with_context(context)?
+                        .append_to_row_group(&mut group)?;
+                }
+            }
+        }
+        group.close()?;
+        Ok(())
+    }
+}
+
+/// Convert flat ORC Direct or Dictionary STRING columns, one row group per nonempty stripe.
 /// Refuse unsupported encodings and preserve any existing destination.
 pub fn orc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<OrcStats> {
     let mut file = File::open(input)?;
@@ -244,8 +335,7 @@ pub fn orc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
     let schema = Arc::new(schema(&footer)?);
     let mut stats = OrcStats::default();
     staged(output.as_ref(), |out| {
-        let (mut writer, _) = ArrowWriter::try_new(out, schema, None)?.into_serialized_writer()?;
-        let descriptors = writer.schema_descr().columns().to_vec();
+        let mut output = ParquetOutput::new(out, schema)?;
         let mut previous = 3;
         let mut total = 0u64;
         for (i, stripe) in footer.stripes.iter().enumerate() {
@@ -259,24 +349,15 @@ pub fn orc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
                 "ORC stripe exceeds {MAX_ROWS} rows"
             );
             total = total.checked_add(rows).context("ORC row count overflow")?;
-            let fields = columns(stripe, stripe_footer, descriptors.len(), range.start)?;
+            let fields = columns(stripe, stripe_footer, output.descriptors.len(), range.start)?;
             if rows > 0 {
-                let mut group = writer.next_row_group()?;
-                write_columns(
-                    &mut file,
-                    &streams,
-                    rows as usize,
-                    fields,
-                    &descriptors,
-                    &mut group,
-                    &mut stats,
-                )
-                .with_context(|| format!("ORC stripe {i}"))?;
-                group.close()?;
+                output
+                    .write_columns(&mut file, &streams, rows as usize, fields, &mut stats)
+                    .with_context(|| format!("ORC stripe {i}"))?;
             }
         }
         ensure!(footer.rows == Some(total), "inconsistent ORC row count");
-        writer.close()?;
+        output.writer.close()?;
         Ok(())
     })?;
     Ok(stats)

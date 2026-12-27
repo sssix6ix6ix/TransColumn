@@ -1,4 +1,4 @@
-//! ORC byte RLE (PRESENT) and unsigned integer RLE (LENGTH).
+//! ORC byte RLE (PRESENT) and unsigned integer RLE (LENGTH and dictionary DATA).
 use anyhow::{Context, Result, ensure};
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use prost::encoding::decode_varint;
@@ -185,35 +185,61 @@ fn decode_run(input: &mut &[u8], v2: bool, buf: &mut [u64; 512]) -> Result<usize
     Ok(n)
 }
 
+// Keep one run across batch boundaries. Both LENGTH and dictionary DATA
+// must consume exactly the expected number of integers, including the last run.
+pub(super) struct Integers<'a> {
+    input: &'a [u8],
+    v2: bool,
+    run: [u64; 512],
+    next: usize,
+    count: usize,
+}
+
+impl<'a> Integers<'a> {
+    pub(super) fn new(input: &'a [u8], v2: bool) -> Self {
+        Self {
+            input,
+            v2,
+            run: [0; 512],
+            next: 0,
+            count: 0,
+        }
+    }
+
+    pub(super) fn read(&mut self) -> Result<u64> {
+        if self.next == self.count {
+            self.count = decode_run(&mut self.input, self.v2, &mut self.run)?;
+            self.next = 0;
+        }
+        let value = self.run[self.next];
+        self.next += 1;
+        Ok(value)
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.next == self.count && self.input.is_empty()
+    }
+}
+
 pub(super) fn offsets(
-    mut input: &[u8],
+    input: &[u8],
     v2: bool,
     rows: usize,
     valid: Option<&NullBuffer>,
 ) -> Result<OffsetBuffer<i32>> {
-    let mut run = [0; 512];
-    let mut next = 0;
-    let mut count = 0;
+    let mut lengths = Integers::new(input, v2);
     let mut offsets = Vec::with_capacity(rows + 1);
     let mut end = 0i32;
     offsets.push(end);
     for i in 0..rows {
         if valid.is_none_or(|v| v.is_valid(i)) {
-            if next == count {
-                count = decode_run(&mut input, v2, &mut run)?;
-                next = 0;
-            }
             end = end
-                .checked_add(i32::try_from(run[next])?)
+                .checked_add(i32::try_from(lengths.read()?)?)
                 .context("ORC DATA exceeds i32 offsets")?;
-            next += 1;
         }
         offsets.push(end);
     }
-    ensure!(
-        next == count && input.is_empty(),
-        "excess ORC LENGTH values"
-    );
+    ensure!(lengths.exhausted(), "excess ORC LENGTH values");
     Ok(OffsetBuffer::new(offsets.into()))
 }
 

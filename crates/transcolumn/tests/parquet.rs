@@ -135,10 +135,95 @@ fn orc_direct_preserves_data_across_runs_and_pages() -> Result<()> {
 
 #[test]
 #[cfg(feature = "orc")]
-fn invalid_orc_does_not_publish_a_partial_output() -> Result<()> {
+fn orc_dictionary_remaps_indices_in_first_occurrence_order() -> Result<()> {
+    use parquet::encodings::rle::RleDecoder;
+
+    // PyArrow 27, orc.write_table(pa.table({"s": ["東京", None, "z", "", "a",
+    // "東京", "z", None]}), path, file_version="0.11", dictionary_key_size_threshold=1)
+    let source = include_bytes!("fixtures/dictionary.orc");
+    // ORC order is ["", "a", "z", "東京"]. Its V1 literal run has six keys.
+    assert!(source.windows(7).any(|w| w == [0xfa, 3, 2, 0, 1, 3, 2]));
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("dictionary.orc");
+    let output = dir.path().join("dictionary.parquet");
+    fs::write(&input, source)?;
+    let stats = transcolumn::orc_to_parquet(&input, &output)?;
+    assert_eq!(stats.reused_bytes, 0);
+    let encoded = pages(&output)?;
+    assert_eq!(encoded.len(), 2);
+    let mut dictionary = Vec::new();
+    for s in ["東京", "z", "", "a"] {
+        dictionary.extend((s.len() as u32).to_le_bytes());
+        dictionary.extend(s.as_bytes());
+    }
+    assert_eq!(
+        encoded[0],
+        EncodedPage(PageType::DICTIONARY_PAGE, Encoding::PLAIN, 4, dictionary)
+    );
+    let EncodedPage(kind, encoding, n, data) = &encoded[1];
+    assert_eq!(
+        (*kind, *encoding, *n),
+        (PageType::DATA_PAGE, Encoding::RLE_DICTIONARY, 8)
+    );
+    let start = 4 + u32::from_le_bytes(data[..4].try_into()?) as usize;
+    let mut decoder = RleDecoder::new(data[start]);
+    decoder.set_data(data[start + 1..].to_vec().into())?;
+    let mut keys = [0u32; 6];
+    assert_eq!(decoder.get_batch(&mut keys)?, 6);
+    assert_eq!(keys, [0, 1, 2, 3, 0, 1]);
+    let values = rows(&output)?;
+    assert!(values[1].is_null(0)? && values[7].is_null(0)?);
+    assert_eq!(values[3].get_string(0)?, "");
+    let compressed = dir.path().join("snappy.parquet");
+    convert(&output, &compressed, Compression::Snappy)?;
+    assert_eq!(pages(&compressed)?, encoded);
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "orc")]
+fn invalid_orc_dictionary_never_publishes_output() -> Result<()> {
+    let source = include_bytes!("fixtures/dictionary.orc");
+    let keys = source
+        .windows(7)
+        .position(|w| w == [0xfa, 3, 2, 0, 1, 3, 2])
+        .unwrap();
+    let descriptor = source
+        .windows(6)
+        .position(|w| w == [0x12, 4, 8, 1, 16, 4])
+        .unwrap();
+    for (pos, byte, expected) in [
+        (keys + 1, 4, "ORC dictionary index"),
+        (keys, 0xf9, "ORC dictionary DATA"),
+        (keys - 1, 0xbc, "excess ORC dictionary DATA indices"),
+        (keys + 7, 0xff, "invalid ORC DICTIONARY_DATA"),
+        (descriptor + 5, 3, "ORC LENGTH"),
+        (descriptor + 3, 9, "unsupported ORC STRING encoding 9"),
+    ] {
+        let mut corrupted = source.to_vec();
+        corrupted[pos] = byte;
+        let error = reject_orc(&corrupted)?;
+        assert!(error.contains(expected), "{error}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "orc")]
+fn reject_orc(invalid: &[u8]) -> Result<String> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("input.orc");
     let output = dir.path().join("output.parquet");
+    fs::write(&input, invalid)?;
+    let error = transcolumn::orc_to_parquet(&input, &output).unwrap_err();
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    assert_eq!(fs::read(&input)?, invalid);
+    Ok(format!("{error:#}"))
+}
+
+#[test]
+#[cfg(feature = "orc")]
+fn invalid_orc_does_not_publish_a_partial_output() -> Result<()> {
     let mut source = include_bytes!("fixtures/direct.orc").to_vec();
     let start = source
         .windows(16)
@@ -146,10 +231,7 @@ fn invalid_orc_does_not_publish_a_partial_output() -> Result<()> {
         .unwrap();
     source[start] = 0xff;
     for invalid in [&source[..], &source[..source.len() - 1], b"ORC\xff", b""] {
-        fs::write(&input, invalid)?;
-        assert!(transcolumn::orc_to_parquet(&input, &output).is_err());
-        assert!(!output.exists());
-        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        reject_orc(invalid)?;
     }
     Ok(())
 }
