@@ -4,6 +4,10 @@ use anyhow::{Context, Result, ensure};
 use roaring::RoaringTreemap;
 use serde_json::{Value, json};
 
+#[cfg(feature = "dv")]
+#[path = "dv/transfer.rs"]
+mod transfer;
+
 const DELTA: &[u8] =
     include_bytes!("fixtures/dv/deletion_vector_00000000-0000-4000-8000-000000000056.bin");
 const PUFFIN: &[u8] = include_bytes!("fixtures/dv/dv.puffin");
