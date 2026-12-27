@@ -101,6 +101,27 @@ PGCLIENTENCODING=UTF8 psql -Xq -v ON_ERROR_STOP=1 \
 cargo test --locked -p transcolumn --test pg_copy
 ```
 
+#### Пакеты Arrow из Binary COPY
+
+С возможностью `pg-copy-arrow` функция `transcolumn::pg_copy::read_binary_copy_batches(input, schema, batch_size, emit)` заполняет колонки Arrow по мере чтения полей. Передайте схему `arrow_schema::SchemaRef` в порядке колонок выгрузки. Имена, метаданные и допустимость `NULL` сохраняются. Число строк в каждом `RecordBatch` ограничено положительным `batch_size`. Обработчик получает только завершённые пакеты. Последний пакет может быть короче. Пустая выгрузка возвращает ноль без вызова обработчика.
+
+| PostgreSQL | Тип Arrow | Проверка |
+| --- | --- | --- |
+| `INTEGER` | `Int32` | 4 байта в сетевом порядке |
+| `BIGINT` | `Int64` | 8 байт в сетевом порядке |
+| `BOOLEAN` | `Boolean` | Один байт со значением 0 или 1 |
+| `UUID` | `FixedSizeBinary(16)`, в том числе с расширением `arrow.uuid` | 16 байт в исходном порядке |
+
+Каждая колонка хранит собственную маску пропусков. Строки с устаревшими OID, неподдерживаемые типы, неверные длины и `NULL` в обязательном поле вызывают ошибку. Если ошибка возникла после передачи полного пакета, обработчик уже мог записать его. Публикуйте результат после успешного завершения чтения всей выгрузки.
+
+Сверка образца с PostgreSQL и запуск автономных тестов
+
+```sh
+psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_fixed.sql \
+  | cmp - crates/transcolumn/tests/fixtures/pg_copy_fixed.bin
+cargo test --locked -p transcolumn --features pg-copy-arrow --test pg_copy_arrow
+```
+
 ### ORC → Parquet
 
 ```sh
