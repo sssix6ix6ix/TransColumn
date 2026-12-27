@@ -86,6 +86,21 @@ CLI включает возможность `ipc` библиотеки с фун
 
 Поддерживаются плоские схемы с уникальными именами колонок, целые и вещественные числа, Boolean, Utf8 и LargeUtf8, Binary и LargeBinary, FixedSizeBinary, Date32, Timestamp с точностью от миллисекунд до наносекунд и Decimal128 с неотрицательным масштабом. Вложенные и расширенные типы, словарные массивы IPC и Parquet с INT96 не поддерживаются. Словарная кодировка страниц Parquet декодируется. Проверка входного Parquet отклоняет виртуальный RangeIndex pandas.
 
+### Чтение PostgreSQL Binary COPY
+
+Функция `transcolumn::pg_copy::read_binary_copy(input, schema, emit)` читает одну выгрузку `COPY TO STDOUT (FORMAT BINARY)` и возвращает число строк. Передайте источник `Read` и срез описаний колонок в порядке выгрузки. Парсер проверяет число полей в каждой строке и передаёт обработчику исходные байты PostgreSQL без декодирования типов.
+
+В событии `CopyEvent::Field` индекс начинается с нуля, `column` ссылается на элемент схемы, а `data` содержит до 8192 байт. При `remaining == 0` поле закончено. Для `NULL` приходит одно событие с `None`, для пустого значения — с `Some(&[])`. После каждой строки приходит `CopyEvent::RowEnd` с отдельным OID для старых выгрузок. Публикуйте результат только после успешного возврата функции. Обрыв потока и лишние байты после маркера конца считаются ошибками.
+
+Тесты используют образец из PostgreSQL 16.2. Для побайтовой сверки выполните первую команду с доступом к PostgreSQL. Сами тесты работают без сервера.
+
+```sh
+PGCLIENTENCODING=UTF8 psql -Xq -v ON_ERROR_STOP=1 \
+  -c "COPY (VALUES (42, 'Привет'::text, decode('00ff', 'hex')), (-7, '', NULL), (NULL, NULL, ''::bytea)) TO STDOUT (FORMAT BINARY);" \
+  | cmp - crates/transcolumn/tests/fixtures/pg_copy.bin
+cargo test --locked -p transcolumn --test pg_copy
+```
+
 ### ORC → Parquet
 
 ```sh
