@@ -2,6 +2,9 @@
 
 mod parquet;
 
+#[cfg(feature = "fsst")]
+pub mod fsst;
+
 #[cfg(feature = "lance")]
 pub mod lance;
 
