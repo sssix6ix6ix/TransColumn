@@ -1,4 +1,4 @@
-use arrow_schema::{DataType, Field, Schema, extension::Uuid};
+use arrow_schema::{DataType, Field, Schema, TimeUnit, extension::Uuid};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::{fs::File, io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 use transcolumn::Compression;
@@ -35,7 +35,8 @@ enum Command {
         /// Binary COPY file, or - to read standard input.
         input: PathBuf,
         output: PathBuf,
-        /// Columns in COPY order. Types: INTEGER, BIGINT, BOOLEAN, UUID, TEXT (UTF-8), BYTEA.
+        /// Columns in COPY order. Types: INTEGER, BIGINT, BOOLEAN, UUID, TEXT (UTF-8),
+        /// BYTEA, TIMESTAMP (local), TIMESTAMPTZ (UTC).
         #[arg(long, required = true, value_delimiter = ',', value_parser = parse_copy_field, value_name = "NAME:TYPE,...")]
         schema: Vec<Field>,
         /// Maximum rows per Arrow batch.
@@ -107,6 +108,8 @@ fn parse_copy_field(value: &str) -> Result<Field, String> {
         }
         "TEXT" => DataType::Utf8,
         "BYTEA" => DataType::Binary,
+        "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, None),
+        "TIMESTAMPTZ" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         _ => return Err(format!("unsupported COPY type {ty} for {name}")),
     };
     Ok(Field::new(name, data_type, true))

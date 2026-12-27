@@ -4,10 +4,10 @@ use arrow_array::{
     ArrayRef, RecordBatch, RecordBatchOptions, StringArray,
     builder::{
         ArrayBuilder, BinaryBuilder, BooleanBuilder, FixedSizeBinaryBuilder, Int32Builder,
-        Int64Builder,
+        Int64Builder, TimestampMicrosecondBuilder,
     },
 };
-use arrow_schema::{DataType, Field, SchemaRef, extension::Uuid};
+use arrow_schema::{DataType, Field, SchemaRef, TimeUnit, extension::Uuid};
 use std::{
     io::{Read, Write},
     sync::Arc,
@@ -17,8 +17,10 @@ use std::{
 ///
 /// Supply the COPY columns in wire order as Int32 (INTEGER), Int64 (BIGINT),
 /// Boolean (BOOLEAN), FixedSizeBinary(16) (UUID, optionally marked arrow.uuid),
-/// Utf8 (TEXT in UTF-8) or Binary (BYTEA). Each variable-width column must fit
-/// within i32::MAX bytes of values per batch.
+/// Utf8 (TEXT in UTF-8), Binary (BYTEA) or microsecond timestamps without a
+/// timezone (TIMESTAMP) or with UTC (TIMESTAMPTZ). Timestamps retain their
+/// precision. Infinities and values outside the PostgreSQL or Arrow range fail.
+/// Each variable-width column must fit within i32::MAX bytes of values per batch.
 /// The schema, including nullability, is preserved. Legacy rows with OIDs are rejected.
 ///
 /// Returns the total row count. No empty batches are emitted. As with [`read_binary_copy`],
@@ -103,9 +105,35 @@ fn finish_batch(schema: &SchemaRef, columns: &mut [Column], rows: usize) -> Resu
     )?)
 }
 
+fn timestamp_micros(bytes: &[u8]) -> Result<i64> {
+    // PostgreSQL src/include/datatype/timestamp.h, IS_VALID_TIMESTAMP.
+    const MIN_TIMESTAMP: i64 = -211_813_488_000_000_000;
+    const END_TIMESTAMP: i64 = 9_223_371_331_200_000_000;
+    const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
+
+    let micros = i64::from_be_bytes(
+        bytes
+            .try_into()
+            .context("expected 8-byte TIMESTAMP or TIMESTAMPTZ")?,
+    );
+    match micros {
+        i64::MIN => bail!("unsupported PostgreSQL timestamp -infinity"),
+        i64::MAX => bail!("unsupported PostgreSQL timestamp infinity"),
+        MIN_TIMESTAMP..END_TIMESTAMP => {
+            // Both wire types count microseconds since 2000-01-01. TIMESTAMPTZ
+            // is already UTC and TIMESTAMP must not receive any zone offset.
+            micros
+                .checked_add(PG_EPOCH_UNIX_MICROS)
+                .context("timestamp overflows Arrow Unix microseconds")
+        }
+        _ => bail!("timestamp outside PostgreSQL range"),
+    }
+}
+
 enum Column {
     Integer(Int32Builder),
     Bigint(Int64Builder),
+    Timestamp(TimestampMicrosecondBuilder),
     Boolean(BooleanBuilder),
     Uuid(FixedSizeBinaryBuilder),
     Text(BinaryBuilder),
@@ -121,6 +149,13 @@ impl Column {
         Ok(match field.data_type() {
             DataType::Int32 => Self::Integer(Int32Builder::with_capacity(0)),
             DataType::Int64 => Self::Bigint(Int64Builder::with_capacity(0)),
+            DataType::Timestamp(TimeUnit::Microsecond, zone)
+                if matches!(zone.as_deref(), None | Some("UTC")) =>
+            {
+                Self::Timestamp(
+                    TimestampMicrosecondBuilder::with_capacity(0).with_timezone_opt(zone.clone()),
+                )
+            }
             DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(0)),
             DataType::FixedSizeBinary(16) => {
                 Self::Uuid(FixedSizeBinaryBuilder::with_capacity(0, 16))
@@ -151,6 +186,7 @@ impl Column {
             _ if remaining != 0 => bail!("oversized fixed-width COPY field"),
             (Self::Integer(b), None) => b.append_null(),
             (Self::Bigint(b), None) => b.append_null(),
+            (Self::Timestamp(b), None) => b.append_null(),
             (Self::Boolean(b), None) => b.append_null(),
             (Self::Uuid(b), None) => b.append_null(),
             (Self::Integer(b), Some(bytes)) => {
@@ -163,6 +199,7 @@ impl Column {
                     bytes.try_into().context("expected 8-byte BIGINT")?,
                 ));
             }
+            (Self::Timestamp(b), Some(bytes)) => b.append_value(timestamp_micros(bytes)?),
             (Self::Boolean(b), Some([0])) => b.append_value(false),
             (Self::Boolean(b), Some([1])) => b.append_value(true),
             (Self::Boolean(_), Some(_)) => bail!("expected one BOOLEAN byte, 0 or 1"),
@@ -177,6 +214,7 @@ impl Column {
         Ok(match self {
             Self::Integer(b) => ArrayBuilder::finish(b),
             Self::Bigint(b) => ArrayBuilder::finish(b),
+            Self::Timestamp(b) => ArrayBuilder::finish(b),
             Self::Boolean(b) => ArrayBuilder::finish(b),
             Self::Uuid(b) => ArrayBuilder::finish(b),
             Self::Bytea(b) => ArrayBuilder::finish(b),

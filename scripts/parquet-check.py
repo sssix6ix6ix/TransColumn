@@ -1,5 +1,6 @@
 """Cross-reader checks and optional end-to-end benchmark on Unix."""
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -65,7 +66,29 @@ def check_pg_copy(root):
                        [None if i == 5 else i.to_bytes(16, "big") for i in range(1, 10)],
                        type=pa.uuid()),
     }))
-    print("PostgreSQL Binary COPY OK", "6 types, file and stdin")
+    out = root / "copy-timestamps.parquet"
+    subprocess.run([CLI, "pg-copy-to-parquet", fixtures / "pg_copy_timestamps.bin", out,
+                    "--schema", "wall:TIMESTAMP,instant:TIMESTAMPTZ", "--batch-size", "4"],
+                   check=True)
+    around_epochs = [datetime(year, 1, 1) + timedelta(microseconds=delta)
+                     for year in (1970, 2000) for delta in (-1, 0, 1)]
+    # New York's repeated 01:30 represents two distinct instants in UTC.
+    repeated = datetime(2024, 11, 3, 1, 30, 0, 123456)
+    instants = [value.replace(tzinfo=timezone.utc) for value in around_epochs]
+    check(out, pa.table({
+        "wall": pa.array(around_epochs + [None, repeated, repeated, None], type=pa.timestamp("us")),
+        "instant": pa.array(instants + [None, datetime(2024, 11, 3, 5, 30, 0, 123456, timezone.utc),
+                                        datetime(2024, 11, 3, 6, 30, 0, 123456, timezone.utc),
+                                        datetime(2025, 1, 1, tzinfo=timezone.utc)],
+                            type=pa.timestamp("us", tz="UTC")),
+    }))
+    # Check the Parquet annotations independently of the embedded Arrow schema.
+    schema = pq.read_metadata(out).schema
+    for i, adjusted in enumerate((False, True)):
+        logical = json.loads(schema.column(i).logical_type.to_json())
+        if logical["isAdjustedToUTC"] is not adjusted or logical["timeUnit"] != "microseconds":
+            raise ValueError(f"wrong COPY timestamp annotation: {logical}")
+    print("PostgreSQL Binary COPY OK", "8 types, file and stdin")
 
 
 def check_ipc(root):
