@@ -274,7 +274,14 @@ fn convert_group(
     let mut fields = vec![];
     for (i, p) in decisions.iter().enumerate() {
         let array = match p {
-            Plan::Direct(dict) => dict.array(&mut ctx)?,
+            Plan::Direct(dict) => {
+                let array = dict.array(&mut ctx)?;
+                ensure!(
+                    dictionary::fits_segment(&array, session, u64::from(u32::MAX))?,
+                    "dictionary segment too large"
+                );
+                array
+            }
             Plan::Arrow(_) => decoded.next().context("missing Arrow column")?,
         };
         ensure!(array.len() == rows, "column length mismatch");
