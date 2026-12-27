@@ -127,6 +127,63 @@ fn infinity_after_a_complete_timestamp_batch_leaves_no_parquet()
 }
 
 #[test]
+fn numeric_failure_after_full_batches_does_not_publish() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let input = include_bytes!("../../transcolumn/tests/fixtures/pg_copy_numeric.bin");
+    fs::write(root.join("in.copy"), input)?;
+    for (ty, row, reason) in [
+        ("numeric(4, 2)", 3, "scale"),
+        ("NUMERIC(13,5)", 4, "precision"),
+    ] {
+        let schema = format!("n:INTEGER,amount:{ty},exact:NUMERIC(38,38)");
+        let result = command(root)
+            .args([
+                "in.copy",
+                "out.parquet",
+                "--schema",
+                &schema,
+                "--batch-size",
+                "1",
+            ])
+            .output()?;
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(
+            error.contains(&format!("row {row}, column 2")) && error.contains(reason),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(root)?.count(), 1);
+    }
+    assert_eq!(fs::read(root.join("in.copy"))?, input);
+    Ok(())
+}
+
+#[test]
+fn numeric_requires_parquet_precision_and_scale_even_without_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("in.copy"), [&SAMPLE[..19], &[255, 255]].concat()).unwrap();
+    for ty in [
+        "NUMERIC",
+        "NUMERIC(1)",
+        "NUMERIC(4,2",
+        "NUMERIC(4,2,1)",
+        "NUMERIC(0,0)",
+        "NUMERIC(39,1)",
+        "NUMERIC(2,3)",
+        "NUMERIC(10,-1)",
+    ] {
+        let result = command(root)
+            .args(["in.copy", "out.parquet", "--schema", &format!("x:{ty}")])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{ty}");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn rejects_invalid_schema_and_batch_size() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

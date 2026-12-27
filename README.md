@@ -153,6 +153,9 @@ cargo test --locked -p transcolumn --test pg_copy
 | `BYTEA` | `Binary` | Любые байты, включая нулевые |
 | `TIMESTAMP` | `Timestamp(Microsecond, None)` | 8 байт, местное время без часового пояса |
 | `TIMESTAMPTZ` | `Timestamp(Microsecond, Some("UTC"))` | 8 байт, момент времени в UTC |
+| `NUMERIC(p,s)` | `Decimal128(p,s)` | От 1 до 38 цифр всего, от 0 до `p` цифр после запятой |
+
+Для `NUMERIC` укажите целевую точность и масштаб, например `--schema 'id:INTEGER,amount:NUMERIC(4,2)'`. В этом примере допустимы значения от `-99.99` до `99.99` с шагом `0.01`. Библиотека сохраняет `12.34000` как `12.34`, но отклоняет `12.341`, поскольку для него потребовалось бы округление. При потере точности, переполнении или встрече `NaN`, `Infinity` и `-Infinity` команда сообщает номер строки и колонки и не публикует файл.
 
 Оба типа времени в Binary COPY содержат знаковое число микросекунд с 1 января 2000 года в сетевом порядке байтов. При переходе к эпохе Unix 1 января 1970 года библиотека прибавляет 946 684 800 000 000 микросекунд без округления. Для `TIMESTAMP` дата и время на часах сохраняются без применения часового пояса системы. Для `TIMESTAMPTZ` PostgreSQL уже выполнил перевод в UTC. Исходный часовой пояс в выгрузке отсутствует. В Parquet оба типа имеют точность `MICROS`, признак `isAdjustedToUTC` установлен только для `TIMESTAMPTZ`.
 
@@ -171,6 +174,8 @@ psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_fixed.s
   | cmp - crates/transcolumn/tests/fixtures/pg_copy_fixed.bin
 psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_timestamps.sql \
   | cmp - crates/transcolumn/tests/fixtures/pg_copy_timestamps.bin
+psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_numeric.sql \
+  | cmp - crates/transcolumn/tests/fixtures/pg_copy_numeric.bin
 cargo test --locked -p transcolumn --features pg-copy-arrow --test pg_copy_arrow
 ```
 

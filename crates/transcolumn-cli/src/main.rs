@@ -1,4 +1,4 @@
-use arrow_schema::{DataType, Field, Schema, TimeUnit, extension::Uuid};
+use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit, extension::Uuid};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::{fs::File, io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 use transcolumn::Compression;
@@ -36,9 +36,9 @@ enum Command {
         input: PathBuf,
         output: PathBuf,
         /// Columns in COPY order. Types: INTEGER, BIGINT, BOOLEAN, UUID, TEXT (UTF-8),
-        /// BYTEA, TIMESTAMP (local), TIMESTAMPTZ (UTC).
-        #[arg(long, required = true, value_delimiter = ',', value_parser = parse_copy_field, value_name = "NAME:TYPE,...")]
-        schema: Vec<Field>,
+        /// BYTEA, TIMESTAMP (local), TIMESTAMPTZ (UTC), NUMERIC(precision,scale).
+        #[arg(long, required = true, value_parser = parse_copy_schema, value_name = "NAME:TYPE,...")]
+        schema: Vec<Fields>,
         /// Maximum rows per Arrow batch.
         #[arg(long, default_value = "8192")]
         batch_size: NonZeroUsize,
@@ -89,6 +89,41 @@ impl From<Codec> for Compression {
     }
 }
 
+fn parse_copy_schema(value: &str) -> Result<Fields, String> {
+    // Only parentheses in the type can protect a comma from splitting fields.
+    let mut in_type = false;
+    let mut in_args = false;
+    value
+        .split(|c| {
+            match c {
+                ':' => in_type = true,
+                '(' if in_type => in_args = true,
+                ')' => in_args = false,
+                ',' if !in_args => {
+                    in_type = false;
+                    return true;
+                }
+                _ => {}
+            }
+            false
+        })
+        .map(parse_copy_field)
+        .collect()
+}
+
+fn parse_numeric(ty: &str) -> Option<DataType> {
+    let args = ty
+        .strip_prefix("NUMERIC")?
+        .trim_start()
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let (precision, scale) = args.split_once(',')?;
+    Some(DataType::Decimal128(
+        precision.trim().parse().ok()?,
+        scale.trim().parse().ok()?,
+    ))
+}
+
 fn parse_copy_field(value: &str) -> Result<Field, String> {
     let (name, ty) = value
         .split_once(':')
@@ -110,6 +145,8 @@ fn parse_copy_field(value: &str) -> Result<Field, String> {
         "BYTEA" => DataType::Binary,
         "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, None),
         "TIMESTAMPTZ" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        ty if ty.starts_with("NUMERIC") => parse_numeric(ty)
+            .ok_or_else(|| format!("expected NUMERIC(precision,scale) for {name}"))?,
         _ => return Err(format!("unsupported COPY type {ty} for {name}")),
     };
     Ok(Field::new(name, data_type, true))
@@ -166,7 +203,7 @@ fn main() -> ExitCode {
             schema,
             batch_size,
         } => {
-            let schema = Schema::new(schema).into();
+            let schema = Schema::new(schema.iter().flatten().cloned().collect::<Fields>()).into();
             if input.as_os_str() == "-" {
                 transcolumn::pg_copy::copy_to_parquet(
                     io::stdin().lock(),

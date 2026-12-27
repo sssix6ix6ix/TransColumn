@@ -1,6 +1,7 @@
 """Cross-reader checks and optional end-to-end benchmark on Unix."""
 import argparse
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -88,7 +89,26 @@ def check_pg_copy(root):
         logical = json.loads(schema.column(i).logical_type.to_json())
         if logical["isAdjustedToUTC"] is not adjusted or logical["timeUnit"] != "microseconds":
             raise ValueError(f"wrong COPY timestamp annotation: {logical}")
-    print("PostgreSQL Binary COPY OK", "8 types, file and stdin")
+
+    out = root / "copy-numeric.parquet"
+    subprocess.run([CLI, "pg-copy-to-parquet", fixtures / "pg_copy_numeric.bin", out,
+                    "--schema", "n:INTEGER, amount:NUMERIC(38, 5),exact:numeric(38,38)",
+                    "--batch-size", "2"], check=True)
+    # Construct exact decimal literals without going through float or rounding
+    # the 38-digit coefficients to Python's default decimal context precision.
+    check(out, pa.table({
+        "n": pa.array(range(1, 8), type=pa.int32()),
+        "amount": pa.array([Decimal(0), Decimal("-12.34"), Decimal("0.00001"),
+                            Decimal(100000000), None,
+                            Decimal("999999999999999999999999999999999.99999"),
+                            Decimal("-999999999999999999999999999999999.99999")],
+                           type=pa.decimal128(38, 5)),
+        "exact": pa.array([Decimal(0), None, Decimal("-1e-38"),
+                           Decimal("0.99999999999999999999999999999999999999"),
+                           Decimal("0.1234"), Decimal("-0.5"), Decimal("1e-9")],
+                          type=pa.decimal128(38, 38)),
+    }))
+    print("PostgreSQL Binary COPY OK", "9 types, file and stdin")
 
 
 def check_ipc(root):
