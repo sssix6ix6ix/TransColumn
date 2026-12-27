@@ -30,8 +30,8 @@ tempfile = "3"
 # Publish a complete compacted directory atomically without overwriting it.
 renamore = "0.3.2"
 
-# Decode projected columns for Vortex and read/write Parquet record batches for IPC.
-parquet = { optional = true, version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
+# Read dictionary pages for run-end planning. IPC and Vortex also use Arrow batches.
+parquet = { version = "60.3", default-features = false, features = ["snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
 # Read Arrow IPC files (including compressed batches) and write the file footer.
 arrow-ipc = { optional = true, version = "60.3", features = ["lz4", "zstd"] }
 # ChunkReader returns Bytes for random reads of encoded column ranges.
@@ -61,12 +61,12 @@ uuid = { optional = true, version = "1", features = ["v4"] }
 
 [features]
 # Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
-ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema"]
 orc = ["ipc", "dep:arrow-buffer", "dep:prost"]
 lance = ["dep:prost"]
 lance-delta = ["lance", "ipc", "dep:bytemuck"]
 fsst = ["dep:vortex-fsst-codec", "dep:lance-fsst"]
-vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+vortex = ["dep:vortex", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema"]
 # Expose parquet-rs bit unpacking for ALP vectors in decompressed pages.
 alp = ["vortex", "dep:bytes", "parquet/experimental"]
 dv = ["dep:z85", "dep:serde", "dep:uuid"]
@@ -77,7 +77,7 @@ roaring = "0.11.5"
 # Decode the padded Z85 payload in Delta's inline reference descriptors.
 z85 = "3.0.7"
 # Independent Parquet reader/writer for tests and examples.
-parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
+parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types"] }
 
 [[example]]
 name = "lance_blocks"

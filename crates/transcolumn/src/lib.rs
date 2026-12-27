@@ -1,6 +1,7 @@
-//! Physical Parquet transformations and conversions through Arrow batches.
+//! Physical Parquet transformations, run-end planning and conversions through Arrow batches.
 
 mod parquet;
+pub mod run_end;
 
 #[cfg(feature = "dv")]
 pub mod dv;

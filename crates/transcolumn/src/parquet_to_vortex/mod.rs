@@ -2,9 +2,10 @@
 #[cfg(feature = "alp")]
 pub mod alp;
 mod dictionary;
-mod runs;
+use crate::run_end::{EncodedColumn, Policy, plan_columns};
 use anyhow::{Context, Result, ensure};
 use arrow_schema::DataType;
+use dictionary::Dictionary;
 use parquet::{
     arrow::{
         ProjectionMask,
@@ -17,7 +18,6 @@ use parquet::{
         serialized_reader::SerializedRowGroupReader,
     },
 };
-use runs::{Plan, plan};
 use std::{fs::File, io::Write, sync::Arc, time::Instant};
 use vortex::{
     VortexSessionDefault,
@@ -146,13 +146,41 @@ pub enum Mode {
     Stock,
 }
 
-fn verify(restored: ArrayRef, plans: &[Vec<Plan>], session: &VortexSession) -> Result<()> {
+pub(crate) enum OutputColumn {
+    Direct(Dictionary),
+    Arrow(&'static str),
+}
+
+impl OutputColumn {
+    pub(crate) fn new(column: EncodedColumn, pack: bool, limit: u64) -> Result<Self> {
+        let dict = match column {
+            EncodedColumn::Arrow(reason) => return Ok(Self::Arrow(reason)),
+            EncodedColumn::RunEnd {
+                values,
+                ends,
+                codes,
+            } => Dictionary::runs(values, ends, codes, limit)?,
+            EncodedColumn::Packed { values, codes } => {
+                // Check the physical segment before expanding deferred runs.
+                let width = if pack {
+                    Some(codes.packed_width()?)
+                } else {
+                    None
+                };
+                Dictionary::literals(values, codes.rows(), width, limit, || codes.expand())?
+            }
+        };
+        Ok(Self::Direct(dict))
+    }
+}
+
+fn verify(restored: ArrayRef, plans: &[Vec<OutputColumn>], session: &VortexSession) -> Result<()> {
     let mut ctx = session.create_execution_ctx();
     let mut groups = restored.to_array_iterator();
     for columns in plans {
         let group = groups.next().context("missing group")??;
         for (i, p) in columns.iter().enumerate() {
-            if let Plan::Direct(dict) = p {
+            if let OutputColumn::Direct(dict) = p {
                 // Stock layouts can split a decoded group into multiple structs.
                 let fields = group.as_opt::<Struct>().context("missing struct")?;
                 dict.verify(fields.unmasked_field(i), &mut ctx)?;
@@ -245,7 +273,7 @@ fn convert_group(
     session: &VortexSession,
     g: usize,
     mode: Mode,
-) -> Result<(ArrayRef, Vec<Plan>)> {
+) -> Result<(ArrayRef, Vec<OutputColumn>)> {
     let schema = metadata.schema();
     let mut ctx = session.create_execution_ctx();
     let file = metadata.metadata();
@@ -257,24 +285,23 @@ fn convert_group(
         Arc::clone(props),
     )?;
     let rows = usize::try_from(meta.num_rows())?;
-    let mut decisions = vec![];
-    let mut projected = vec![];
-    for i in 0..meta.num_columns() {
-        let choice = if matches!(mode, Mode::Arrow | Mode::Stock) {
-            Plan::Arrow("forced")
-        } else {
-            plan(&group, i, mode != Mode::U32)?
-        };
-        if matches!(choice, Plan::Arrow(_)) {
-            projected.push(i)
-        }
-        decisions.push(choice);
-    }
+    let policy = match mode {
+        Mode::Arrow | Mode::Stock => Policy::ForceArrow,
+        Mode::Auto | Mode::U32 => Policy::PreserveDictionary,
+    };
+    let decisions = plan_columns(&group, policy, |column| {
+        OutputColumn::new(column, mode != Mode::U32, u64::from(u32::MAX))
+    })?;
+    let projected: Vec<_> = decisions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, column)| matches!(column, OutputColumn::Arrow(_)).then_some(i))
+        .collect();
     let mut decoded = fallback(source, metadata, session, g, &projected, rows, mode)?.into_iter();
     let mut fields = vec![];
     for (i, p) in decisions.iter().enumerate() {
         let array = match p {
-            Plan::Direct(dict) => {
+            OutputColumn::Direct(dict) => {
                 let array = dict.array(&mut ctx)?;
                 ensure!(
                     dictionary::fits_segment(&array, session, u64::from(u32::MAX))?,
@@ -282,7 +309,7 @@ fn convert_group(
                 );
                 array
             }
-            Plan::Arrow(_) => decoded.next().context("missing Arrow column")?,
+            OutputColumn::Arrow(_) => decoded.next().context("missing Arrow column")?,
         };
         ensure!(array.len() == rows, "column length mismatch");
         fields.push((schema.field(i).name().as_str(), array));
@@ -363,8 +390,8 @@ pub fn convert(
     for (g, group) in plans.iter().enumerate() {
         for (i, p) in group.iter().enumerate() {
             let reason = match p {
-                Plan::Direct(dict) => dict.description(),
-                Plan::Arrow(reason) => format!("Arrow {reason}"),
+                OutputColumn::Direct(dict) => dict.description(),
+                OutputColumn::Arrow(reason) => format!("Arrow {reason}"),
             };
             decisions.push(format!("{g} {} {reason}", schema.field(i).name()));
         }

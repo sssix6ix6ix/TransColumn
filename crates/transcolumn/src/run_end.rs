@@ -1,4 +1,4 @@
-use super::dictionary::Dictionary;
+//! Plan flat Parquet row groups independently, retaining validated dictionary data.
 use anyhow::{Context, Result, bail, ensure};
 use parquet::{
     basic::{ConvertedType, Encoding},
@@ -7,13 +7,131 @@ use parquet::{
 };
 use std::io::Read;
 
-pub enum Plan {
-    Direct(Dictionary),
+/// How to handle columns that cannot be represented by pure runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Policy {
+    /// Validate literal indices but leave decoding the column to Arrow.
+    #[default]
+    RunEndOrArrow,
+    /// Retain dense indices for consumers that can write a dictionary directly.
+    PreserveDictionary,
+    /// Bypass page inspection and project every column through Arrow.
+    ForceArrow,
+}
+
+/// Strategy and validated data for one column in one row group.
+#[derive(Debug)]
+pub enum ColumnPlan {
+    /// Exclusive row ends and one dictionary index per run.
+    RunEnd {
+        values: Vec<String>,
+        ends: Vec<u64>,
+        codes: Vec<u32>,
+    },
+    /// One dictionary index per row, only with [`Policy::PreserveDictionary`].
+    Dictionary {
+        values: Vec<String>,
+        codes: Vec<u32>,
+    },
+    /// Read this column through Arrow for the given reason.
     Arrow(&'static str),
 }
 
+impl ColumnPlan {
+    /// Explain the selected strategy without inspecting the pages again.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::RunEnd { .. } => "pure RLE",
+            Self::Dictionary { .. } => "bit-packed indices",
+            Self::Arrow(reason) => reason,
+        }
+    }
+}
+
+/// Column plans in schema order for one flat row group.
+#[derive(Debug)]
+pub struct RowGroupPlan {
+    pub columns: Vec<ColumnPlan>,
+}
+
+impl RowGroupPlan {
+    /// Root column indices for the Arrow projection, in schema order.
+    pub fn arrow_columns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, plan)| matches!(plan, ColumnPlan::Arrow(_)).then_some(i))
+    }
+}
+
+/// Inspect a nonempty flat row group. Invalid dictionary indices in inspected
+/// pages are errors even after another block has required Arrow fallback.
+pub fn plan_group(group: &dyn RowGroupReader, policy: Policy) -> Result<RowGroupPlan> {
+    let columns = plan_columns(group, policy, |column| {
+        Ok(match column {
+            EncodedColumn::Arrow(reason) => ColumnPlan::Arrow(reason),
+            EncodedColumn::RunEnd {
+                values,
+                ends,
+                codes,
+            } => ColumnPlan::RunEnd {
+                values,
+                ends,
+                codes,
+            },
+            EncodedColumn::Packed { values, codes } => ColumnPlan::Dictionary {
+                values,
+                codes: codes.expand()?,
+            },
+        })
+    })?;
+    Ok(RowGroupPlan { columns })
+}
+
+// Keep mixed pages compact until the consumer has checked its output limits.
+// Finish each column before reading the next one.
+pub(crate) enum EncodedColumn {
+    RunEnd {
+        values: Vec<String>,
+        ends: Vec<u64>,
+        codes: Vec<u32>,
+    },
+    Packed {
+        values: Vec<String>,
+        codes: Runs,
+    },
+    Arrow(&'static str),
+}
+
+pub(crate) fn plan_columns<T>(
+    group: &dyn RowGroupReader,
+    policy: Policy,
+    finish: impl Fn(EncodedColumn) -> Result<T>,
+) -> Result<Vec<T>> {
+    let meta = group.metadata();
+    ensure!(
+        meta.num_rows() > 0 && meta.num_columns() > 0,
+        "empty row group"
+    );
+    ensure!(
+        meta.schema_descr()
+            .columns()
+            .iter()
+            .all(|col| { col.path().parts().len() == 1 && col.max_rep_level() == 0 }),
+        "expected flat schema"
+    );
+    (0..meta.num_columns())
+        .map(|i| {
+            plan_column(group, i, policy)
+                .and_then(&finish)
+                .with_context(|| format!("column {i}"))
+        })
+        .collect()
+}
+
 #[derive(Default)]
-struct Runs {
+pub(crate) struct Runs {
+    arrow_on_literals: bool,
     dictionary: Vec<String>,
     fallback: Option<&'static str>,
     // Store only explicit literals until the entire chunk has been validated.
@@ -48,6 +166,23 @@ fn check_buffer_size<T>(len: u64) -> Result<()> {
 }
 
 impl Runs {
+    fn finish(mut self) -> EncodedColumn {
+        if let Some(reason) = self.fallback {
+            return EncodedColumn::Arrow(reason);
+        }
+        if self.dense.is_some() {
+            return EncodedColumn::Packed {
+                values: std::mem::take(&mut self.dictionary),
+                codes: self,
+            };
+        }
+        EncodedColumn::RunEnd {
+            values: self.dictionary,
+            ends: self.ends,
+            codes: self.codes,
+        }
+    }
+
     fn dictionary(&mut self, mut bytes: &[u8], count: u32) -> Result<()> {
         ensure!(
             self.dictionary.is_empty() && count > 0,
@@ -85,8 +220,26 @@ impl Runs {
         Ok(())
     }
 
-    fn expand(&mut self) -> Result<Vec<u32>> {
-        let mut codes = self.dense.take().context("missing literals")?;
+    #[cfg(feature = "vortex")]
+    pub(crate) fn rows(&self) -> u64 {
+        self.position
+    }
+
+    #[cfg(feature = "vortex")]
+    pub(crate) fn packed_width(&self) -> Result<u8> {
+        let max = self
+            .dense
+            .iter()
+            .flatten()
+            .chain(&self.codes)
+            .copied()
+            .max()
+            .context("empty packed column")?;
+        Ok((u32::BITS - max.leading_zeros()).max(1) as u8)
+    }
+
+    pub(crate) fn expand(self) -> Result<Vec<u32>> {
+        let mut codes = self.dense.context("missing literals")?;
         if self.ends.is_empty() {
             return Ok(codes);
         }
@@ -113,6 +266,9 @@ impl Runs {
     fn literals(&mut self, end: u64, width: u8, data: &[u8], used: usize) -> Result<()> {
         let dictionary_len = self.dictionary.len();
         ensure!(dictionary_len > 0, "invalid packed dictionary code");
+        if self.arrow_on_literals && self.fallback.is_none() {
+            self.use_arrow("bit-packed indices");
+        }
         if self.fallback.is_none() {
             check_buffer_size::<u32>(end)?;
             let codes = self.dense.get_or_insert_default();
@@ -132,8 +288,7 @@ impl Runs {
             }
             return self.run(end, 0);
         }
-        // Parquet literals are LSB-first. Repack the validated numbers
-        // with Vortex's encoder, which transposes 1024-element blocks.
+        // Parquet literals are LSB-first. Validate them even after Arrow fallback.
         let mut bits = 0u64;
         let mut available = 0;
         let mut input = data.iter();
@@ -214,23 +369,29 @@ impl Runs {
     }
 }
 
-pub fn plan(group: &dyn RowGroupReader, i: usize, pack: bool) -> Result<Plan> {
+fn plan_column(group: &dyn RowGroupReader, i: usize, policy: Policy) -> Result<EncodedColumn> {
+    if policy == Policy::ForceArrow {
+        return Ok(EncodedColumn::Arrow("forced"));
+    }
     let meta = group.metadata();
     let chunk = meta.column(i);
     let col = chunk.column_descr();
     if col.max_def_level() != 0 {
-        return Ok(Plan::Arrow("nullable"));
+        return Ok(EncodedColumn::Arrow("nullable"));
     }
     if col.converted_type() != ConvertedType::UTF8 {
-        return Ok(Plan::Arrow("non-UTF8"));
+        return Ok(EncodedColumn::Arrow("non-UTF8"));
     }
     if !chunk
         .encodings()
         .any(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY))
     {
-        return Ok(Plan::Arrow("no dictionary"));
+        return Ok(EncodedColumn::Arrow("no dictionary"));
     }
-    let mut runs = Runs::default();
+    let mut runs = Runs {
+        arrow_on_literals: policy == Policy::RunEndOrArrow,
+        ..Default::default()
+    };
     let mut pages = group.get_column_page_reader(i)?;
     let mut count = 0i64;
     while let Some(page) = pages.get_next_page()? {
@@ -261,34 +422,40 @@ pub fn plan(group: &dyn RowGroupReader, i: usize, pack: bool) -> Result<Plan> {
         }
     }
     ensure!(count == meta.num_rows(), "page row count mismatch");
-    finish(runs, pack, u64::from(u32::MAX))
-}
-
-fn finish(mut runs: Runs, pack: bool, limit: u64) -> Result<Plan> {
-    if let Some(reason) = runs.fallback {
-        return Ok(Plan::Arrow(reason));
-    }
-    // Check the physical layout before expanding deferred codes. Falling back
-    // to Arrow here could materialize the entire column of repeated strings.
-    let dict = if let Some(literals) = &runs.dense {
-        let max = literals
-            .iter()
-            .chain(&runs.codes)
-            .copied()
-            .max()
-            .context("empty packed column")?;
-        let width = pack.then(|| (u32::BITS - max.leading_zeros()).max(1) as u8);
-        let values = std::mem::take(&mut runs.dictionary);
-        Dictionary::literals(values, runs.position, width, limit, || runs.expand())?
-    } else {
-        Dictionary::runs(runs.dictionary, runs.ends, runs.codes, limit)?
-    };
-    Ok(Plan::Direct(dict))
+    Ok(runs.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vortex")]
+    fn finish(runs: Runs, pack: bool, limit: u64) -> Result<()> {
+        crate::parquet_to_vortex::OutputColumn::new(runs.finish(), pack, limit).map(drop)
+    }
+
+    #[test]
+    fn packed_fallback_releases_runs_and_validates_later_pages() -> Result<()> {
+        for packed in [&[1, 3, 0x55][..], &[0, 3][..]] {
+            let mut runs = Runs {
+                dictionary: vec!["a".into(), "b".into()],
+                arrow_on_literals: true,
+                ..Default::default()
+            };
+            runs.page(&[1, 16, 1], 8)?;
+            assert_eq!(runs.ends, [8]);
+            runs.page(packed, 8)?;
+            assert_eq!(runs.fallback, Some("bit-packed indices"));
+            runs.page(&[1, 16, 0], 8)?;
+            assert!(runs.dense.is_none());
+            assert_eq!(runs.ends.capacity(), 0);
+            assert_eq!(runs.codes.capacity(), 0);
+            assert_eq!(runs.before.capacity(), 0);
+            let error = runs.page(&[2, 3, 2, 0], 8).unwrap_err();
+            assert_eq!(error.to_string(), "invalid packed dictionary code");
+        }
+        Ok(())
+    }
 
     fn two_values() -> Runs {
         Runs {
@@ -315,6 +482,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "vortex")]
     #[test]
     fn packed_segment_needs_space_for_buffer_descriptors() -> Result<()> {
         let mut pages = Runs {
@@ -356,6 +524,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "vortex")]
     #[test]
     fn oversized_group_does_not_expand_repeated_strings_in_arrow() -> Result<()> {
         let mut pages = two_values();
@@ -364,6 +533,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "vortex")]
     #[test]
     fn oversized_u32_and_arrow_are_rejected_before_expansion() -> Result<()> {
         let mut pages = two_values();
