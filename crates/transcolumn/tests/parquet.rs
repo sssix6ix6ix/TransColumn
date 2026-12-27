@@ -92,6 +92,40 @@ fn pages(path: &Path) -> Result<Vec<EncodedPage>> {
 }
 
 #[test]
+#[cfg(feature = "ipc")]
+fn ipc_utf8_page_boundaries_and_payloads_survive_recompression() -> Result<()> {
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use arrow_ipc::writer::FileWriter;
+    use parquet::file::properties::DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT as LIMIT;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.arrow");
+    let output = dir.path().join("out.parquet");
+    let compressed = dir.path().join("compressed.parquet");
+    let values = std::iter::repeat_n(Some("é"), LIMIT).chain([None, Some(""), Some("東京")]);
+    let strings = Arc::new(StringArray::from_iter(values)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("text", strings)])?;
+    let mut ipc = FileWriter::try_new(File::create(&input)?, &batch.schema())?;
+    ipc.write(&batch)?;
+    ipc.finish()?;
+    transcolumn::ipc_to_parquet(&input, &output)?;
+    let encoded = pages(&output)?;
+    assert_eq!(encoded.len(), 2);
+    for EncodedPage(kind, encoding, _, _) in &encoded {
+        assert_eq!(*kind, PageType::DATA_PAGE);
+        assert_eq!(*encoding, Encoding::DELTA_LENGTH_BYTE_ARRAY);
+    }
+    assert_eq!(encoded[0].2 as usize, LIMIT);
+    assert!(encoded[0].3.ends_with("é".repeat(LIMIT).as_bytes()));
+    assert_eq!(encoded[1].2, 3);
+    assert!(encoded[1].3.ends_with("東京".as_bytes()));
+    convert(&output, &compressed, Compression::Snappy)?;
+    assert_eq!(pages(&compressed)?, encoded);
+    Ok(())
+}
+
+#[test]
 fn recompress_preserves_encoded_pages_and_nullable_rows() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (v2, dict) in [(true, true), (false, true), (true, false), (false, false)] {

@@ -131,3 +131,42 @@ fn invalid_inputs_do_not_publish_output() -> Result<()> {
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
     Ok(())
 }
+
+#[test]
+fn utf8_dispatch_is_per_column_and_keeps_null_bytes_out_of_parquet() -> Result<()> {
+    use parquet::basic::Encoding;
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("text.arrow");
+    let parquet = dir.path().join("text.parquet");
+    let output = dir.path().join("roundtrip.arrow");
+    let data = StringArray::from(vec!["A", "hidden-null-range", "", "東京"]);
+    let reserved = StringArray::new(
+        data.offsets().clone(),
+        data.values().clone(),
+        Some(vec![true, false, true, true].into()),
+    );
+    let normal = StringArray::from(vec![Some("A"), None, Some(""), Some("東京")]);
+    let batch = RecordBatch::try_from_iter([
+        ("direct", Arc::new(normal) as arrow_array::ArrayRef),
+        ("fallback", Arc::new(reserved) as arrow_array::ArrayRef),
+    ])?;
+    let mut writer = FileWriter::try_new(File::create(&input)?, &batch.schema())?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    ipc_to_parquet(&input, &parquet)?;
+    let file = SerializedFileReader::new(File::open(&parquet)?)?;
+    let group = file.metadata().row_group(0);
+    let delta = Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    assert!(group.column(0).encodings().any(|e| e == delta));
+    assert!(!group.column(1).encodings().any(|e| e == delta));
+    let hidden = b"hidden-null-range";
+    assert!(
+        !fs::read(&parquet)?
+            .windows(hidden.len())
+            .any(|w| w == hidden)
+    );
+    parquet_to_ipc(&parquet, &output)?;
+    let reader = FileReader::try_new(File::open(&output)?, None)?;
+    assert_eq!(reader.collect::<Result<Vec<_>, _>>()?, [batch]);
+    Ok(())
+}
