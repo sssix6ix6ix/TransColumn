@@ -17,6 +17,10 @@ polars-arrow-format = { version = "0.2", features = ["ipc"] }
 snap = "1"
 lz4_flex = "0.14"
 zstd = "0.14"
+# RFC 1952 GZIP members for Parquet and raw RFC 1951 Deflate blocks for ORC.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# Encode and decode RFC 7932 Brotli streams in Parquet pages.
+brotli = "9.1.6"
 # Verify and regenerate optional Parquet page checksums.
 crc32fast = "1"
 # Attach file and column context to format and I/O errors.
@@ -26,21 +30,62 @@ tempfile = "3"
 # Publish a complete compacted directory atomically without overwriting it.
 renamore = "0.3.2"
 
-# Decode projected columns, including logical UUIDs without embedded Arrow schemas.
-parquet = { optional = true, version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
+# Decode projected columns for Vortex and read/write Parquet record batches for IPC.
+parquet = { optional = true, version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
+# Read Arrow IPC files (including compressed batches) and write the file footer.
+arrow-ipc = { optional = true, version = "60.3", features = ["lz4", "zstd"] }
+# ChunkReader returns Bytes for random reads of encoded column ranges.
+bytes = { optional = true, version = "1" }
+# Decode ORC descriptors and the Lance file, column and page metadata.
+prost = { optional = true, version = "0.14" }
+# Borrow aligned Lance Flat payloads as Int32 slices without a value copy.
+bytemuck = { optional = true, version = "1" }
+# Use Vortex's symbol type and decoder without depending on the container writer.
+vortex-fsst-codec = { package = "fsst-rs", optional = true, version = "=0.7.0" }
+# Encode incompatible blocks and independently read the resulting Lance FSST page.
+lance-fsst = { package = "fsst", optional = true, version = "=15.0.0" }
+# Wrap ORC DATA, offsets and PRESENT in a checked Arrow string view.
+arrow-buffer = { optional = true, version = "60.3" }
 # Compress Arrow columns and read Zstd arrays from the Vortex compact writer.
 vortex = { optional = true, version = "=0.99.0", default-features = false, features = ["files", "smol", "zstd"] }
 # Compare the recovered run ends and dictionary codes with Arrow arrays.
 arrow-array = { optional = true, version = "60.3" }
 # Check timestamp units and decimal scales against Parquet before using Arrow hints.
 arrow-schema = { optional = true, version = "60.3" }
+# Decode inline Delta vectors and encode relative sidecar UUIDs.
+z85 = { optional = true, version = "3.0.7" }
+# Reject missing, duplicate and mistyped fields while parsing Puffin blob metadata.
+serde = { optional = true, version = "1", features = ["derive"] }
+# Generate a fresh v4 identifier for each Delta deletion vector file.
+uuid = { optional = true, version = "1", features = ["v4"] }
 
 [features]
+# Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
+ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+orc = ["ipc", "dep:arrow-buffer", "dep:prost"]
+lance = ["dep:prost"]
+lance-delta = ["lance", "ipc", "dep:bytemuck"]
+fsst = ["dep:vortex-fsst-codec", "dep:lance-fsst"]
 vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+# Expose parquet-rs bit unpacking for ALP vectors in decompressed pages.
+alp = ["vortex", "dep:bytes", "parquet/experimental"]
+dv = ["dep:z85", "dep:serde", "dep:uuid"]
 
 [dev-dependencies]
+# Read portable Roaring bitmaps in the Delta and Iceberg reference vectors.
+roaring = "0.11.5"
+# Decode the padded Z85 payload in Delta's inline reference descriptors.
+z85 = "3.0.7"
 # Independent Parquet reader/writer for tests and examples.
-parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "crc"] }
+parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
+
+[[example]]
+name = "lance_blocks"
+required-features = ["lance"]
+
+[[example]]
+name = "lance_delta"
+required-features = ["lance-delta"]
 
 [[example]]
 required-features = ["vortex"]
@@ -50,3 +95,11 @@ test = true
 [[example]]
 name = "vortex_bytes"
 required-features = ["vortex"]
+
+[[example]]
+name = "fsst"
+required-features = ["fsst"]
+
+[[example]]
+name = "alp"
+required-features = ["alp"]

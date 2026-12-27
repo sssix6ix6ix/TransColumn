@@ -9,7 +9,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Schema, TimeUnit};
 use parquet::{
     arrow::ArrowWriter,
-    basic::{Compression as Codec, ZstdLevel},
+    basic::{BrotliLevel, Compression as Codec, ZstdLevel},
     file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, EnabledStatistics, WriterProperties},
 };
 use tempfile::NamedTempFile;
@@ -53,14 +53,8 @@ pub(super) fn convert(input: &Path, output: &Path, compression: Compression) -> 
         .min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT as u64);
     let max_rows = rows_for_bytes(&read_schema, WRITE_BYTES).min(DEFAULT_MAX_SPLIT_ROWS);
     let ranges = scan_ranges(file.row_count(), max_rows)?;
-    let codec = match compression {
-        Compression::Uncompressed => Codec::UNCOMPRESSED,
-        Compression::Snappy => Codec::SNAPPY,
-        Compression::Lz4Raw => Codec::LZ4_RAW,
-        Compression::Zstd => Codec::ZSTD(ZstdLevel::try_new(3)?),
-    };
     let mut properties = WriterProperties::builder()
-        .set_compression(codec)
+        .set_compression(parquet_codec(compression)?)
         .set_max_row_group_row_count(Some(group_rows as usize))
         .set_max_row_group_bytes(Some(GROUP_BYTES));
     // A long maximum (e.g. all 0xff) may be impossible to truncate.
@@ -98,6 +92,17 @@ pub(super) fn convert(input: &Path, output: &Path, compression: Compression) -> 
         .persist_noclobber(output)
         .with_context(|| format!("publishing {}", output.display()))?;
     Ok(())
+}
+
+fn parquet_codec(compression: Compression) -> Result<Codec> {
+    Ok(match compression {
+        Compression::Uncompressed => Codec::UNCOMPRESSED,
+        Compression::Snappy => Codec::SNAPPY,
+        Compression::Gzip => Codec::GZIP(Default::default()),
+        Compression::Brotli => Codec::BROTLI(BrotliLevel::try_new(Compression::BROTLI_QUALITY)?),
+        Compression::Lz4Raw => Codec::LZ4_RAW,
+        Compression::Zstd => Codec::ZSTD(ZstdLevel::try_new(Compression::ZSTD_LEVEL)?),
+    })
 }
 
 fn rows_for_bytes(schema: &Schema, budget: u64) -> u64 {
@@ -283,6 +288,19 @@ mod tests {
         buffer::{Buffer, ByteBuffer, ByteBufferMut},
         file::WriteOptionsSessionExt,
     };
+
+    #[test]
+    fn vortex_conversion_uses_documented_compression_levels() -> Result<()> {
+        assert_eq!(
+            parquet_codec(Compression::Brotli)?,
+            Codec::BROTLI(BrotliLevel::try_new(5)?)
+        );
+        assert_eq!(
+            parquet_codec(Compression::Zstd)?,
+            Codec::ZSTD(ZstdLevel::try_new(3)?)
+        );
+        Ok(())
+    }
 
     #[test]
     fn large_scans_plan_only_a_window_of_splits() -> Result<()> {

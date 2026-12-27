@@ -38,6 +38,10 @@ jobs:
     name: Workspace checks
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      # Leave room for the Vortex and Lance examples after the all-features tests.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,3 +63,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/vortex-check"
           "$RUNNER_TEMP/vortex-check/bin/python" -m pip install pyarrow==27.0.0 vortex-data==0.99.0
           "$RUNNER_TEMP/vortex-check/bin/python" scripts/run-end-check.py
+
+      - name: Verify Int32 blocks with Lance
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lance-check"
+          "$RUNNER_TEMP/lance-check/bin/python" -m pip install pyarrow==27.0.0 pylance==15.0.0 duckdb==2.0.1
+          "$RUNNER_TEMP/lance-check/bin/python" scripts/lance-check.py
+          "$RUNNER_TEMP/lance-check/bin/python" scripts/lance-delta-check.py

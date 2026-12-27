@@ -1,6 +1,27 @@
-//! Physical Parquet transformations and Vortex to Parquet conversion.
+//! Physical Parquet transformations and conversions through Arrow batches.
 
 mod parquet;
+
+#[cfg(feature = "dv")]
+pub mod dv;
+
+#[cfg(feature = "fsst")]
+pub mod fsst;
+
+#[cfg(feature = "lance")]
+pub mod lance;
+
+#[cfg(feature = "ipc")]
+mod ipc;
+
+#[cfg(feature = "ipc")]
+pub use ipc::{ipc_to_parquet, parquet_to_ipc};
+
+#[cfg(feature = "orc")]
+mod orc;
+
+#[cfg(feature = "orc")]
+pub use orc::{OrcStats, orc_to_parquet};
 
 #[cfg(feature = "vortex")]
 pub mod parquet_to_vortex;

@@ -92,6 +92,185 @@ fn pages(path: &Path) -> Result<Vec<EncodedPage>> {
 }
 
 #[test]
+#[cfg(feature = "orc")]
+fn orc_direct_preserves_data_across_runs_and_pages() -> Result<()> {
+    // PyArrow 27, orc.write_table(pa.table({"s": ["é"]*511 + ["", None, "中"]
+    // + [""]*19486 + ["", None, "東京"]}), path, dictionary_key_size_threshold=0)
+    let source = include_bytes!("fixtures/direct.orc");
+    let expected = format!("{}中東京", "é".repeat(511));
+    let data = source
+        .windows(expected.len())
+        .find(|s| *s == expected.as_bytes())
+        .unwrap();
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.orc");
+    let output = dir.path().join("output.parquet");
+    fs::write(&input, source)?;
+    let stats = transcolumn::orc_to_parquet(&input, &output)?;
+    assert_eq!(stats.reused_bytes, data.len() as u64);
+    let encoded = pages(&output)?;
+    assert_eq!(encoded.len(), 2);
+    for (EncodedPage(kind, encoding, count, page), (rows, payload)) in encoded
+        .iter()
+        .zip([(20_000, &data[..1025]), (3, &data[1025..])])
+    {
+        assert_eq!(*kind, PageType::DATA_PAGE);
+        assert_eq!(*encoding, Encoding::DELTA_LENGTH_BYTE_ARRAY);
+        assert_eq!(*count, rows);
+        assert!(page.ends_with(payload));
+    }
+    let values = rows(&output)?;
+    assert_eq!(values[511].get_string(0)?, "");
+    assert!(values[512].is_null(0)?);
+    assert_eq!(values[513].get_string(0)?, "中");
+    assert_eq!(values[20000].get_string(0)?, "");
+    assert!(values[20001].is_null(0)?);
+    assert_eq!(values[20002].get_string(0)?, "東京");
+    let original = fs::read(&output)?;
+    assert!(transcolumn::orc_to_parquet(&input, &output).is_err());
+    assert_eq!(fs::read(&output)?, original);
+    assert_eq!(fs::read(&input)?, source);
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "orc")]
+fn orc_dictionary_remaps_indices_in_first_occurrence_order() -> Result<()> {
+    use parquet::encodings::rle::RleDecoder;
+
+    // PyArrow 27, orc.write_table(pa.table({"s": ["東京", None, "z", "", "a",
+    // "東京", "z", None]}), path, file_version="0.11", dictionary_key_size_threshold=1)
+    let source = include_bytes!("fixtures/dictionary.orc");
+    // ORC order is ["", "a", "z", "東京"]. Its V1 literal run has six keys.
+    assert!(source.windows(7).any(|w| w == [0xfa, 3, 2, 0, 1, 3, 2]));
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("dictionary.orc");
+    let output = dir.path().join("dictionary.parquet");
+    fs::write(&input, source)?;
+    let stats = transcolumn::orc_to_parquet(&input, &output)?;
+    assert_eq!(stats.reused_bytes, 0);
+    let encoded = pages(&output)?;
+    assert_eq!(encoded.len(), 2);
+    let mut dictionary = Vec::new();
+    for s in ["東京", "z", "", "a"] {
+        dictionary.extend((s.len() as u32).to_le_bytes());
+        dictionary.extend(s.as_bytes());
+    }
+    assert_eq!(
+        encoded[0],
+        EncodedPage(PageType::DICTIONARY_PAGE, Encoding::PLAIN, 4, dictionary)
+    );
+    let EncodedPage(kind, encoding, n, data) = &encoded[1];
+    assert_eq!(
+        (*kind, *encoding, *n),
+        (PageType::DATA_PAGE, Encoding::RLE_DICTIONARY, 8)
+    );
+    let start = 4 + u32::from_le_bytes(data[..4].try_into()?) as usize;
+    let mut decoder = RleDecoder::new(data[start]);
+    decoder.set_data(data[start + 1..].to_vec().into())?;
+    let mut keys = [0u32; 6];
+    assert_eq!(decoder.get_batch(&mut keys)?, 6);
+    assert_eq!(keys, [0, 1, 2, 3, 0, 1]);
+    let values = rows(&output)?;
+    assert!(values[1].is_null(0)? && values[7].is_null(0)?);
+    assert_eq!(values[3].get_string(0)?, "");
+    let compressed = dir.path().join("snappy.parquet");
+    convert(&output, &compressed, Compression::Snappy)?;
+    assert_eq!(pages(&compressed)?, encoded);
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "orc")]
+fn invalid_orc_dictionary_never_publishes_output() -> Result<()> {
+    let source = include_bytes!("fixtures/dictionary.orc");
+    let keys = source
+        .windows(7)
+        .position(|w| w == [0xfa, 3, 2, 0, 1, 3, 2])
+        .unwrap();
+    let descriptor = source
+        .windows(6)
+        .position(|w| w == [0x12, 4, 8, 1, 16, 4])
+        .unwrap();
+    for (pos, byte, expected) in [
+        (keys + 1, 4, "ORC dictionary index"),
+        (keys, 0xf9, "ORC dictionary DATA"),
+        (keys - 1, 0xbc, "excess ORC dictionary DATA indices"),
+        (keys + 7, 0xff, "invalid ORC DICTIONARY_DATA"),
+        (descriptor + 5, 3, "ORC LENGTH"),
+        (descriptor + 3, 9, "unsupported ORC STRING encoding 9"),
+    ] {
+        let mut corrupted = source.to_vec();
+        corrupted[pos] = byte;
+        let error = reject_orc(&corrupted)?;
+        assert!(error.contains(expected), "{error}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "orc")]
+fn reject_orc(invalid: &[u8]) -> Result<String> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.orc");
+    let output = dir.path().join("output.parquet");
+    fs::write(&input, invalid)?;
+    let error = transcolumn::orc_to_parquet(&input, &output).unwrap_err();
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    assert_eq!(fs::read(&input)?, invalid);
+    Ok(format!("{error:#}"))
+}
+
+#[test]
+#[cfg(feature = "orc")]
+fn invalid_orc_does_not_publish_a_partial_output() -> Result<()> {
+    let mut source = include_bytes!("fixtures/direct.orc").to_vec();
+    let start = source
+        .windows(16)
+        .position(|w| w == "é".repeat(8).as_bytes())
+        .unwrap();
+    source[start] = 0xff;
+    for invalid in [&source[..], &source[..source.len() - 1], b"ORC\xff", b""] {
+        reject_orc(invalid)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "ipc")]
+fn ipc_utf8_page_boundaries_and_payloads_survive_recompression() -> Result<()> {
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use arrow_ipc::writer::FileWriter;
+    use parquet::file::properties::DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT as LIMIT;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.arrow");
+    let output = dir.path().join("out.parquet");
+    let compressed = dir.path().join("compressed.parquet");
+    let values = std::iter::repeat_n(Some("é"), LIMIT).chain([None, Some(""), Some("東京")]);
+    let strings = Arc::new(StringArray::from_iter(values)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("text", strings)])?;
+    let mut ipc = FileWriter::try_new(File::create(&input)?, &batch.schema())?;
+    ipc.write(&batch)?;
+    ipc.finish()?;
+    transcolumn::ipc_to_parquet(&input, &output)?;
+    let encoded = pages(&output)?;
+    assert_eq!(encoded.len(), 2);
+    for EncodedPage(kind, encoding, _, _) in &encoded {
+        assert_eq!(*kind, PageType::DATA_PAGE);
+        assert_eq!(*encoding, Encoding::DELTA_LENGTH_BYTE_ARRAY);
+    }
+    assert_eq!(encoded[0].2 as usize, LIMIT);
+    assert!(encoded[0].3.ends_with("é".repeat(LIMIT).as_bytes()));
+    assert_eq!(encoded[1].2, 3);
+    assert!(encoded[1].3.ends_with("東京".as_bytes()));
+    convert(&output, &compressed, Compression::Snappy)?;
+    assert_eq!(pages(&compressed)?, encoded);
+    Ok(())
+}
+
+#[test]
 fn recompress_preserves_encoded_pages_and_nullable_rows() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (v2, dict) in [(true, true), (false, true), (true, false), (false, false)] {
@@ -102,6 +281,8 @@ fn recompress_preserves_encoded_pages_and_nullable_rows() -> Result<()> {
         let original = rows(&input)?;
         for (target, codec) in [
             (Compression::Zstd, Codec::ZSTD(Default::default())),
+            (Compression::Gzip, Codec::GZIP(Default::default())),
+            (Compression::Brotli, Codec::BROTLI(Default::default())),
             (Compression::Lz4Raw, Codec::LZ4_RAW),
             (Compression::Uncompressed, Codec::UNCOMPRESSED),
             (Compression::Snappy, Codec::SNAPPY),
@@ -134,6 +315,26 @@ fn chunks(path: &Path) -> Result<Vec<Vec<u8>>> {
             bytes[start as usize..(start + len) as usize].to_vec()
         })
         .collect())
+}
+
+#[test]
+fn corrupt_gzip_trailer_fails_recompression_but_copy_is_verbatim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    let gzip = dir.path().join("gzip");
+    let output = dir.path().join("output");
+    fixture(&input, true, true, 10, "id")?;
+    convert(&input, &gzip, Compression::Gzip)?;
+    let mut bytes = fs::read(&gzip)?;
+    let (start, len) = open(&gzip)?.metadata().row_group(1).column(0).byte_range();
+    bytes[(start + len - 8) as usize] ^= 1;
+    fs::write(&gzip, bytes)?;
+    let error = convert(&gzip, &output, Compression::Brotli).unwrap_err();
+    assert!(format!("{error:#}").contains("GZIP"), "{error:#}");
+    assert!(!output.exists());
+    convert(&gzip, &output, Compression::Gzip)?;
+    assert_eq!(chunks(&gzip)?, chunks(&output)?);
+    Ok(())
 }
 
 fn transform_fixture(dir: &Path, input: &Path) -> Result<[PathBuf; 3]> {
@@ -479,5 +680,61 @@ fn legacy_bloom_filter_without_length_is_relocated() -> Result<()> {
     let start = column.bloom_filter_offset().unwrap() as usize;
     assert_eq!(column.bloom_filter_length(), Some(len as i32));
     assert_eq!(fs::read(output)?[start..start + len], expected);
+    Ok(())
+}
+
+#[cfg(all(feature = "lance-delta", target_endian = "little"))]
+#[test]
+fn lance_delta_wraps_and_continues_across_source_pages() -> Result<()> {
+    use transcolumn::lance::write_delta_i32;
+
+    // pylance 15, version 2.2, required Int32 "v", data_cache_bytes=1.
+    // Page one ends in MIN -> MAX, page two starts with MIN again.
+    let input = include_bytes!("fixtures/delta.lance").to_vec();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("out.parquet");
+    write_delta_i32(&input, &path)?;
+    let expected = (i32::MIN..=i32::MIN + 127)
+        .rev()
+        .chain([i32::MAX, i32::MIN, i32::MIN + 1]);
+    assert!(
+        rows(&path)?
+            .iter()
+            .map(|r| r.get_int(0).unwrap())
+            .eq(expected)
+    );
+    assert_eq!(
+        pages(&path)?,
+        [EncodedPage(
+            PageType::DATA_PAGE_V2,
+            Encoding::DELTA_BINARY_PACKED,
+            131,
+            vec![
+                128, 1, 4, 131, 1, // 128 deltas, four mini-blocks, 131 values
+                129, 254, 255, 255, 15, // ZigZag(MIN + 127)
+                1, 0, 0, 0, 0, // 128 deltas of -1, all widths zero
+                2, 0, 0, 0, 0, // two deltas of +1, all widths zero
+            ],
+        )]
+    );
+    let original = fs::read(&path)?;
+    assert!(write_delta_i32(&input, &path).is_err());
+    assert_eq!(fs::read(path)?, original);
+    Ok(())
+}
+
+#[cfg(feature = "lance-delta")]
+#[test]
+fn lance_delta_rejects_mixed_or_truncated_input_without_output() -> Result<()> {
+    use transcolumn::lance::write_delta_i32;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("out.parquet");
+    let mixed = include_bytes!("fixtures/int32.lance");
+    assert!(write_delta_i32(mixed, &path).is_err());
+    assert!(write_delta_i32(&mixed[..mixed.len() - 1], &path).is_err());
+    let mut shifted = vec![0];
+    shifted.extend_from_slice(include_bytes!("fixtures/delta.lance"));
+    assert!(write_delta_i32(&shifted[1..], &path).is_err());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 0);
     Ok(())
 }
