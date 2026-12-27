@@ -1,4 +1,6 @@
 //! Experimental per-column Parquet to Vortex conversion for flat schemas.
+#[cfg(feature = "alp")]
+pub mod alp;
 mod dictionary;
 mod runs;
 use anyhow::{Context, Result, ensure};

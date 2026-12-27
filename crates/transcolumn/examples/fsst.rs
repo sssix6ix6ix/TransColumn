@@ -1,8 +1,9 @@
 //! Linux, single-threaded. Measure conversion of two Vortex-style FSST blocks.
 //! Input generation and the independent Lance read are outside the timed loop.
+mod measure;
+
 use anyhow::{Context, Result, bail, ensure};
 use lance_fsst::fsst::FsstDecompressor;
-use std::{fs, hint::black_box, time::Instant};
 use transcolumn::fsst::{Block, Mode, Page, Path, to_lance};
 use vortex_fsst_codec::Compressor;
 
@@ -69,15 +70,6 @@ fn verify(page: &Page<'_>, inputs: &[&Input]) -> Result<()> {
     Ok(())
 }
 
-fn cpu_ns() -> Result<u64> {
-    let stat = fs::read_to_string("/proc/self/schedstat")?;
-    Ok(stat
-        .split_whitespace()
-        .next()
-        .context("missing Linux CPU time")?
-        .parse()?)
-}
-
 fn main() -> Result<()> {
     let case = std::env::args()
         .nth(1)
@@ -105,20 +97,7 @@ fn main() -> Result<()> {
             .map(|part| to_lance(part, mode))
             .collect::<Result<Vec<_>>>()
     };
-    drop(black_box(convert()?));
-    let cpu = cpu_ns()?;
-    let start = Instant::now();
-    for _ in 0..REPEATS {
-        drop(black_box(convert()?));
-    }
-    let wall = start.elapsed().as_secs_f64() * 1000.0 / REPEATS as f64;
-    let cpu = (cpu_ns()? - cpu) as f64 / 1e6 / REPEATS as f64;
-    let status = fs::read_to_string("/proc/self/status")?;
-    let peak = status
-        .lines()
-        .find_map(|s| s.strip_prefix("VmHWM:"))
-        .context("missing peak RSS")?;
-    let pages = convert()?;
+    let (pages, stats) = measure::run(REPEATS, convert)?;
     let mut output = 0;
     for (page, inputs) in pages.iter().zip([&a, &b].chunks(batch)) {
         ensure!(
@@ -130,9 +109,8 @@ fn main() -> Result<()> {
         output += page.codes.len() + page.table.len() + page.offsets.len() * 4;
     }
     println!(
-        "{case} {path:?} codes={} output={output} wall_ms={wall:.3} cpu_ms={cpu:.3} peak={}",
-        a.codes.len() + b.codes.len(),
-        peak.trim()
+        "{case} {path:?} codes={} output={output} {stats}",
+        a.codes.len() + b.codes.len()
     );
     Ok(())
 }
