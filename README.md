@@ -151,6 +151,12 @@ cargo test --locked -p transcolumn --test pg_copy
 | `UUID` | `FixedSizeBinary(16)`, в том числе с расширением `arrow.uuid` | 16 байт в исходном порядке |
 | `TEXT` | `Utf8` | Корректный UTF-8 в каждом поле |
 | `BYTEA` | `Binary` | Любые байты, включая нулевые |
+| `TIMESTAMP` | `Timestamp(Microsecond, None)` | 8 байт, местное время без часового пояса |
+| `TIMESTAMPTZ` | `Timestamp(Microsecond, Some("UTC"))` | 8 байт, момент времени в UTC |
+
+Оба типа времени в Binary COPY содержат знаковое число микросекунд с 1 января 2000 года в сетевом порядке байтов. При переходе к эпохе Unix 1 января 1970 года библиотека прибавляет 946 684 800 000 000 микросекунд без округления. Для `TIMESTAMP` дата и время на часах сохраняются без применения часового пояса системы. Для `TIMESTAMPTZ` PostgreSQL уже выполнил перевод в UTC. Исходный часовой пояс в выгрузке отсутствует. В Parquet оба типа имеют точность `MICROS`, признак `isAdjustedToUTC` установлен только для `TIMESTAMPTZ`.
+
+Значения `-infinity` и `infinity`, даты за границами PostgreSQL и переполнение `Int64` при смене эпохи вызывают ошибку с номером строки и колонки. Команда не публикует частичный файл. В схеме Arrow для этих типов поддерживаются только микросекунды и два варианта часового пояса из таблицы.
 
 Для `TEXT` выгружайте данные в UTF-8, например с `COPY ... TO STDOUT (FORMAT BINARY, ENCODING 'UTF8')`. Символ может пересекать границу порций чтения внутри поля. Перед передачей пакета обработчику проверяются UTF-8 и границы каждого значения. Для `BYTEA` байты сохраняются без перекодирования. Пустые значения обоих типов имеют длину 0 и отличаются от `NULL` по маске пропусков.
 
@@ -158,11 +164,13 @@ cargo test --locked -p transcolumn --test pg_copy
 
 Каждая колонка хранит собственную маску пропусков. Строки с устаревшими OID, неподдерживаемые типы, неверные длины и `NULL` в обязательном поле вызывают ошибку. Если ошибка возникла после передачи полного пакета, обработчик уже мог записать его. Публикуйте результат после успешного завершения чтения всей выгрузки.
 
-Сверка образца с PostgreSQL и запуск автономных тестов
+Сверка образцов с PostgreSQL и запуск автономных тестов
 
 ```sh
 psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_fixed.sql \
   | cmp - crates/transcolumn/tests/fixtures/pg_copy_fixed.bin
+psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_timestamps.sql \
+  | cmp - crates/transcolumn/tests/fixtures/pg_copy_timestamps.bin
 cargo test --locked -p transcolumn --features pg-copy-arrow --test pg_copy_arrow
 ```
 

@@ -6,9 +6,9 @@ use anyhow::{Result, bail};
 use arrow_array::{
     Array, RecordBatch,
     cast::AsArray,
-    types::{Int32Type, Int64Type},
+    types::{Int32Type, Int64Type, TimestampMicrosecondType},
 };
-use arrow_schema::{DataType, Field, Schema, SchemaRef, extension::Uuid};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit, extension::Uuid};
 use transcolumn::pg_copy::{CHUNK_SIZE, read_binary_copy_batches};
 
 // PostgreSQL 16.2 output of fixtures/pg_copy_fixed.sql.
@@ -146,6 +146,98 @@ fn append_row(input: &mut Vec<u8>, fields: &[&[u8]]) {
 }
 
 #[test]
+fn postgres_timestamps_keep_wall_time_and_distinct_instants_across_dst() -> Result<()> {
+    let sample = include_bytes!("fixtures/pg_copy_timestamps.bin");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "wall",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new(
+            "instant",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+    ]));
+    // One microsecond on either side of the Unix and PostgreSQL epochs.
+    let mut wall = vec![
+        Some(-1),
+        Some(0),
+        Some(1),
+        Some(946_684_799_999_999),
+        Some(946_684_800_000_000),
+        Some(946_684_800_000_001),
+        None,
+    ];
+    let mut instant = wall.clone();
+    wall.extend([
+        Some(1_730_597_400_123_456),
+        Some(1_730_597_400_123_456),
+        None,
+    ]);
+    instant.extend([
+        Some(1_730_611_800_123_456),
+        Some(1_730_615_400_123_456),
+        Some(1_735_689_600_000_000),
+    ]);
+    for size in [1, 4, 10] {
+        let mut offset = 0;
+        let rows = read_binary_copy_batches(&sample[..], schema.clone(), size, |batch| {
+            assert_eq!(batch.schema(), schema);
+            let end = offset + batch.num_rows();
+            for (column, expected) in batch.columns().iter().zip([&wall, &instant]) {
+                let array = column.as_primitive::<TimestampMicrosecondType>();
+                assert_eq!(array.iter().collect::<Vec<_>>(), expected[offset..end]);
+            }
+            offset = end;
+            Ok(())
+        })?;
+        assert_eq!((rows, offset), (10, 10));
+    }
+    Ok(())
+}
+
+#[test]
+fn timestamps_check_postgres_limits_infinities_and_unix_overflow() -> Result<()> {
+    let min_pg = -211_813_488_000_000_000i64;
+    let max_for_arrow = i64::MAX - 946_684_800_000_000;
+    let mut input = HEADER.to_vec();
+    for value in [min_pg, max_for_arrow] {
+        append_row(&mut input, &[&value.to_be_bytes()]);
+    }
+    input.extend((-1i16).to_be_bytes());
+    for zone in [None, Some("UTC".into())] {
+        let ty = DataType::Timestamp(TimeUnit::Microsecond, zone);
+        let schema = Schema::new(vec![Field::new("ts", ty.clone(), false)]);
+        let rows = read_binary_copy_batches(&input[..], Arc::new(schema), 2, |batch| {
+            let array = batch.column(0).as_primitive::<TimestampMicrosecondType>();
+            assert_eq!(
+                array.values().as_ref(),
+                &[-210_866_803_200_000_000, i64::MAX]
+            );
+            Ok(())
+        })?;
+        assert_eq!(rows, 2);
+        for (value, reason) in [
+            (i64::MIN, "-infinity"),
+            (i64::MAX, "infinity"),
+            (min_pg - 1, "PostgreSQL range"),
+            (9_223_371_331_200_000_000, "PostgreSQL range"),
+            (max_for_arrow + 1, "Unix microseconds"),
+        ] {
+            let err = single_field(ty.clone(), Some(&value.to_be_bytes())).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("row 1, column 1") && message.contains(reason),
+                "{message}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn chunks_share_one_offset_per_value_and_batches_own_their_buffers() -> Result<()> {
     let text = format!("{}язык", "x".repeat(CHUNK_SIZE - 1));
     let bytes = [0, 255].repeat(CHUNK_SIZE);
@@ -220,6 +312,11 @@ fn rejects_wrong_lengths_invalid_booleans_and_unexpected_nulls() {
         (DataType::Int64, 8),
         (DataType::Boolean, 1),
         (DataType::FixedSizeBinary(16), 16),
+        (DataType::Timestamp(TimeUnit::Microsecond, None), 8),
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            8,
+        ),
     ] {
         for len in [0, width - 1, width + 1, CHUNK_SIZE + width] {
             let err = single_field(ty.clone(), Some(&vec![0; len])).unwrap_err();
@@ -241,7 +338,13 @@ fn validates_schema_and_batch_size_even_without_rows() -> Result<()> {
     let read = |schema, size| read_binary_copy_batches(&empty[..], schema, size, |_| panic!());
     assert_eq!(read(schema(), 1)?, 0);
     assert!(read(schema(), 0).is_err());
-    for ty in [DataType::FixedSizeBinary(15), DataType::Float64] {
+    for ty in [
+        DataType::FixedSizeBinary(15),
+        DataType::Float64,
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+        DataType::Timestamp(TimeUnit::Microsecond, Some("America/New_York".into())),
+    ] {
         assert!(read(Arc::new(Schema::new(vec![Field::new("col", ty, true)])), 1).is_err());
     }
     Ok(())
