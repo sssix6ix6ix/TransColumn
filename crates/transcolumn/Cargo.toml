@@ -58,6 +58,8 @@ z85 = { optional = true, version = "3.0.7" }
 serde = { optional = true, version = "1", features = ["derive"] }
 # Generate a fresh v4 identifier for each Delta deletion vector file.
 uuid = { optional = true, version = "1", features = ["v4"] }
+# Deduplicate v2 position deletes and serialize portable Roaring64 for Puffin DVs.
+roaring = { optional = true, version = "0.11.5" }
 
 [features]
 # Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
@@ -69,7 +71,7 @@ fsst = ["dep:vortex-fsst-codec", "dep:lance-fsst"]
 vortex = ["dep:vortex", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema"]
 # Expose parquet-rs bit unpacking for ALP vectors in decompressed pages.
 alp = ["vortex", "dep:bytes", "parquet/experimental"]
-dv = ["dep:z85", "dep:serde", "dep:uuid"]
+dv = ["dep:z85", "dep:serde", "dep:uuid", "dep:roaring"]
 
 [dev-dependencies]
 # Read portable Roaring bitmaps in the Delta and Iceberg reference vectors.

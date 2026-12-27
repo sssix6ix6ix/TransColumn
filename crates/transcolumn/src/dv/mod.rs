@@ -1,11 +1,16 @@
-//! Direct transfer of portable deletion vectors between Delta and Iceberg v3 Puffin.
+//! Create Iceberg v3 Puffin deletion vectors and transfer portable DVs to and from Delta.
 mod delta;
 mod portable;
+mod positions;
+mod puffin;
 
 pub use delta::{DeltaSidecar, DeltaTarget, PuffinVector, to_delta};
+pub use positions::{
+    DeleteContent, FileScope, V2DataFile, V2DeleteFile, position_deletes_to_puffin,
+};
 
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
+use puffin::{Puffin, Record};
 use std::ops::Range;
 
 const ROW_POSITION_ID: i32 = 2147483645;
@@ -61,53 +66,40 @@ pub fn to_puffin(
     let (payload, record) = match dv.storage {
         Storage::External { file, offset } => {
             let frame = external(file, offset, size)?;
-            (frame_payload(frame)?, Some(frame))
+            (frame_payload(frame)?, Record::Framed(frame))
         }
         Storage::Inline(text) => {
             decoded = inline(text, size)?;
-            (decoded.as_slice(), None)
+            (decoded.as_slice(), Record::Inline(&decoded))
         }
     };
     portable::validate(payload, dv.cardinality, target.rows)?;
 
-    let length = payload.len() + 8;
-    let metadata = footer(length, target.uri, dv.cardinality)?;
-    let footer_size = i32::try_from(metadata.len())?;
-    let mut output = Vec::new();
-    output.try_reserve_exact(
-        length
-            .checked_add(metadata.len() + 20)
-            .context("Puffin size")?,
-    )?;
-    output.extend_from_slice(b"PFA1");
-    if let Some(frame) = record {
-        output.extend_from_slice(frame);
-    } else {
-        output.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        output.extend_from_slice(payload);
-        output.extend_from_slice(&crc32fast::hash(payload).to_be_bytes());
-    }
-    output.extend_from_slice(b"PFA1");
-    output.extend_from_slice(&metadata);
-    output.extend_from_slice(&footer_size.to_le_bytes());
-    output.extend_from_slice(&[0; 4]); // Uncompressed footer, no other flags.
-    output.extend_from_slice(b"PFA1");
-    Ok(output)
+    let mut output = Puffin::new();
+    output.push(target.uri, dv.cardinality, record)?;
+    output.finish()
 }
 
-fn check_binding(source: DataFile<'_>, target: DataFile<'_>, ranges: &[Range<u64>]) -> Result<()> {
-    ensure!(source == target, "data file, version or row count changed");
+fn check_identity(source: DataFile<'_>) -> Result<()> {
     ensure!(
         !source.version.trim().is_empty(),
         "missing immutable file version"
     );
+    check_uri(source.uri)
+}
+
+fn check_uri(uri: &str) -> Result<()> {
     ensure!(
-        source
-            .uri
-            .split_once("://")
+        uri.split_once("://")
             .is_some_and(|(scheme, path)| !scheme.is_empty() && !path.trim().is_empty()),
         "expected a fully qualified data file URI"
     );
+    Ok(())
+}
+
+fn check_binding(source: DataFile<'_>, target: DataFile<'_>, ranges: &[Range<u64>]) -> Result<()> {
+    ensure!(source == target, "data file, version or row count changed");
+    check_identity(source)?;
     let mut next = 0;
     for range in ranges {
         ensure!(
@@ -165,17 +157,4 @@ fn inline(text: &str, size: usize) -> Result<Vec<u8>> {
     );
     data.truncate(size);
     Ok(data)
-}
-
-fn footer(length: usize, uri: &str, count: u64) -> Result<Vec<u8>> {
-    let metadata = json!({"blobs": [{
-        "type": "deletion-vector-v1",
-        "fields": [ROW_POSITION_ID],
-        "snapshot-id": -1,
-        "sequence-number": -1,
-        "offset": 4,
-        "length": length,
-        "properties": {"referenced-data-file": uri, "cardinality": count.to_string()}
-    }]});
-    Ok(serde_json::to_vec(&metadata)?)
 }
