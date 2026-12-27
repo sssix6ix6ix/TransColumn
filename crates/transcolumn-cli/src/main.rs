@@ -52,6 +52,8 @@ enum Codec {
     Uncompressed,
     Zstd,
     Snappy,
+    Gzip,
+    Brotli,
     #[value(alias = "lz4_raw")]
     Lz4Raw,
 }
@@ -61,6 +63,8 @@ impl From<Codec> for Compression {
         match codec {
             Codec::Uncompressed => Self::Uncompressed,
             Codec::Snappy => Self::Snappy,
+            Codec::Gzip => Self::Gzip,
+            Codec::Brotli => Self::Brotli,
             Codec::Zstd => Self::Zstd,
             Codec::Lz4Raw => Self::Lz4Raw,
         }
