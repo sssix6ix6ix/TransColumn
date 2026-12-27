@@ -1,16 +1,24 @@
 use super::{CopyEvent, read_binary_copy};
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{
-    ArrayRef, RecordBatch, RecordBatchOptions,
-    builder::{ArrayBuilder, BooleanBuilder, FixedSizeBinaryBuilder, Int32Builder, Int64Builder},
+    ArrayRef, RecordBatch, RecordBatchOptions, StringArray,
+    builder::{
+        ArrayBuilder, BinaryBuilder, BooleanBuilder, FixedSizeBinaryBuilder, Int32Builder,
+        Int64Builder,
+    },
 };
 use arrow_schema::{DataType, Field, SchemaRef, extension::Uuid};
-use std::io::Read;
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+};
 
 /// Decode a PostgreSQL binary COPY export into Arrow batches of at most `batch_size` rows.
 ///
 /// Supply the COPY columns in wire order as Int32 (INTEGER), Int64 (BIGINT),
-/// Boolean (BOOLEAN) or FixedSizeBinary(16) (UUID, optionally marked arrow.uuid).
+/// Boolean (BOOLEAN), FixedSizeBinary(16) (UUID, optionally marked arrow.uuid),
+/// Utf8 (TEXT in UTF-8) or Binary (BYTEA). Each variable-width column must fit
+/// within i32::MAX bytes of values per batch.
 /// The schema, including nullability, is preserved. Legacy rows with OIDs are rejected.
 ///
 /// Returns the total row count. No empty batches are emitted. As with [`read_binary_copy`],
@@ -36,13 +44,11 @@ pub fn read_binary_copy_batches(
                 data,
                 remaining,
             } => {
-                // Every supported value fits in one chunk. Reject oversized fields immediately.
-                ensure!(remaining == 0, "oversized fixed-width COPY field");
                 ensure!(
                     data.is_some() || column.is_nullable(),
                     "NULL in non-nullable column"
                 );
-                columns[index].append(data)?;
+                columns[index].append(data, remaining)?;
             }
             CopyEvent::RowEnd { oid } => {
                 ensure!(oid.is_none(), "COPY batches do not support legacy OIDs");
@@ -62,7 +68,15 @@ pub fn read_binary_copy_batches(
 }
 
 fn finish_batch(schema: &SchemaRef, columns: &mut [Column], rows: usize) -> Result<RecordBatch> {
-    let arrays = columns.iter_mut().map(Column::finish).collect();
+    let arrays = columns
+        .iter_mut()
+        .enumerate()
+        .map(|(index, column)| {
+            column.finish().with_context(|| {
+                format!("COPY column {} ({})", index + 1, schema.field(index).name())
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     // Explicit row count also preserves COPY rows with no columns.
     let options = RecordBatchOptions::new().with_row_count(Some(rows));
     Ok(RecordBatch::try_new_with_options(
@@ -77,6 +91,8 @@ enum Column {
     Bigint(Int64Builder),
     Boolean(BooleanBuilder),
     Uuid(FixedSizeBinaryBuilder),
+    Text(BinaryBuilder),
+    Bytea(BinaryBuilder),
 }
 
 impl Column {
@@ -92,12 +108,30 @@ impl Column {
             DataType::FixedSizeBinary(16) => {
                 Self::Uuid(FixedSizeBinaryBuilder::with_capacity(0, 16))
             }
+            DataType::Utf8 => Self::Text(BinaryBuilder::with_capacity(0, 0)),
+            DataType::Binary => Self::Bytea(BinaryBuilder::with_capacity(0, 0)),
             ty => bail!("unsupported COPY type {ty}"),
         })
     }
 
-    fn append(&mut self, data: Option<&[u8]>) -> Result<()> {
+    fn append(&mut self, data: Option<&[u8]>, remaining: usize) -> Result<()> {
         match (self, data) {
+            (Self::Text(b) | Self::Bytea(b), None) => b.append_null(),
+            (Self::Text(b) | Self::Bytea(b), Some(bytes)) => {
+                // The chunk and remainder partition a non-negative i32 wire length.
+                // Check the final offset before growing the buffer, even on the first chunk.
+                ensure!(
+                    bytes.len() + remaining <= i32::MAX as usize - b.values_slice().len(),
+                    "COPY column exceeds Arrow's i32 offset limit, reduce the batch size"
+                );
+                if remaining == 0 {
+                    // Only the final chunk commits an offset and validity bit, even if empty.
+                    b.append_value(bytes);
+                } else {
+                    b.write_all(bytes)?;
+                }
+            }
+            _ if remaining != 0 => bail!("oversized fixed-width COPY field"),
             (Self::Integer(b), None) => b.append_null(),
             (Self::Bigint(b), None) => b.append_null(),
             (Self::Boolean(b), None) => b.append_null(),
@@ -122,12 +156,16 @@ impl Column {
         Ok(())
     }
 
-    fn finish(&mut self) -> ArrayRef {
-        match self {
+    fn finish(&mut self) -> Result<ArrayRef> {
+        Ok(match self {
             Self::Integer(b) => ArrayBuilder::finish(b),
             Self::Bigint(b) => ArrayBuilder::finish(b),
             Self::Boolean(b) => ArrayBuilder::finish(b),
             Self::Uuid(b) => ArrayBuilder::finish(b),
-        }
+            Self::Bytea(b) => ArrayBuilder::finish(b),
+            // Reuse the buffers and validate UTF-8 and character boundaries at
+            // field offsets. A code point may span chunks, but never two rows.
+            Self::Text(b) => Arc::new(StringArray::try_from_binary(b.finish())?),
+        })
     }
 }
