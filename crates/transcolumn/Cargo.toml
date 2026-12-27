@@ -52,8 +52,12 @@ vortex = { optional = true, version = "=0.99.0", default-features = false, featu
 arrow-array = { optional = true, version = "60.3" }
 # Check timestamp units and decimal scales against Parquet before using Arrow hints.
 arrow-schema = { optional = true, version = "60.3" }
-# Decode Delta inline deletion vectors before adding the Puffin framing.
+# Decode inline Delta vectors and encode relative sidecar UUIDs.
 z85 = { optional = true, version = "3.0.7" }
+# Reject missing, duplicate and mistyped fields while parsing Puffin blob metadata.
+serde = { optional = true, version = "1", features = ["derive"] }
+# Generate a fresh v4 identifier for each Delta deletion vector file.
+uuid = { optional = true, version = "1", features = ["v4"] }
 
 [features]
 # Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
@@ -65,7 +69,7 @@ fsst = ["dep:vortex-fsst-codec", "dep:lance-fsst"]
 vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 # Expose parquet-rs bit unpacking for ALP vectors in decompressed pages.
 alp = ["vortex", "dep:bytes", "parquet/experimental"]
-dv = ["dep:z85"]
+dv = ["dep:z85", "dep:serde", "dep:uuid"]
 
 [dev-dependencies]
 # Read portable Roaring bitmaps in the Delta and Iceberg reference vectors.
