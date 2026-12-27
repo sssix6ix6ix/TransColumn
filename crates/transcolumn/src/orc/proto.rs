@@ -68,6 +68,8 @@ pub(super) struct StripeFooter {
 pub(super) struct Column {
     #[prost(int32, optional, tag = "1")]
     pub encoding: Option<i32>,
+    #[prost(uint32, optional, tag = "2")]
+    pub dictionary_size: Option<u32>,
 }
 
 #[derive(Message, Clone)]

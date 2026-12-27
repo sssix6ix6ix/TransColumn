@@ -23,7 +23,7 @@ enum Command {
     },
     /// Encode Arrow IPC file batches as Parquet row groups.
     IpcToParquet { input: PathBuf, output: PathBuf },
-    /// Convert flat ORC Direct string columns to Parquet delta-length pages.
+    /// Convert flat ORC Direct and Dictionary string columns to Parquet.
     OrcToParquet { input: PathBuf, output: PathBuf },
     /// Decode flat Parquet row groups into an Arrow IPC file.
     ParquetToIpc { input: PathBuf, output: PathBuf },

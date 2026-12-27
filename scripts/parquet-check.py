@@ -147,12 +147,64 @@ def check_orc(root):
     orc.write_table(empty, source)
     orc_sample(source, result)
     check(result, empty)
-    # A dictionary DATA stream contains indexes, never UTF-8 payload bytes.
-    source, result = root / "dict.orc", root / "dict.parquet"
-    orc.write_table(pa.table({"s": ["repeat"] * 1024}), source, dictionary_key_size_threshold=1)
+    check_orc_dictionary(root)
+    source, result = root / "unsupported.orc", root / "unsupported.parquet"
+    orc.write_table(pa.table({"s": ["repeat"] * 1024, "id": range(1024)}), source,
+                    dictionary_key_size_threshold=1)
     rejected = subprocess.run([CLI, "orc-to-parquet", source, result], capture_output=True)
-    if not rejected.returncode or b"expected ORC DIRECT" not in rejected.stderr or result.exists():
-        raise ValueError("ORC dictionary was not rejected safely")
+    if not rejected.returncode or b"expected flat ORC STRING column 2" not in rejected.stderr or result.exists():
+        raise ValueError("unsupported ORC schema was not rejected safely")
+
+
+def check_orc_dictionary(root):
+    # Each stripe has its own dictionary. Keys change meaning across stripes
+    # and NULLs skip a key, including across the writer's batch boundary.
+    n = 40960
+    values = [None if i % 7 == 1 else ["東京", "", "z\x00a", f"город {i // 1024}"][i % 4]
+              for i in range(n)]
+    table = pa.table({"unique": [f"row-{i}" for i in range(n)], "city": values,
+                      "single": [""] * n, "missing": pa.nulls(n, type=pa.string())})
+    for version, codec in [("0.11", "uncompressed"), ("0.12", "uncompressed"),
+                           ("0.12", "snappy"), ("0.12", "zstd"), ("0.12", "lz4")]:
+        source = root / f"dict-{version}-{codec}.orc"
+        output = source.with_suffix(".parquet")
+        orc.write_table(table, source, file_version=version, compression=codec,
+                        stripe_size=131072, dictionary_key_size_threshold=0.5)
+        reader = orc.ORCFile(source)
+        _, reused, _ = orc_sample(source, output)
+        check(output, table)
+        expected = table.column(0).chunk(0).buffers()[2].size if codec == "uncompressed" else 0
+        if reused != expected:
+            raise ValueError("dictionary keys or entries counted as reused string bytes")
+        if codec == "uncompressed" and reader.nstripes < 2:
+            raise ValueError("expected multiple ORC dictionaries")
+        metadata = pq.read_metadata(output)
+        if metadata.num_row_groups != reader.nstripes:
+            raise ValueError("lost ORC stripe")
+        for i in range(reader.nstripes):
+            group = metadata.row_group(i)
+            if "DELTA_LENGTH_BYTE_ARRAY" not in group.column(0).encodings:
+                raise ValueError("mixed ORC stripe lost Direct encoding")
+            column = group.column(1)
+            if not column.has_dictionary_page or "RLE_DICTIONARY" not in column.encodings:
+                raise ValueError("missing Parquet dictionary or dictionary indexes")
+            stripe = reader.read_stripe(i)
+            if group.num_rows != stripe.num_rows or column.statistics.null_count != stripe.column(1).null_count:
+                raise ValueError("inconsistent ORC stripe boundaries or NULL count")
+        print("ORC Dictionary OK", version, codec, reader.nstripes, "stripes", flush=True)
+
+    # Force the first 4096 distinct entries past parquet-rs's default 1 MiB
+    # threshold. The remaining entries must still fit in the same dictionary.
+    entries = [f"key-{i}-" + "x" * 300 for i in range(5000)]
+    table = pa.table({"s": entries * 4})
+    source, output = root / "large-dict.orc", root / "large-dict.parquet"
+    orc.write_table(table, source, dictionary_key_size_threshold=1)
+    orc_sample(source, output)
+    check(output, table)
+    column = pq.read_metadata(output).row_group(0).column(0)
+    plain_size = sum(4 + len(s.encode()) for s in entries)
+    if not column.has_dictionary_page or column.data_page_offset - column.dictionary_page_offset < plain_size:
+        raise ValueError("incomplete large ORC dictionary")
 
 
 def benchmark_orc(root, runs, rows):
