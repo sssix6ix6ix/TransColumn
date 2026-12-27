@@ -38,6 +38,8 @@ arrow-ipc = { optional = true, version = "60.3", features = ["lz4", "zstd"] }
 bytes = { optional = true, version = "1" }
 # Decode ORC descriptors and the Lance file, column and page metadata.
 prost = { optional = true, version = "0.14" }
+# Borrow aligned Lance Flat payloads as Int32 slices without a value copy.
+bytemuck = { optional = true, version = "1" }
 # Wrap ORC DATA, offsets and PRESENT in a checked Arrow string view.
 arrow-buffer = { optional = true, version = "60.3" }
 # Compress Arrow columns and persist mixed physical arrays.
@@ -52,6 +54,7 @@ arrow-schema = { optional = true, version = "60.3" }
 ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 orc = ["ipc", "dep:arrow-buffer", "dep:prost"]
 lance = ["dep:prost"]
+lance-delta = ["lance", "ipc", "dep:bytemuck"]
 vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 
 [dev-dependencies]
@@ -61,6 +64,10 @@ parquet = { version = "60.3", default-features = false, features = ["arrow", "ar
 [[example]]
 name = "lance_blocks"
 required-features = ["lance"]
+
+[[example]]
+name = "lance_delta"
+required-features = ["lance-delta"]
 
 [[example]]
 required-features = ["vortex"]

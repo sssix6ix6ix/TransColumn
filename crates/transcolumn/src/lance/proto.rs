@@ -15,16 +15,45 @@ pub(super) struct Descriptor {
 pub(super) struct Schema {
     #[prost(message, repeated, tag = "1")]
     pub fields: Vec<Field>,
+    // Only presence matters for the direct path. Keep map entries opaque.
+    #[prost(bytes, repeated, tag = "5")]
+    pub metadata: Vec<Vec<u8>>,
 }
 
 #[derive(Message)]
 pub(super) struct Field {
+    #[prost(string, tag = "2")]
+    pub name: String,
     #[prost(int32, tag = "4")]
     pub parent: i32,
     #[prost(string, tag = "5")]
     pub logical_type: String,
     #[prost(bool, tag = "6")]
     pub nullable: bool,
+    #[prost(string, tag = "9")]
+    pub extension: String,
+    #[prost(bytes, repeated, tag = "10")]
+    pub metadata: Vec<Vec<u8>>,
+    #[prost(bool, tag = "12")]
+    pub primary_key: bool,
+    #[prost(uint32, tag = "13")]
+    pub primary_position: u32,
+    #[prost(bool, tag = "14")]
+    pub clustering_key: bool,
+    #[prost(uint32, tag = "15")]
+    pub clustering_position: u32,
+}
+
+#[cfg(feature = "lance-delta")]
+impl Field {
+    pub fn annotated(&self) -> bool {
+        !self.metadata.is_empty()
+            || !self.extension.is_empty()
+            || self.primary_key
+            || self.primary_position != 0
+            || self.clustering_key
+            || self.clustering_position != 0
+    }
 }
 
 #[derive(Message)]

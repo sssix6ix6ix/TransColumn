@@ -1,4 +1,4 @@
-use super::proto::{Column, Descriptor, Encoding, Location};
+use super::proto::{Column, Descriptor, Encoding, Location, Schema};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::ops::Range;
@@ -42,7 +42,7 @@ pub(super) struct File<'a> {
     pub data: &'a [u8],
     pub minor_version: u8,
     pub rows: u64,
-    pub nullable: bool,
+    pub schema: Schema,
     pub column: Column,
 }
 
@@ -94,7 +94,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<File<'_>> {
         data,
         minor_version: footer[34],
         rows: descriptor.rows,
-        nullable: field.nullable,
+        schema,
         column,
     })
 }
