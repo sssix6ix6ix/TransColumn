@@ -1,5 +1,5 @@
 //! File-to-file conversions via Arrow record batches.
-mod utf8;
+pub(crate) mod utf8;
 
 use std::{
     collections::HashSet,
@@ -29,7 +29,7 @@ use parquet::{
     },
 };
 
-fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let mut file =
         tempfile::NamedTempFile::new_in(output.parent().context("missing output name")?)?;
     write(file.as_file_mut())?;

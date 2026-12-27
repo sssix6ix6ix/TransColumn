@@ -32,6 +32,10 @@ parquet = { optional = true, version = "60.3", default-features = false, feature
 arrow-ipc = { optional = true, version = "60.3", features = ["lz4", "zstd"] }
 # ChunkReader returns Bytes for random reads of encoded column ranges.
 bytes = { optional = true, version = "1" }
+# Decode the ORC postscript, footer and stripe descriptors as protobuf.
+prost = { optional = true, version = "0.14" }
+# Wrap ORC DATA, offsets and PRESENT in a checked Arrow string view.
+arrow-buffer = { optional = true, version = "60.3" }
 # Compress Arrow columns and persist mixed physical arrays.
 vortex = { optional = true, version = "=0.99.0", default-features = false, features = ["files", "smol"] }
 # Compare the recovered run ends and dictionary codes with Arrow arrays.
@@ -42,6 +46,7 @@ arrow-schema = { optional = true, version = "60.3" }
 [features]
 # Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
 ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+orc = ["ipc", "dep:arrow-buffer", "dep:prost"]
 vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 
 [dev-dependencies]

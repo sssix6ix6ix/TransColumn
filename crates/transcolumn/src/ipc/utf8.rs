@@ -3,6 +3,7 @@
 use std::{
     io::{self, Read},
     ops::Range,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -150,12 +151,31 @@ struct Page<'a> {
     nulls: i64,
 }
 
+// Batch the non-null lengths so timing the delta encoder needs one clock
+// interval per page and excludes statistics, levels and payload I/O.
+struct Lengths {
+    pending: Vec<i32>,
+    encoder: DeltaBitPackEncoder<Int32Type>,
+    elapsed: Duration,
+}
+
+impl Lengths {
+    fn encode(&mut self) -> Result<Bytes> {
+        let start = Instant::now();
+        self.encoder.put(&self.pending)?;
+        let encoded = self.encoder.flush_buffer()?;
+        self.elapsed += start.elapsed();
+        self.pending.clear();
+        Ok(encoded)
+    }
+}
+
 fn encode_page<'a>(
     strings: &'a StringArray,
     values: &Bytes,
     rows: Range<usize>,
     optional: bool,
-    lengths: &mut DeltaBitPackEncoder<Int32Type>,
+    lengths: &mut Lengths,
 ) -> Result<Page<'a>> {
     let offsets = strings.value_offsets();
     let payload = values.slice(offsets[rows.start] as usize..offsets[rows.end] as usize);
@@ -172,14 +192,14 @@ fn encode_page<'a>(
             levels.put_with_observer(&[i16::from(valid)], |_, _| {});
         }
         if valid {
-            lengths.put(&[offsets[i + 1] - offsets[i]])?;
+            lengths.pending.push(offsets[i + 1] - offsets[i]);
             bounds.add(strings.value(i).as_bytes());
         } else {
             nulls += 1;
         }
     }
     let levels = levels.map(LevelEncoder::consume).unwrap_or_default();
-    let sizes = lengths.flush_buffer()?;
+    let sizes = lengths.encode()?;
     let header = header(rows.len(), levels.len() + sizes.len() + payload.len())?;
     Ok(Page {
         prefix: [header, levels.into(), sizes],
@@ -189,13 +209,15 @@ fn encode_page<'a>(
     })
 }
 
-pub(super) struct Chunk {
+pub(crate) struct Chunk {
     parts: Vec<Bytes>,
     close: ColumnCloseResult,
+    #[cfg(feature = "orc")]
+    pub(crate) length_time: Duration,
 }
 
 impl Chunk {
-    pub(super) fn append(
+    pub(crate) fn append(
         self,
         group: &mut parquet::file::writer::SerializedRowGroupWriter<'_, &mut std::fs::File>,
     ) -> Result<()> {
@@ -204,7 +226,7 @@ impl Chunk {
     }
 }
 
-pub(super) fn try_encode(strings: &StringArray, desc: ColumnDescPtr) -> Result<Option<Chunk>> {
+pub(crate) fn try_encode(strings: &StringArray, desc: ColumnDescPtr) -> Result<Option<Chunk>> {
     if !compatible(strings) {
         return Ok(None);
     }
@@ -221,7 +243,11 @@ pub(super) fn try_encode(strings: &StringArray, desc: ColumnDescPtr) -> Result<O
     let mut bounds = Bounds::default();
     let mut total = 0i64;
     let mut start = 0;
-    let mut lengths = DeltaBitPackEncoder::<Int32Type>::new();
+    let mut lengths = Lengths {
+        pending: Vec::with_capacity(strings.len().min(DEFAULT_DATA_PAGE_ROW_COUNT_LIMIT)),
+        encoder: DeltaBitPackEncoder::new(),
+        elapsed: Duration::ZERO,
+    };
     while start < strings.len() {
         let mut end = start + 1;
         // Never split a value, even if a single string exceeds the byte target.
@@ -287,6 +313,8 @@ pub(super) fn try_encode(strings: &StringArray, desc: ColumnDescPtr) -> Result<O
         .build()?;
     Ok(Some(Chunk {
         parts,
+        #[cfg(feature = "orc")]
+        length_time: lengths.elapsed,
         close: ColumnCloseResult {
             metadata,
             bytes_written: total as u64,
@@ -320,7 +348,7 @@ mod tests {
         assert!(compatible(&strings));
         let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
         let desc = ArrowSchemaConverter::new().convert(&schema)?.column(0);
-        let Chunk { parts, close } = try_encode(&strings, desc)?.unwrap();
+        let Chunk { parts, close, .. } = try_encode(&strings, desc)?.unwrap();
         let payload = parts.last().unwrap();
         assert_eq!(payload.as_ref(), "東京".as_bytes());
         assert_eq!(payload.as_ptr(), source.value(3).as_ptr());

@@ -2135,6 +2135,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow-array",
+ "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "base64 0.22.1",
@@ -2144,6 +2145,7 @@ dependencies = [
  "parquet",
  "polars-arrow-format",
  "polars-parquet-format",
+ "prost",
  "renamore",
  "serde_json",
  "snap",
