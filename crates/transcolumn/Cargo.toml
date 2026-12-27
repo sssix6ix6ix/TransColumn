@@ -65,6 +65,10 @@ vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 alp = ["vortex", "dep:bytes", "parquet/experimental"]
 
 [dev-dependencies]
+# Read portable Roaring bitmaps in the Delta and Iceberg reference vectors.
+roaring = "0.11.5"
+# Decode the padded Z85 payload in Delta's inline reference descriptors.
+z85 = "3.0.7"
 # Independent Parquet reader/writer for tests and examples.
 parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "snap", "lz4", "zstd", "flate2-zlib-rs", "brotli", "crc"] }
 
