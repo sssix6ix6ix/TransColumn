@@ -1,5 +1,8 @@
 #![cfg(feature = "zarr")]
 
+#[path = "zarr/reshard.rs"]
+mod reshard;
+
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{Cursor, Read, Seek, SeekFrom};
