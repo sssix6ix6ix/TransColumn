@@ -61,6 +61,8 @@ lance = ["dep:prost"]
 lance-delta = ["lance", "ipc", "dep:bytemuck"]
 fsst = ["dep:vortex-fsst-codec", "dep:lance-fsst"]
 vortex = ["dep:vortex", "dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+# Expose parquet-rs bit unpacking for ALP vectors in decompressed pages.
+alp = ["vortex", "dep:bytes", "parquet/experimental"]
 
 [dev-dependencies]
 # Independent Parquet reader/writer for tests and examples.
@@ -86,3 +88,7 @@ required-features = ["vortex"]
 [[example]]
 name = "fsst"
 required-features = ["fsst"]
+
+[[example]]
+name = "alp"
+required-features = ["alp"]

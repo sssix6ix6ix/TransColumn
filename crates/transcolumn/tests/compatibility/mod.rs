@@ -1,3 +1,6 @@
+#[cfg(feature = "alp")]
+mod alp;
+
 use super::*;
 use parquet::{
     basic::{EdgeInterpolationAlgorithm, LogicalType, Repetition, Type as PhysicalType},
