@@ -18,6 +18,9 @@ pub enum Compression {
 }
 
 impl Compression {
+    pub(crate) const BROTLI_QUALITY: u32 = 5;
+    pub(crate) const ZSTD_LEVEL: i32 = 3;
+
     pub(in crate::parquet) fn id(self) -> Codec {
         match self {
             Self::Uncompressed => Codec::UNCOMPRESSED,
@@ -40,12 +43,13 @@ impl Compression {
                 encoder.finish()?
             }
             Self::Brotli => {
-                let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+                let mut encoder =
+                    brotli::CompressorWriter::new(Vec::new(), 4096, Self::BROTLI_QUALITY, 22);
                 encoder.write_all(bytes)?;
                 encoder.finish()?
             }
             Self::Lz4Raw => lz4_flex::block::compress(bytes),
-            Self::Zstd => zstd::bulk::compress(bytes, 3)?,
+            Self::Zstd => zstd::bulk::compress(bytes, Self::ZSTD_LEVEL)?,
         })
     }
 }

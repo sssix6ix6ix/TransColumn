@@ -15,9 +15,12 @@ import pyarrow as pa
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
-from parquet_fixtures import set_cpp_writer
+from parquet_fixtures import generate, set_cpp_writer
 
 CLI = Path(__file__).resolve().parents[1] / "target/release/transcolumn"
+# PyArrow calls Parquet LZ4_RAW "LZ4" and writes UNCOMPRESSED as "NONE".
+CODECS = {"uncompressed": "UNCOMPRESSED", "snappy": "SNAPPY", "zstd": "ZSTD",
+          "lz4-raw": "LZ4", "gzip": "GZIP", "brotli": "BROTLI"}
 
 
 def check(path, expected):
@@ -78,17 +81,14 @@ def check_ipc(root):
 
 
 def check_codecs(root):
-    # PyArrow calls Parquet LZ4_RAW "LZ4" and writes UNCOMPRESSED as "NONE".
-    codecs = {"uncompressed": "UNCOMPRESSED", "snappy": "SNAPPY", "zstd": "ZSTD",
-              "lz4-raw": "LZ4", "gzip": "GZIP", "brotli": "BROTLI"}
     table = pa.table({"id": range(2048), "s": [None, "", "東京", "a\x00b"] * 512})
-    for source, name in codecs.items():
+    for source, name in CODECS.items():
         path = root / f"source-{source}.parquet"
         pq.write_table(table, path, compression="NONE" if source == "uncompressed" else name,
                        row_group_size=1024, data_page_version="2.0", write_page_checksum=True,
                        write_page_index=True, use_dictionary=["s"])
         original = encodings(path, name)
-        for target, expected in codecs.items():
+        for target, expected in CODECS.items():
             out = root / f"{source}-to-{target}.parquet"
             subprocess.run([CLI, "convert", path, out, "--compression", target], check=True)
             check(out, table)
@@ -289,7 +289,7 @@ def interoperability(root):
                                    write_page_index=True, write_page_checksum=True)
             sources.append(path)
             tables.append(pq.read_table(path))
-            for codec in ["snappy", "zstd", "lz4-raw", "uncompressed", "gzip", "brotli"]:
+            for codec in CODECS:
                 out = root / f"{writer}-{i}-{codec}.parquet"
                 subprocess.run([CLI, "convert", path, out, "--compression", codec], check=True)
                 check(out, tables[-1])
@@ -336,6 +336,171 @@ def check_legacy_writer(root, version=None, legacy="version 1.5.1"):
         if result.returncode == 0 or b"incompatible created_by" not in result.stderr or out.exists():
             raise ValueError(f"{args[0]} did not reject incompatible writers: {result.stderr!r}")
     print("legacy writer compatibility OK", version or "current", flush=True)
+
+
+def unsupported_vortex_columns(root):
+    import vortex as vx
+
+    rank = pa.DictionaryArray.from_arrays(pa.array([2, 0, 2], pa.uint32()),
+                                          pa.array(["low", "medium", "high"]), ordered=True)
+    for index, (name, dtype, array) in enumerate([
+        ("stamp", "Timestamp", pa.array([1, None], pa.timestamp("s", tz="UTC"))),
+        ("clock", "Time32", pa.array([1, None], pa.time32("s"))),
+        ("date", "Date64", pa.array([86_400_000, None], pa.date64())),
+        ("span", "Duration", pa.array([1, None], pa.duration("us"))),
+        ("rank", "Dictionary", rank),
+    ]):
+        source, output = root / f"invalid-{index}.vortex", root / f"invalid-{index}.parquet"
+        vx.io.write(pa.table({name: array}), str(source), edition="unstable")
+        result = subprocess.run([CLI, "convert", source, output, "--compression", "snappy"],
+                                capture_output=True, text=True)
+        diagnostic = f"cannot preserve Vortex column {name} of type {dtype}"
+        if result.returncode != 1 or diagnostic not in result.stderr or output.exists():
+            raise ValueError(f"{name} must be rejected before publication: {result}")
+
+
+def invalid_vortex_values(root):
+    from decimal import Decimal
+    import vortex as vx
+
+    def reject(name, table, old, new, diagnostic):
+        source, output = root / f"{name}.vortex", root / f"{name}.parquet"
+        vx.io.write(table, str(source))
+        data = source.read_bytes()
+        if old not in data:
+            raise ValueError(f"{name}: missing fixture bytes")
+        source.write_bytes(data.replace(old, new, 1))
+        result = subprocess.run([CLI, "convert", source, output, "--compression", "snappy"],
+                                capture_output=True, text=True)
+        if result.returncode != 1 or diagnostic not in result.stderr or output.exists():
+            raise ValueError(f"{name}: expected rejection without publication: {result}")
+
+    reject("duplicate", pa.table({"fld1": [1, 2, 3], "fld2": [4, 5, 6]}),
+           b"fld2", b"fld1", "duplicate Vortex column fld1")
+    for dtype, bits in [(pa.decimal128(19), 72), (pa.decimal256(39), 144)]:
+        # Force full-width storage. The high bit would be lost in Parquet's
+        # shorter fixed-width representation for this declared precision.
+        value = 95 * 10 ** (dtype.precision - 2) + 123456789
+        prices = pa.array([Decimal(1), Decimal(value), Decimal(-value), None], dtype)
+        reject(f"decimal{dtype.precision}", pa.table({"price": prices}),
+               value.to_bytes(dtype.byte_width, "little"),
+               ((1 << bits) + 1).to_bytes(dtype.byte_width, "little"), "decimal precision")
+
+
+def zero_width_binary(root):
+    import vortex as vx
+
+    source, output = root / "width.vortex", root / "width.parquet"
+    for data in ([b"", None, b""], []):
+        vx.io.write(pa.table({"zero": pa.array(data, pa.binary(0))}), str(source), edition="preview")
+        result = subprocess.run([CLI, "convert", source, output, "--compression", "snappy"],
+                                capture_output=True, text=True)
+        diagnostic = "cannot preserve Vortex column zero of type FixedSizeBinary(0)"
+        if result.returncode != 1 or diagnostic not in result.stderr or output.exists():
+            raise ValueError(f"zero-width binary must be rejected before publication: {result}")
+        source.unlink()
+
+
+def compact_vortex(root):
+    import vortex as vx
+
+    source, output = root / "compact.vortex", root / "compact.parquet"
+    table = pa.table({"data": [("hello world 123456789" * 8 + str(i)).encode() for i in range(8192)]})
+    vx.io.VortexWriteOptions.compact().write(table, str(source))
+    subprocess.run([CLI, "convert", source, output, "--compression", "snappy"], check=True)
+    check(output, table)
+
+
+def bounded_binary_index(root):
+    import vortex as vx
+
+    # A maximum with an all-0xff prefix cannot be rounded up when truncated.
+    # After dictionary fallback every page would retain the full maximum.
+    source, output = root / "maxima.vortex", root / "maxima.parquet"
+    value = b"\xff" * ((1 << 20) + 1)
+    table = pa.table({"raw.bytes": [value] * 5, "index": range(5)})
+    vx.io.write(table, str(source))
+    subprocess.run([CLI, "convert", source, output, "--compression", "zstd"], check=True)
+    with pq.ParquetFile(output) as result:
+        group = result.metadata.row_group(0)
+        if group.column(0).has_column_index or output.stat().st_size >= len(value):
+            raise ValueError(f"unbounded binary page statistics: {output.stat().st_size} bytes")
+        if not group.column(1).has_column_index or not result.read().equals(table):
+            raise ValueError("lost numeric index or changed column data")
+
+
+def bounded_group_bytes(root):
+    import vortex as vx
+
+    # A short first row underestimates the cost of the remainder of the batch.
+    # Exceed the dictionary limit before repeating a long binary view.
+    values = pa.array([b"x"] + [str(i).encode() + b"_" * 12288 for i in range(128)])
+    codes = pa.array(list(range(129)) + [1] * (8192 - 129), pa.int32())
+    table = pa.table({"value": pa.DictionaryArray.from_arrays(codes, values)})
+    source, output = root / "repeats.vortex", root / "repeats.parquet"
+    vx.io.write(table, str(source))
+    subprocess.run([CLI, "convert", source, output, "--compression", "uncompressed"], check=True)
+    with pq.ParquetFile(output) as result:
+        if result.num_row_groups < 2:
+            raise ValueError("uncompressed row group was not split by bytes")
+        offset = 0
+        for batch in result.iter_batches(batch_size=1024):
+            expected = values.take(codes.slice(offset, batch.num_rows))
+            if not batch.column(0).equals(expected):
+                raise ValueError("repeated values changed")
+            offset += batch.num_rows
+        if offset != len(codes):
+            raise ValueError("repeated row count changed")
+
+
+def vortex_interoperability(root):
+    import vortex as vx
+
+    unsupported_vortex_columns(root)
+    invalid_vortex_values(root)
+    zero_width_binary(root)
+    compact_vortex(root)
+    bounded_group_bytes(root)
+    bounded_binary_index(root)
+    run_end = CLI.parent / "examples/run_end"
+    generate(root)
+    source = root / "mixed.vortex"
+    subprocess.run([run_end, root / "mixed.parquet", source], check=True)
+    with pa.ipc.open_file(root / "mixed.arrow") as reference:
+        if reference.num_record_batches < 2:
+            raise ValueError("expected multiple Vortex blocks")
+        expected = reference.read_all()
+
+    output = root / "restored.parquet"
+    nested = root / "nested.vortex"
+    # The forward run_end experiment accepts only flat, nonempty groups.
+    vx.io.write(pa.table({"items": [[1, 2], None]}), str(nested))
+    failure = subprocess.run([CLI, "convert", nested, output, "--compression", "snappy"],
+                             capture_output=True, text=True)
+    if (failure.returncode != 1 or "flat" not in failure.stderr
+            or "items" not in failure.stderr or output.exists()):
+        raise ValueError(f"expected a flat schema diagnostic without output: {failure}")
+
+    for codec, stored in CODECS.items():
+        result = root / f"restored-{codec}.parquet"
+        subprocess.run([CLI, "convert", source, result, "--compression", codec], check=True)
+        check(result, expected)
+        meta = pq.read_metadata(result)
+        if any(meta.row_group(i).column(j).compression != stored
+               for i in range(meta.num_row_groups) for j in range(meta.num_columns)):
+            raise ValueError(f"unexpected compression for {codec}")
+    empty = root / "empty.vortex"
+    schema = pa.schema([pa.field("payload", pa.binary())])
+    vx.io.write(schema.empty_table(), str(empty))
+    subprocess.run([CLI, "convert", empty, output, "--compression", "snappy"], check=True)
+    check(output, schema.empty_table())
+
+    before = output.read_bytes()
+    collision = subprocess.run([CLI, "convert", source, output, "--compression", "zstd"],
+                               capture_output=True, text=True)
+    if collision.returncode != 1 or output.read_bytes() != before:
+        raise ValueError(f"expected existing destination to be preserved: {collision}")
+    print("Vortex OK", expected.num_rows, f"rows, {len(CODECS)} codecs, nested schema rejected, empty file, no overwrite")
 
 
 def measure(command, output, *, conversion_timer=False):
@@ -525,6 +690,7 @@ with duckdb.connect(config={"threads": 1}) as db:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vortex", action="store_true", help="also check the run_end Vortex files")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--runs", type=int, default=0)
     mode.add_argument("--group-runs", type=int, default=0, help="benchmark whole row groups")
@@ -548,6 +714,8 @@ if __name__ == "__main__":
         check_ipc(Path(tmp))
         check_utf8(Path(tmp))
         check_orc(Path(tmp))
+        if args.vortex:
+            vortex_interoperability(Path(tmp))
         if args.orc_runs:
             benchmark_orc(Path(tmp), args.orc_runs, args.rows)
         if args.group_runs:

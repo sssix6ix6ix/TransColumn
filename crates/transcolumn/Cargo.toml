@@ -46,8 +46,8 @@ vortex-fsst-codec = { package = "fsst-rs", optional = true, version = "=0.7.0" }
 lance-fsst = { package = "fsst", optional = true, version = "=15.0.0" }
 # Wrap ORC DATA, offsets and PRESENT in a checked Arrow string view.
 arrow-buffer = { optional = true, version = "60.3" }
-# Compress Arrow columns and persist mixed physical arrays.
-vortex = { optional = true, version = "=0.99.0", default-features = false, features = ["files", "smol"] }
+# Compress Arrow columns and read Zstd arrays from the Vortex compact writer.
+vortex = { optional = true, version = "=0.99.0", default-features = false, features = ["files", "smol", "zstd"] }
 # Compare the recovered run ends and dictionary codes with Arrow arrays.
 arrow-array = { optional = true, version = "60.3" }
 # Check timestamp units and decimal scales against Parquet before using Arrow hints.

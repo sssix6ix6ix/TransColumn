@@ -10,7 +10,7 @@ name = "transcolumn"
 path = "src/main.rs"
 
 [dependencies]
-transcolumn = { path = "../transcolumn", features = ["ipc", "orc"] }
+transcolumn = { path = "../transcolumn", features = ["ipc", "orc", "vortex"] }
 # Parse subcommands, paths and typed options.
 clap = { version = "4", features = ["derive"] }
 
