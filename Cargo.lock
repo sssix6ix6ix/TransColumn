@@ -2320,6 +2320,7 @@ dependencies = [
  "fsst-rs",
  "lz4_flex",
  "parquet",
+ "pco",
  "polars-arrow-format",
  "polars-parquet-format",
  "prost",
