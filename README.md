@@ -179,6 +179,54 @@ psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_numeric
 cargo test --locked -p transcolumn --features pg-copy-arrow --test pg_copy_arrow
 ```
 
+### ClickHouse Native → Arrow
+
+С возможностью `clickhouse-native` функция `read_block` читает один блок из `arrow_buffer::Buffer` и возвращает `RecordBatch`. Пример для файла из тестов запускается из корня репозитория.
+
+```rust
+use arrow_buffer::Buffer;
+use transcolumn::clickhouse_native::read_block;
+
+fn main() -> anyhow::Result<()> {
+    let bytes = std::fs::read("crates/transcolumn/tests/fixtures/clickhouse/two.native")?;
+    let mut input = Buffer::from_vec(bytes);
+    while let Some(batch) = read_block(&mut input)? {
+        println!("{} строк, {} колонок", batch.num_rows(), batch.num_columns());
+    }
+    Ok(())
+}
+```
+
+Поддержан несжатый файл `FORMAT Native` ревизии 0 с текстовыми именами типов, проверенный на ClickHouse 25.8.33.6. Блоки идут подряд без заголовка TCP, `BlockInfo`, флагов сериализации и завершающего маркера. Блок начинается с двух VarUInt (число колонок и строк). Затем для каждой колонки идут имя и тип в UTF-8 с длиной в байтах перед каждой строкой, затем данные этой колонки. Длины используют канонический VarUInt до девяти байт. Схема определяется заново для каждого блока.
+
+Пустой вход даёт `None`, блок с колонками и нулём строк даёт пустой пакет. При обрыве внутри блока, отсутствии колонок, неверной маске или неподдерживаемом типе возвращается ошибка, позиция входа сохраняется. Для проверки всего файла читайте до `None`.
+
+| Тип Native | Представление Arrow | Работа с буферами |
+|---|---|---|
+| `Int8/16/32/64`, `UInt8/16/32/64`, `Float32/64` | Тот же числовой тип | При совпадении порядка байтов и выравнивании адреса по типу используется срез входа. Иначе данные копируются с выравниванием и при необходимости меняется порядок байтов. Многобайтовые числа Native записаны в little-endian. |
+| `String` | `Binary` | Значения могут содержать произвольные байты. Читатель убирает префиксы длины, собирает непрерывный буфер и смещения `i32`. Предел полезных данных на колонку в блоке равен `i32::MAX` байт. |
+| `Nullable(T)` для этих типов | Поле с допустимыми пропусками | Перед данными лежит байт на строку (1 означает NULL). Читатель упаковывает инвертированные флаги в битовую маску Arrow и считывает все позиции вложенной колонки. Пустая строка и NULL различаются. |
+
+Срез числовой колонки удерживает в памяти весь исходный буфер. Проверить совпадение обоих блоков с независимой выгрузкой ClickHouse в `ArrowStream` можно без установленного ClickHouse.
+
+```sh
+cargo test --locked -p transcolumn --features clickhouse-native --test clickhouse_native
+```
+
+Для воспроизведения эталонов в отдельном каталоге используйте ClickHouse 25.8.33.6. Запрос возвращает сначала три строки, затем две. Указание `output_format_arrow_string_as_string=0` сохраняет произвольные байты строк.
+
+```sh
+fixtures=crates/transcolumn/tests/fixtures/clickhouse
+query=$(cat "$fixtures/two.sql")
+out=$(mktemp -d)
+clickhouse local --output_format_native_encode_types_in_binary_format=0 \
+  --query "$query FORMAT Native" > "$out/two.native"
+clickhouse local --output_format_arrow_string_as_string=0 --output_format_arrow_compression_method=lz4_frame \
+  --query "$query FORMAT ArrowStream" > "$out/reference.arrow"
+cmp "$fixtures/two.native" "$out/two.native"
+cmp "$fixtures/reference.arrow" "$out/reference.arrow"
+```
+
 ### Индекс шарда Zarr v3
 
 С возможностью `zarr` библиотека читает [индекс sharding_indexed](https://zarr-specs.readthedocs.io/en/latest/v3/codecs/sharding-indexed/) из источника `Read + Seek`. Разберите `zarr.json` один раз для массива. Для каждого шарда передайте его координаты во внешней сетке. Например, для образца `crates/transcolumn/tests/fixtures/zarr/start` код выглядит так.
