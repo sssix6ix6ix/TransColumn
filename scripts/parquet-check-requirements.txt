@@ -3,3 +3,6 @@ duckdb==2.0.1
 pyarrow==27.0.0
 # Write independent nested and empty fixtures for --vortex.
 vortex-data==0.99.0
+# Write and independently reload dense NPY and SafeTensors references for Arrow.
+numpy==2.5.5
+safetensors==0.8.0
