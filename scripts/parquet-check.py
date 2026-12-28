@@ -20,6 +20,7 @@ import pyarrow.parquet as pq
 
 from nested_fixtures import check_nested, read_enum
 from parquet_fixtures import generate, set_cpp_writer
+from sparse_fixtures import check_sparse
 from tensor_fixtures import check_tensors
 
 CLI = Path(__file__).resolve().parents[1] / "target/release/transcolumn"
@@ -915,6 +916,7 @@ if __name__ == "__main__":
         check_ipc_precision(Path(tmp))
         check_nested()
         check_tensors()
+        check_sparse()
         check_utf8(Path(tmp))
         check_orc(Path(tmp))
         if args.vortex:

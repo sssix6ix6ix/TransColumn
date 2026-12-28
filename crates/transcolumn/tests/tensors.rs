@@ -3,7 +3,11 @@
 use std::io::Cursor;
 
 use anyhow::{Context, Result, ensure};
-use arrow_array::{Array, cast::AsArray, types::Float32Type};
+use arrow_array::{
+    Array,
+    cast::AsArray,
+    types::{Float32Type, Int64Type},
+};
 use arrow_ipc::{Precision, reader::FileReader, root_as_message};
 use serde_json::json;
 
@@ -111,4 +115,35 @@ fn incomplete_headers_and_wrong_payload_sizes_are_rejected() {
         padded.push(0);
         assert!(read(&padded).is_err());
     }
+}
+
+#[test]
+fn sparse_vectors_keep_dimension_coordinates_and_explicit_zeros() -> Result<()> {
+    let input = Cursor::new(include_bytes!("fixtures/sparse.arrow"));
+    let mut reader = FileReader::try_new(input, None)?;
+    assert_eq!(reader.num_batches(), 1);
+    let batch = reader.next().unwrap()?;
+    assert_eq!((batch.num_columns(), batch.num_rows()), (3, 5));
+    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        assert!(!field.is_nullable());
+        assert_eq!(column.null_count(), 0);
+    }
+
+    let sizes = batch["size"].as_primitive::<Int64Type>();
+    let indices = batch["indices"].as_list::<i32>();
+    let values = batch["values"].as_list::<i32>();
+    let last = 1_i64 << 40;
+    assert_eq!(sizes.values().as_ref(), &[0, 9, 9, 9, last + 1]);
+    for list in [indices, values] {
+        // Rows 0 and 1 store nothing. Row 2 stores one explicit zero.
+        assert_eq!(list.value_offsets(), &[0, 0, 0, 1, 5, 7]);
+        assert_eq!(list.values().null_count(), 0);
+    }
+    let coords = indices.values().as_primitive::<Int64Type>();
+    assert_eq!(coords.values().as_ref(), &[2, 0, 2, 5, 8, 1, last]);
+    let entries = values.values().as_primitive::<Float32Type>();
+    let expected = [0.0_f32, 1.5, 0.0, -0.0, -2.25, -3.5, 0.25];
+    let bits = entries.values().iter().map(|v| v.to_bits());
+    assert_eq!(bits.collect::<Vec<_>>(), expected.map(f32::to_bits));
+    Ok(())
 }
