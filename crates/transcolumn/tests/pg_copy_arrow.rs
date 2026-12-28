@@ -6,10 +6,10 @@ use anyhow::{Result, bail};
 use arrow_array::{
     Array, RecordBatch,
     cast::AsArray,
-    types::{Decimal128Type, Int32Type, Int64Type, TimestampMicrosecondType},
+    types::{Decimal128Type, Int32Type, Int64Type, TimestampMicrosecondType, UInt8Type},
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit, extension::Uuid};
-use transcolumn::pg_copy::{CHUNK_SIZE, read_binary_copy_batches};
+use transcolumn::pg_copy::{CHUNK_SIZE, inet_field, macaddr_field, read_binary_copy_batches};
 
 // PostgreSQL 16.2 output of fixtures/pg_copy_fixed.sql.
 const SAMPLE: &[u8] = include_bytes!("fixtures/pg_copy_fixed.bin");
@@ -142,6 +142,107 @@ fn append_row(input: &mut Vec<u8>, fields: &[&[u8]]) {
     for field in fields {
         input.extend((field.len() as i32).to_be_bytes());
         input.extend_from_slice(field);
+    }
+}
+
+#[test]
+fn network_values_roundtrip_to_postgres_send_bytes_across_batches() -> Result<()> {
+    let input = include_bytes!("fixtures/pg_copy_network.bin");
+    let schema = Arc::new(Schema::new(vec![
+        inet_field("ip", true),
+        macaddr_field("mac", true),
+        Field::new("raw_ip", DataType::Binary, true),
+        Field::new("raw_mac", DataType::Binary, true),
+    ]));
+    for size in [1, 2, 4, usize::MAX] {
+        let mut start = 0;
+        let count = read_binary_copy_batches(&input[..], schema.clone(), size, |batch| {
+            assert_eq!(batch.schema(), schema);
+            assert_eq!(batch.num_rows(), size.min(9 - start));
+            let ip = batch.column(0).as_struct();
+            let families = ip.column(0).as_primitive::<UInt8Type>();
+            let prefixes = ip.column(1).as_primitive::<UInt8Type>();
+            let addresses = ip.column(2).as_binary::<i32>();
+            let macs = batch.column(1).as_fixed_size_binary();
+            let raw_ip = batch.column(2).as_binary::<i32>();
+            let raw_mac = batch.column(3).as_binary::<i32>();
+            assert_eq!(addresses.value_offsets()[0], 0);
+            assert_eq!(
+                macs.iter().collect::<Vec<_>>(),
+                raw_mac.iter().collect::<Vec<_>>()
+            );
+            for (i, expected) in raw_ip.iter().enumerate() {
+                assert_eq!(ip.is_null(i), matches!(start + i, 2 | 8));
+                let restored = ip.is_valid(i).then(|| {
+                    let (tag, width) = match families.value(i) {
+                        4 => (2, 4),
+                        6 => (3, 16),
+                        other => panic!("wrong IP family {other}"),
+                    };
+                    let mut wire = vec![tag, prefixes.value(i), 0, width];
+                    wire.extend_from_slice(addresses.value(i));
+                    wire
+                });
+                assert_eq!(restored.as_deref(), expected);
+            }
+            start += batch.num_rows();
+            Ok(())
+        })?;
+        assert_eq!((count, start), (9, 9));
+    }
+    Ok(())
+}
+
+#[test]
+fn network_columns_reject_malformed_lengths_tags_and_prefixes() {
+    let invalid = |field, bytes: &[u8], reason: &str| {
+        let mut input = HEADER.to_vec();
+        append_row(&mut input, &[bytes]);
+        input.extend((-1i16).to_be_bytes());
+        let schema = Arc::new(Schema::new(vec![field]));
+        let err = read_binary_copy_batches(&input[..], schema, 1, |_| panic!("bad row emitted"))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("row 1, column 1") && msg.contains(reason),
+            "{msg}"
+        );
+    };
+    for (bytes, reason) in [
+        (&[][..], "length"),
+        (&[2, 32, 0], "length"),
+        (&[2, 32, 0, 4, 1, 2, 3], "length"),
+        (&[2, 32, 0, 4, 1, 2, 3, 4, 5], "length"),
+        (&[2, 32, 0, 16, 1, 2, 3, 4], "length"),
+        (&[3, 32, 0, 4, 1, 2, 3, 4], "length"),
+        (&[4, 32, 0, 4, 1, 2, 3, 4], "family"),
+        (&[2, 24, 1, 4, 1, 2, 3, 0], "CIDR"),
+        (&[2, 33, 0, 4, 1, 2, 3, 4], "prefix"),
+        (
+            &[
+                3, 129, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            "prefix",
+        ),
+    ] {
+        invalid(inet_field("ip", true), bytes, reason);
+    }
+    for len in [0, 5, 7, 8, CHUNK_SIZE + 1] {
+        invalid(macaddr_field("mac", true), &vec![0; len], "length");
+    }
+}
+
+#[test]
+fn network_extensions_require_matching_storage_even_without_rows() {
+    let empty = [HEADER, &[255, 255]].concat();
+    for field in [
+        inet_field("ip", true).with_data_type(DataType::Binary),
+        macaddr_field("mac", true).with_data_type(DataType::FixedSizeBinary(16)),
+        Field::new("raw", DataType::FixedSizeBinary(6), true),
+        Field::new("raw", inet_field("ip", true).data_type().clone(), true),
+    ] {
+        let schema = Arc::new(Schema::new(vec![field]));
+        assert!(read_binary_copy_batches(&empty[..], schema, 1, |_| panic!()).is_err());
     }
 }
 

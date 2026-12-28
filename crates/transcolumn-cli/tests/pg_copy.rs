@@ -92,16 +92,18 @@ fn never_publishes_partial_output_after_a_full_batch() {
     }
 }
 
-#[test]
-fn infinity_after_a_complete_timestamp_batch_leaves_no_parquet()
--> Result<(), Box<dyn std::error::Error>> {
+fn check_invalid_second_row(
+    schema: &str,
+    values: [&[u8]; 2],
+    reason: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let mut input = SAMPLE[..19].to_vec();
-    for instant in [0, i64::MAX] {
+    for value in values {
         input.extend(1i16.to_be_bytes());
-        input.extend(8i32.to_be_bytes());
-        input.extend(instant.to_be_bytes());
+        input.extend((value.len() as i32).to_be_bytes());
+        input.extend(value);
     }
     input.extend((-1i16).to_be_bytes());
     fs::write(root.join("in.copy"), &input)?;
@@ -110,7 +112,7 @@ fn infinity_after_a_complete_timestamp_batch_leaves_no_parquet()
             "in.copy",
             "out.parquet",
             "--schema",
-            "ts:timestamptz",
+            schema,
             "--batch-size",
             "1",
         ])
@@ -118,12 +120,36 @@ fn infinity_after_a_complete_timestamp_batch_leaves_no_parquet()
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success());
     assert!(
-        error.contains("row 2, column 1") && error.contains("infinity"),
+        error.contains("row 2, column 1") && error.contains(reason),
         "{error}"
     );
     assert_eq!(fs::read(root.join("in.copy"))?, input);
     assert_eq!(fs::read_dir(root)?.count(), 1);
     Ok(())
+}
+
+#[test]
+fn infinity_after_a_complete_timestamp_batch_leaves_no_parquet()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_invalid_second_row(
+        "ts:timestamptz",
+        [&0i64.to_be_bytes(), &i64::MAX.to_be_bytes()],
+        "infinity",
+    )
+}
+
+#[test]
+fn invalid_network_field_after_a_batch_leaves_no_file() -> Result<(), Box<dyn std::error::Error>> {
+    check_invalid_second_row(
+        "addr:inet",
+        [&[2, 32, 0, 4, 192, 0, 2, 1], &[3, 64, 0, 16, 0]],
+        "length",
+    )?;
+    check_invalid_second_row(
+        "addr:macaddr",
+        [&[0, 1, 2, 3, 4, 5], &[0, 1, 2, 3, 4, 5, 6, 7]],
+        "length",
+    )
 }
 
 #[test]

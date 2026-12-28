@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from ipaddress import ip_interface
 import json
 import os
 from pathlib import Path
@@ -108,7 +109,37 @@ def check_pg_copy(root):
                            Decimal("0.1234"), Decimal("-0.5"), Decimal("1e-9")],
                           type=pa.decimal128(38, 38)),
     }))
-    print("PostgreSQL Binary COPY OK", "9 types, file and stdin")
+    out = root / "copy-network.parquet"
+    subprocess.run([CLI, "pg-copy-to-parquet", fixtures / "pg_copy_network.bin", out,
+                    "--schema", "ip:INET,mac:MACADDR,raw_ip:BYTEA,raw_mac:BYTEA",
+                    "--batch-size", "2"], check=True)
+    # ip_interface retains the host bits even for /0 and the family of mapped IPv6.
+    ips = [ip_interface(value) if value else None for value in [
+        "192.0.2.129/0", "2001:db8:1234:5678::abcd/64", None, "255.255.255.255/32",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/0", "::ffff:192.0.2.129/128",
+        "192.0.2.129/25", "::/128", None,
+    ]]
+    macs = [bytes.fromhex(value) if value else None for value in [
+        "00010280feff", None, "ffffffffffff", "000000000000", "aabbccddeeff",
+        "ffeeddccbbaa", "00010280feff", None, None,
+    ]]
+    inet = pa.struct([pa.field("family", pa.uint8(), nullable=False),
+                      pa.field("prefix", pa.uint8(), nullable=False),
+                      pa.field("address", pa.binary(), nullable=False)])
+    schema = pa.schema([
+        pa.field("ip", inet, metadata={"ARROW:extension:name": "transcolumn.postgresql.inet"}),
+        pa.field("mac", pa.binary(6),
+                 metadata={"ARROW:extension:name": "transcolumn.postgresql.macaddr"}),
+        pa.field("raw_ip", pa.binary()), pa.field("raw_mac", pa.binary()),
+    ])
+    check(out, pa.table({
+        "ip": [(ip.version, ip.network.prefixlen, ip.packed) if ip else None for ip in ips],
+        "mac": macs,
+        "raw_ip": [bytes([2 if ip.version == 4 else 3, ip.network.prefixlen, 0, len(ip.packed)])
+                   + ip.packed if ip else None for ip in ips],
+        "raw_mac": macs,
+    }, schema=schema))
+    print("PostgreSQL Binary COPY OK", "11 types, file and stdin")
 
 
 def check_ipc(root):

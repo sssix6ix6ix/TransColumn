@@ -36,7 +36,7 @@ enum Command {
         input: PathBuf,
         output: PathBuf,
         /// Columns in COPY order. Types: INTEGER, BIGINT, BOOLEAN, UUID, TEXT (UTF-8),
-        /// BYTEA, TIMESTAMP (local), TIMESTAMPTZ (UTC), NUMERIC(precision,scale).
+        /// BYTEA, INET, MACADDR, TIMESTAMP (local), TIMESTAMPTZ (UTC), NUMERIC(precision,scale).
         #[arg(long, required = true, value_parser = parse_copy_schema, value_name = "NAME:TYPE,...")]
         schema: Vec<Fields>,
         /// Maximum rows per Arrow batch.
@@ -143,6 +143,8 @@ fn parse_copy_field(value: &str) -> Result<Field, String> {
         }
         "TEXT" => DataType::Utf8,
         "BYTEA" => DataType::Binary,
+        "INET" => return Ok(transcolumn::pg_copy::inet_field(name, true)),
+        "MACADDR" => return Ok(transcolumn::pg_copy::macaddr_field(name, true)),
         "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, None),
         "TIMESTAMPTZ" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         ty if ty.starts_with("NUMERIC") => parse_numeric(ty)
