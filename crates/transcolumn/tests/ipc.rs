@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
-use arrow_array::{Int32Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch, StringArray};
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::file::reader::{FileReader as _, SerializedFileReader};
@@ -83,6 +83,49 @@ fn assert_ipc_error(bytes: Vec<u8>, message: &str) -> Result<()> {
     assert!(error.to_string().contains(message), "{error:#}");
     assert!(!output.exists());
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn invalid_decimal_after_a_valid_group_is_not_truncated_or_published() -> Result<()> {
+    // The physical Parquet writer would otherwise narrow 2^32 + 1 to 1.
+    for (p, invalid) in [
+        (2, (1i128 << 32) + 1),
+        (12, 1 - (1i128 << 64)),
+        (38, 10i128.pow(38)),
+    ] {
+        let batch = |coefficient| -> Result<_> {
+            let column = Decimal128Array::from(vec![Some(coefficient), None])
+                .with_precision_and_scale(p, 0)?;
+            Ok(RecordBatch::try_from_iter([(
+                "amount",
+                Arc::new(column) as ArrayRef,
+            )])?)
+        };
+        let first = batch(-1)?;
+        let mut writer = FileWriter::try_new(Vec::new(), &first.schema())?;
+        writer.write(&first)?;
+        writer.write(&batch(invalid)?)?;
+        assert_ipc_error(writer.into_inner()?, "amount")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal_outside_parquet_precision_is_not_published_as_ipc() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("invalid.parquet");
+    let output = dir.path().join("output.arrow");
+    // 1000 fits the physical INT32 but violates DECIMAL(3, 0).
+    let values = Decimal128Array::from(vec![1000]).with_precision_and_scale(3, 0)?;
+    let batch = RecordBatch::try_from_iter([("price", Arc::new(values) as ArrayRef)])?;
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(File::create(&input)?, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let err = parquet_to_ipc(input, &output).unwrap_err();
+    assert!(err.to_string().contains("price"), "{err:#}");
+    assert!(!output.exists());
     Ok(())
 }
 

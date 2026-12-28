@@ -44,7 +44,7 @@ bytemuck = { optional = true, version = "1" }
 vortex-fsst-codec = { package = "fsst-rs", optional = true, version = "=0.7.0" }
 # Encode incompatible blocks and independently read the resulting Lance FSST page.
 lance-fsst = { package = "fsst", optional = true, version = "=15.0.0" }
-# Wrap ORC DATA, offsets and PRESENT in a checked Arrow string view.
+# Wrap ORC buffers and use Arrow's i256 for exact decimal rescaling.
 arrow-buffer = { optional = true, version = "60.3" }
 # Compress Arrow columns and read Zstd arrays from the Vortex compact writer.
 vortex = { optional = true, version = "=0.99.0", default-features = false, features = ["files", "smol", "zstd"] }
@@ -73,7 +73,7 @@ pg-copy-arrow = ["dep:arrow-array", "dep:arrow-schema", "arrow-schema/canonical_
 # Use the same Parquet writer, UUID mapping and staged publication as the IPC conversions.
 pg-copy-parquet = ["pg-copy-arrow", "ipc"]
 # Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
-ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema"]
+ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer"]
 orc = ["ipc", "dep:arrow-buffer", "dep:prost"]
 lance = ["dep:prost"]
 lance-delta = ["lance", "ipc", "dep:bytemuck"]

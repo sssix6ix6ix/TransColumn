@@ -9,7 +9,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use arrow_array::{RecordBatch, StringArray};
+use arrow_array::{
+    RecordBatch, StringArray,
+    cast::AsArray,
+    types::{Decimal128Type, validate_decimal_precision_and_scale},
+};
 use arrow_ipc::{
     reader::{FileReader, read_footer_length},
     writer::FileWriter,
@@ -55,6 +59,10 @@ fn check_schema(schema: &Schema) -> Result<()> {
     check_field_names(schema)?;
     for field in schema.fields() {
         let ty = field.data_type();
+        if let Decimal128(p, s) = ty {
+            validate_decimal_precision_and_scale::<Decimal128Type>(*p, *s)
+                .with_context(|| format!("invalid decimal type for {}", field.name()))?;
+        }
         let supported = ty.is_integer()
             || ty.is_floating()
             || matches!(
@@ -76,6 +84,20 @@ fn check_schema(schema: &Schema) -> Result<()> {
             supported && field.extension_type_name().is_none(),
             "unsupported IPC field {field}"
         );
+    }
+    Ok(())
+}
+
+// Arrow allows coefficients outside the declared precision. A narrow Parquet
+// physical type can discard their high bits before a reader ever sees them.
+fn check_decimals(batch: &RecordBatch) -> Result<()> {
+    for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
+        if let DataType::Decimal128(precision, _) = field.data_type() {
+            array
+                .as_primitive::<Decimal128Type>()
+                .validate_decimal_precision(*precision)
+                .with_context(|| format!("invalid decimal precision for {}", field.name()))?;
+        }
     }
     Ok(())
 }
@@ -125,7 +147,8 @@ pub(crate) fn check_ipc_index(file: &mut File) -> Result<()> {
         } else {
             4
         };
-        let message = arrow_ipc::root_as_message(&metadata[prefix..])?;
+        let message = arrow_ipc::root_as_message(&metadata[prefix..])
+            .map_err(|e| anyhow::anyhow!("invalid IPC dictionary message: {e}"))?;
         let dict = message
             .header_as_dictionary_batch()
             .context("expected IPC dictionary")?;
@@ -156,6 +179,7 @@ pub fn ipc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
                 .next()
                 .context("missing IPC batch")?
                 .with_context(|| format!("reading IPC batch {i}"))?;
+            check_decimals(&batch)?;
             for start in (0..batch.num_rows()).step_by(DEFAULT_MAX_ROW_GROUP_ROW_COUNT) {
                 let rows = (batch.num_rows() - start).min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT);
                 write_group(
@@ -257,6 +281,7 @@ pub fn parquet_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
             .build()?;
             for batch in reader {
                 let batch = batch.with_context(|| format!("reading Parquet group {index}"))?;
+                check_decimals(&batch)?;
                 remaining = remaining
                     .checked_sub(batch.num_rows())
                     .context("extra Parquet rows")?;
