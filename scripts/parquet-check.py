@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
+from nested_fixtures import check_nested, read_enum
 from parquet_fixtures import generate, set_cpp_writer
 
 CLI = Path(__file__).resolve().parents[1] / "target/release/transcolumn"
@@ -591,6 +592,22 @@ def bounded_group_bytes(root):
 def check_ipc_vortex(root):
     import vortex as vx
 
+    # IPC files need a shared dictionary. Remap the stream keys by label
+    # before conversion, then check decoded values and physical batches.
+    colors = pa.Table.from_batches(read_enum())
+    unified = colors.unify_dictionaries()
+    src, encoded, result = root / "enum.arrow", root / "enum.vortex", root / "restored-enum.arrow"
+    with pa.ipc.new_file(src, unified.schema) as writer:
+        writer.write_table(unified)
+    subprocess.run([CLI, "ipc-to-vortex", src, encoded], check=True)
+    if vx.open(str(encoded)).to_arrow().read_all().to_pydict() != colors.to_pydict():
+        raise ValueError("Vortex changed Enum labels across dictionary replacement")
+    subprocess.run([CLI, "vortex-to-ipc", encoded, result], check=True)
+    with pa.ipc.open_file(result) as reader:
+        for i, batch in zip(range(reader.num_record_batches), unified.to_batches(), strict=True):
+            if not reader.get_batch(i).equals(batch, check_metadata=True):
+                raise ValueError(f"unified dictionary or codes changed in batch {i}")
+
     runs = pa.RunEndEncodedArray.from_arrays(pa.array([2, 3, 5, 6], type=pa.int16()),
                                               pa.array(["юг", None, "北", "北"]))
     for key_type in (pa.int8(), pa.uint16(), pa.uint32(), pa.int64()):
@@ -895,6 +912,7 @@ if __name__ == "__main__":
         check_pg_copy(Path(tmp))
         check_ipc(Path(tmp))
         check_ipc_precision(Path(tmp))
+        check_nested()
         check_utf8(Path(tmp))
         check_orc(Path(tmp))
         if args.vortex:
