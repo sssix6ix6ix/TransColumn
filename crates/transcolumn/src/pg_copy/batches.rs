@@ -1,10 +1,10 @@
-use super::{CopyEvent, read_binary_copy};
+use super::{CopyEvent, network, read_binary_copy};
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{
     ArrayRef, RecordBatch, RecordBatchOptions, StringArray,
     builder::{
         ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal128Builder, FixedSizeBinaryBuilder,
-        Int32Builder, Int64Builder, TimestampMicrosecondBuilder,
+        Int32Builder, Int64Builder, StructBuilder, TimestampMicrosecondBuilder,
     },
 };
 use arrow_schema::{DataType, Field, SchemaRef, TimeUnit, extension::Uuid};
@@ -18,7 +18,8 @@ use std::{
 /// Supply the COPY columns in wire order as Int32 (INTEGER), Int64 (BIGINT),
 /// Boolean (BOOLEAN), FixedSizeBinary(16) (UUID, optionally marked arrow.uuid),
 /// Utf8 (TEXT in UTF-8), Binary (BYTEA), Decimal128 (NUMERIC) or microsecond timestamps without a
-/// timezone (TIMESTAMP) or with UTC (TIMESTAMPTZ). Timestamps retain their
+/// timezone (TIMESTAMP) or with UTC (TIMESTAMPTZ). Use [`super::inet_field`] and
+/// [`super::macaddr_field`] for network columns. Timestamps retain their
 /// precision. Infinities and values outside the PostgreSQL or Arrow range fail.
 /// NUMERIC requires precision 1..=38 and scale 0..=precision. NaN, infinities
 /// and values that would require rounding or exceed the precision are rejected.
@@ -187,6 +188,22 @@ fn numeric(bytes: &[u8], scale: i8, limit: i128) -> Result<i128> {
     Ok(if negative { -value } else { value })
 }
 
+fn append_binary(b: &mut BinaryBuilder, bytes: &[u8], remaining: usize) -> Result<()> {
+    // The chunk and remainder partition a non-negative i32 wire length.
+    // Check the final offset before growing the buffer, even on the first chunk.
+    ensure!(
+        bytes.len() + remaining <= i32::MAX as usize - b.values_slice().len(),
+        "COPY column exceeds Arrow's i32 offset limit, reduce the batch size"
+    );
+    if remaining == 0 {
+        // Only the final chunk commits an offset and validity bit, even if empty.
+        b.append_value(bytes);
+    } else {
+        b.write_all(bytes)?;
+    }
+    Ok(())
+}
+
 enum Column {
     Integer(Int32Builder),
     Bigint(Int64Builder),
@@ -198,14 +215,33 @@ enum Column {
     Timestamp(TimestampMicrosecondBuilder),
     Boolean(BooleanBuilder),
     Uuid(FixedSizeBinaryBuilder),
+    Inet(StructBuilder),
+    Macaddr(FixedSizeBinaryBuilder),
     Text(BinaryBuilder),
     Bytea(BinaryBuilder),
 }
 
 impl Column {
     fn new(field: &Field) -> Result<Self> {
-        if field.extension_type_name().is_some() {
-            field.try_extension_type::<Uuid>()?;
+        match field.extension_type_name() {
+            Some(name @ (network::INET | network::MACADDR)) => {
+                ensure!(
+                    field.extension_type_metadata().is_none_or(str::is_empty),
+                    "unexpected network extension metadata"
+                );
+                if name == network::INET {
+                    return Ok(Self::Inet(network::inet_builder(field)?));
+                }
+                ensure!(
+                    field.data_type() == &DataType::FixedSizeBinary(6),
+                    "invalid MACADDR storage type"
+                );
+                return Ok(Self::Macaddr(FixedSizeBinaryBuilder::with_capacity(0, 6)));
+            }
+            Some(_) => {
+                field.try_extension_type::<Uuid>()?;
+            }
+            None => {}
         }
         // Grow with actual rows, even if the caller sets a very large batch limit.
         Ok(match field.data_type() {
@@ -242,18 +278,7 @@ impl Column {
         match (self, data) {
             (Self::Text(b) | Self::Bytea(b), None) => b.append_null(),
             (Self::Text(b) | Self::Bytea(b), Some(bytes)) => {
-                // The chunk and remainder partition a non-negative i32 wire length.
-                // Check the final offset before growing the buffer, even on the first chunk.
-                ensure!(
-                    bytes.len() + remaining <= i32::MAX as usize - b.values_slice().len(),
-                    "COPY column exceeds Arrow's i32 offset limit, reduce the batch size"
-                );
-                if remaining == 0 {
-                    // Only the final chunk commits an offset and validity bit, even if empty.
-                    b.append_value(bytes);
-                } else {
-                    b.write_all(bytes)?;
-                }
+                append_binary(b, bytes, remaining)?;
             }
             (
                 Self::Numeric {
@@ -268,13 +293,17 @@ impl Column {
                 ensure!(remaining == 0, "NUMERIC too large for Decimal128");
                 builder.append_value(numeric(bytes, *scale, *limit)?);
             }
-            _ if remaining != 0 => bail!("oversized fixed-width COPY field"),
+            _ if remaining != 0 => bail!("oversized COPY field length"),
+            (Self::Inet(b), data) => network::append_inet(b, data)?,
+            (Self::Macaddr(b), Some(bytes)) => b
+                .append_value(bytes)
+                .context("invalid MACADDR length, expected 6 bytes")?,
             (Self::Integer(b), None) => b.append_null(),
             (Self::Bigint(b), None) => b.append_null(),
             (Self::Numeric { builder, .. }, None) => builder.append_null(),
             (Self::Timestamp(b), None) => b.append_null(),
             (Self::Boolean(b), None) => b.append_null(),
-            (Self::Uuid(b), None) => b.append_null(),
+            (Self::Uuid(b) | Self::Macaddr(b), None) => b.append_null(),
             (Self::Integer(b), Some(bytes)) => {
                 b.append_value(i32::from_be_bytes(
                     bytes.try_into().context("expected 4-byte INTEGER")?,
@@ -303,7 +332,8 @@ impl Column {
             Self::Numeric { builder, .. } => ArrayBuilder::finish(builder),
             Self::Timestamp(b) => ArrayBuilder::finish(b),
             Self::Boolean(b) => ArrayBuilder::finish(b),
-            Self::Uuid(b) => ArrayBuilder::finish(b),
+            Self::Uuid(b) | Self::Macaddr(b) => ArrayBuilder::finish(b),
+            Self::Inet(b) => ArrayBuilder::finish(b),
             Self::Bytea(b) => ArrayBuilder::finish(b),
             // Reuse the buffers and validate UTF-8 and character boundaries at
             // field offsets. A code point may span chunks, but never two rows.

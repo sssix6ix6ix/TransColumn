@@ -151,9 +151,17 @@ cargo test --locked -p transcolumn --test pg_copy
 | `UUID` | `FixedSizeBinary(16)`, в том числе с расширением `arrow.uuid` | 16 байт в исходном порядке |
 | `TEXT` | `Utf8` | Корректный UTF-8 в каждом поле |
 | `BYTEA` | `Binary` | Любые байты, включая нулевые |
+| `INET` | `Struct<family: UInt8, prefix: UInt8, address: Binary>` | IPv4, 4 байта и префикс 0…32, или IPv6, 16 байт и префикс 0…128 |
+| `MACADDR` | `FixedSizeBinary(6)` | Ровно 6 байт в исходном порядке |
 | `TIMESTAMP` | `Timestamp(Microsecond, None)` | 8 байт, местное время без часового пояса |
 | `TIMESTAMPTZ` | `Timestamp(Microsecond, Some("UTC"))` | 8 байт, момент времени в UTC |
 | `NUMERIC(p,s)` | `Decimal128(p,s)` | От 1 до 38 цифр всего, от 0 до `p` цифр после запятой |
+
+Для IPv4 и IPv6 в PostgreSQL используется один тип `INET`. В Rust задайте поля через `transcolumn::pg_copy::inet_field("ip", true)` и `macaddr_field("mac", true)`. В CLI им соответствует `--schema 'ip:INET,mac:MACADDR'`. Второй аргумент функций разрешает или запрещает `NULL`. У `INET` пропуск отмечается на уровне структуры, все три дочерних поля обязательны для непустой строки.
+
+Из четырёхбайтового заголовка `INET` библиотека переводит код семейства 2 или 3 в `family` 4 или 6, сохраняет длину префикса в битах и проверяет нулевой флаг CIDR и длину адреса. В `address` копируются только октеты адреса в сетевом порядке, включая биты узла. Например, у `192.0.2.129/0` сохраняются все четыре байта `c0 00 02 81`, а `::ffff:192.0.2.129/128` остаётся IPv6. Для обратного чтения возьмите адрес указанного семейства из `address` и присоедините `prefix`. Поле `MACADDR` переносится целиком. Схемы `CIDR` и `MACADDR8` здесь не поддерживаются.
+
+Имена расширений Arrow `transcolumn.postgresql.inet` и `transcolumn.postgresql.macaddr` хранятся в метаданных полей, в том числе во встроенной схеме Arrow в Parquet. Читатели без поддержки этих метаданных видят физические поля. По одним байтам восстановить исходный тип нельзя. В [эталоне PostgreSQL](crates/transcolumn/tests/fixtures/pg_copy_network.sql) те же байты выгружены ещё и как `BYTEA`. Тесты восстанавливают из Arrow исходные поля Binary COPY и сверяют их с результатами `inet_send` и `macaddr_send`. Скрипт `scripts/parquet-check.py` проверяет данные в PyArrow и DuckDB, а в PyArrow также имена расширений.
 
 Для `NUMERIC` укажите целевую точность и масштаб, например `--schema 'id:INTEGER,amount:NUMERIC(4,2)'`. В этом примере допустимы значения от `-99.99` до `99.99` с шагом `0.01`. Библиотека сохраняет `12.34000` как `12.34`, но отклоняет `12.341`, поскольку для него потребовалось бы округление. При потере точности, переполнении или встрече `NaN`, `Infinity` и `-Infinity` команда сообщает номер строки и колонки и не публикует файл.
 
@@ -176,6 +184,8 @@ psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_timesta
   | cmp - crates/transcolumn/tests/fixtures/pg_copy_timestamps.bin
 psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_numeric.sql \
   | cmp - crates/transcolumn/tests/fixtures/pg_copy_numeric.bin
+psql -Xq -v ON_ERROR_STOP=1 -f crates/transcolumn/tests/fixtures/pg_copy_network.sql \
+  | cmp - crates/transcolumn/tests/fixtures/pg_copy_network.bin
 cargo test --locked -p transcolumn --features pg-copy-arrow --test pg_copy_arrow
 ```
 

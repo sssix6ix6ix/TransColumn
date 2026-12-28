@@ -9,6 +9,11 @@ mod batches;
 #[cfg(feature = "pg-copy-arrow")]
 pub use batches::read_binary_copy_batches;
 
+#[cfg(feature = "pg-copy-arrow")]
+mod network;
+#[cfg(feature = "pg-copy-arrow")]
+pub use network::{inet_field, macaddr_field};
+
 #[cfg(feature = "pg-copy-parquet")]
 mod writer;
 #[cfg(feature = "pg-copy-parquet")]
