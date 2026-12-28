@@ -20,6 +20,11 @@ pub mod fsst;
 pub mod lance;
 
 #[cfg(feature = "ipc")]
+mod exact;
+#[cfg(feature = "ipc")]
+pub use exact::cast_exact;
+
+#[cfg(feature = "ipc")]
 mod ipc;
 
 #[cfg(feature = "ipc")]

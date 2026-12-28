@@ -183,6 +183,38 @@ def check_ipc(root):
     print("Arrow IPC ↔ Parquet OK", flush=True)
 
 
+def check_ipc_precision(root):
+    fixture = Path(__file__).resolve().parents[1] / "crates/transcolumn/tests/fixtures/precision.arrow"
+    with pa.ipc.open_file(str(fixture)) as reader:
+        # Only the exact intersection supported by the two file converters.
+        table = reader.read_all().select([
+            "decimal128(38, 6)", "timestamp[ms]", "timestamp[us]", "timestamp[ns]",
+            "timestamp[ms, tz=America/New_York]", "timestamp[us, tz=America/New_York]",
+            "timestamp[ns, tz=America/New_York]",
+        ])
+    src = root / "precision.arrow"
+    out = root / "precision.parquet"
+    back = root / "roundtrip.arrow"
+    with pa.ipc.new_file(str(src), table.schema) as writer:
+        writer.write_table(table, max_chunksize=2)
+    subprocess.run([CLI, "ipc-to-parquet", src, out], check=True)
+    if not pq.read_table(out).equals(table, check_metadata=True):
+        raise ValueError("PyArrow precision or schema mismatch")
+    # DuckDB reads local Parquet timestamps in ms as us. Widen just that
+    # reference column exactly and keep the original units for both Arrow checks.
+    local_ms = table["timestamp[ms]"]
+    reference = table.set_column(1, "timestamp[ms]", local_ms.cast(pa.timestamp("us"), safe=True))
+    with duckdb.connect(config={"threads": 1}) as db:
+        actual = db.read_parquet(str(out)).to_arrow_table()
+        if not actual.equals(db.from_arrow(reference).to_arrow_table()):
+            raise ValueError("DuckDB precision mismatch")
+    subprocess.run([CLI, "parquet-to-ipc", out, back], check=True)
+    with pa.ipc.open_file(str(back)) as reader:
+        if not reader.read_all().equals(table, check_metadata=True):
+            raise ValueError("Decimal or timestamp changed during IPC round trip")
+    print("IPC precision OK", flush=True)
+
+
 def check_codecs(root):
     table = pa.table({"id": range(2048), "s": [None, "", "東京", "a\x00b"] * 512})
     for source, name in CODECS.items():
@@ -862,6 +894,7 @@ if __name__ == "__main__":
         check_codecs(Path(tmp))
         check_pg_copy(Path(tmp))
         check_ipc(Path(tmp))
+        check_ipc_precision(Path(tmp))
         check_utf8(Path(tmp))
         check_orc(Path(tmp))
         if args.vortex:
