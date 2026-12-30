@@ -1,0 +1,378 @@
+//! Plan Parquet → Parquet transformations without writing an output file.
+//!
+//! Each input is planned independently. Use `compression: None` to preserve
+//! the per-chunk codecs (as in `merge` and `compact`), or request one codec
+//! for the whole file (as in `convert`). The plan describes which lossless
+//! encodings to compare. It neither runs trials nor predicts a size winner.
+//!
+//! ```no_run
+//! use transcolumn::{Compression, parquet_optimization::{Mode, Options, plan}};
+//!
+//! let result = plan("input.parquet", Options {
+//!     mode: Mode::Balanced,
+//!     compression: Some(Compression::Zstd),
+//!     ..Default::default()
+//! })?;
+//! for (i, group) in result.groups.iter().enumerate() {
+//!     for chunk in &group.columns {
+//!         println!("{i} {:?} {:?} {:?}", chunk.path, chunk.baseline, chunk.decision);
+//!     }
+//! }
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+use polars_parquet_format::FieldRepetitionType;
+
+use super::format::{ColumnChunk, ColumnMetaData, RowGroup};
+use super::input::Input;
+use super::{Compression, layout};
+
+pub use super::format::{LogicalType, SchemaElement, Statistics};
+pub use polars_parquet_format::{CompressionCodec, ConvertedType, Encoding, TimeUnit, Type};
+
+/// How many encodings to consider in addition to the baseline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Retain page boundaries and encodings. No trials.
+    #[default]
+    Fast,
+    /// By default allow two trials (delta, dictionary) for chunks up to
+    /// 1,048,576 values and 16 MiB of uncompressed pages.
+    Balanced,
+    /// By default allow all three trials (delta, dictionary, plain) for
+    /// chunks up to 16,777,216 values and 256 MiB of uncompressed pages.
+    Smallest,
+}
+
+/// Maximum work admitted for trials on **one** column chunk. The counts
+/// exclude the baseline and validation. Bytes refer to the uncompressed
+/// encoded source pages including headers. This is separate from process memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrialLimits {
+    pub max_trials: usize,
+    pub max_values: u64,
+    pub max_uncompressed_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    pub mode: Mode,
+    /// `None` keeps each source codec, including in heterogeneous groups.
+    pub compression: Option<Compression>,
+    /// Optional replacement for the mode's default limits. All must be
+    /// positive. Supplying trial limits in fast mode is an error.
+    pub limits: Option<TrialLimits>,
+}
+
+impl Options {
+    fn trial_limits(self) -> Result<Option<TrialLimits>> {
+        let defaults = match self.mode {
+            Mode::Fast => {
+                ensure!(self.limits.is_none(), "fast mode does not run trials");
+                return Ok(None);
+            }
+            Mode::Balanced => TrialLimits {
+                max_trials: 2,
+                max_values: 1 << 20,
+                max_uncompressed_bytes: 16 << 20,
+            },
+            Mode::Smallest => TrialLimits {
+                max_trials: 3,
+                max_values: 1 << 24,
+                max_uncompressed_bytes: 256 << 20,
+            },
+        };
+        let limits = self.limits.unwrap_or(defaults);
+        ensure!(
+            limits.max_trials > 0 && limits.max_values > 0 && limits.max_uncompressed_bytes > 0,
+            "trial limits must be positive"
+        );
+        Ok(Some(limits))
+    }
+}
+
+/// Original page encodings, boundaries and order are retained in both cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Baseline {
+    /// The requested codec matches, or the source codec was retained.
+    Copy,
+    /// Only change compression of the already encoded pages.
+    Recompress,
+}
+
+/// Why there are no alternative encodings to try. An error reading the
+/// source is never a reason to select the baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    Fast,
+    EmptyChunk,
+    AllNull,
+    NestedOrRepeated,
+    UnsupportedType,
+    ValueLimit,
+    ByteLimit,
+}
+
+/// A trial may change only the encoding. Every alternative uses the same
+/// target codec and preserves the physical type, logical annotations (including
+/// time units and UTC semantics), bits of each value, NULLs and row order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    BaselineOnly(SkipReason),
+    /// Compare the baseline against these encodings in order, keeping
+    /// the baseline on ties. No alternative has been chosen for writing yet.
+    Compare(&'static [Encoding]),
+}
+
+/// Plan in input order. Each group's columns correspond to the same leaf
+/// fields, including when individual groups use different codecs or encodings.
+#[derive(Debug, PartialEq)]
+pub struct Plan {
+    pub mode: Mode,
+    /// Effective trial limits. Fast mode has none.
+    pub limits: Option<TrialLimits>,
+    /// Leaf schema elements in physical column order.
+    pub fields: Vec<SchemaElement>,
+    pub groups: Vec<RowGroupPlan>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RowGroupPlan {
+    pub rows: i64,
+    pub columns: Vec<ColumnPlan>,
+}
+
+/// The input facts and decision for one physical column in one row group.
+#[derive(Debug, PartialEq)]
+pub struct ColumnPlan {
+    pub path: Vec<String>,
+    pub source_codec: CompressionCodec,
+    pub target_codec: CompressionCodec,
+    pub source_encodings: Vec<Encoding>,
+    pub num_values: i64,
+    pub compressed_bytes: i64,
+    pub uncompressed_bytes: i64,
+    /// Original footer statistics. Both the struct and its individual
+    /// fields can be absent. `Some(0)` is a measured count. Bounds retain
+    /// their raw bytes and exactness flags, separately from legacy min/max.
+    pub statistics: Option<Statistics>,
+    pub baseline: Baseline,
+    pub decision: Decision,
+}
+
+/// Plan one local Parquet file. A valid file without groups yields an empty
+/// plan. Empty groups keep their positions. Invalid options, malformed files
+/// and I/O failures return errors without a partial plan or an Arrow retry.
+///
+/// Fast mode skips page bodies for verbatim copies. Recompression and both
+/// trial modes check page CRCs when present and decompress one page at a
+/// time, even for chunks excluded from trials. An unsupported source codec
+/// is an error when decompression is required. No mode decodes column values,
+/// so these checks cannot detect arbitrary changes to unchecksummed values.
+pub fn plan(path: impl AsRef<Path>, options: Options) -> Result<Plan> {
+    let limits = options.trial_limits()?;
+    let path = path.as_ref();
+    let (mut input, groups) =
+        Input::open(path).with_context(|| format!("reading {}", path.display()))?;
+    check_ranges(&groups).with_context(|| format!("checking {}", path.display()))?;
+    let fields: Vec<_> = input.template().schema[1..]
+        .iter()
+        .filter(|field| field.type_.is_some())
+        .cloned()
+        .collect();
+    let mut plans = Vec::with_capacity(groups.len());
+    for (i, group) in groups.into_iter().enumerate() {
+        let mut columns = Vec::with_capacity(group.columns.len());
+        for (j, (column, field)) in group.columns.into_iter().zip(&fields).enumerate() {
+            let plan = plan_column(
+                &mut input,
+                column,
+                group.num_rows,
+                field,
+                options.compression,
+                limits,
+            )
+            .with_context(|| format!("{} row group {i}, column {j}", path.display()))?;
+            columns.push(plan);
+        }
+        plans.push(RowGroupPlan {
+            rows: group.num_rows,
+            columns,
+        });
+    }
+    Ok(Plan {
+        mode: options.mode,
+        limits,
+        fields,
+        groups: plans,
+    })
+}
+
+// A corrupt footer can point two individually valid chunks at the same pages.
+// Check physical ranges independently of the logical group and column order.
+fn check_ranges(groups: &[RowGroup]) -> Result<()> {
+    let mut ranges = Vec::new();
+    for column in groups.iter().flat_map(|group| &group.columns) {
+        let meta = column
+            .meta_data
+            .as_ref()
+            .context("missing column metadata")?;
+        let len = meta.total_compressed_size;
+        ensure!(len >= 0, "negative column size");
+        if len > 0 {
+            let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+            ranges.push((
+                start,
+                start.checked_add(len).context("column end overflow")?,
+            ));
+        }
+    }
+    ranges.sort_unstable();
+    ensure!(
+        ranges.windows(2).all(|w| w[0].1 <= w[1].0),
+        "overlapping column chunks"
+    );
+    Ok(())
+}
+
+fn plan_column(
+    input: &mut Input,
+    mut column: ColumnChunk,
+    rows: i64,
+    field: &SchemaElement,
+    compression: Option<Compression>,
+    limits: Option<TrialLimits>,
+) -> Result<ColumnPlan> {
+    let meta = column
+        .meta_data
+        .as_ref()
+        .context("missing column metadata")?;
+    let target = layout::recompression(meta, compression);
+    // Validate before *any* exclusion, including unsupported types and exhausted budgets.
+    layout::inspect_chunk(
+        input,
+        &mut column,
+        rows,
+        target.is_some() || limits.is_some(),
+    )?;
+    let meta = column.meta_data.unwrap();
+    if let Some(stats) = &meta.statistics {
+        ensure!(
+            [stats.null_count, stats.distinct_count, stats.nan_count]
+                .into_iter()
+                .flatten()
+                .all(|n| (0..=meta.num_values).contains(&n)),
+            "invalid statistics count"
+        );
+        if meta.path_in_schema.len() == 1
+            && field.repetition_type == Some(FieldRepetitionType::REQUIRED)
+        {
+            ensure!(
+                stats.null_count.is_none_or(|n| n == 0),
+                "NULL in required column statistics"
+            );
+        }
+    }
+    let decision = decide(&meta, field, limits);
+    Ok(ColumnPlan {
+        path: meta.path_in_schema,
+        source_codec: meta.codec,
+        target_codec: target.map_or(meta.codec, Compression::id),
+        source_encodings: meta.encodings,
+        num_values: meta.num_values,
+        compressed_bytes: meta.total_compressed_size,
+        uncompressed_bytes: meta.total_uncompressed_size,
+        statistics: meta.statistics,
+        baseline: if target.is_some() {
+            Baseline::Recompress
+        } else {
+            Baseline::Copy
+        },
+        decision,
+    })
+}
+
+fn decide(meta: &ColumnMetaData, field: &SchemaElement, limits: Option<TrialLimits>) -> Decision {
+    use Decision::BaselineOnly;
+    let Some(limits) = limits else {
+        return BaselineOnly(SkipReason::Fast);
+    };
+    if meta.num_values == 0 {
+        return BaselineOnly(SkipReason::EmptyChunk);
+    }
+    if meta.path_in_schema.len() != 1
+        || !matches!(
+            field.repetition_type,
+            Some(FieldRepetitionType::REQUIRED | FieldRepetitionType::OPTIONAL)
+        )
+    {
+        return BaselineOnly(SkipReason::NestedOrRepeated);
+    }
+    if !integer_or_time(field) {
+        return BaselineOnly(SkipReason::UnsupportedType);
+    }
+    if meta.statistics.as_ref().and_then(|s| s.null_count) == Some(meta.num_values) {
+        return BaselineOnly(SkipReason::AllNull);
+    }
+    if meta.num_values as u64 > limits.max_values {
+        return BaselineOnly(SkipReason::ValueLimit);
+    }
+    if meta.total_uncompressed_size as u64 > limits.max_uncompressed_bytes {
+        return BaselineOnly(SkipReason::ByteLimit);
+    }
+    const TRIALS: &[Encoding] = &[
+        Encoding::DELTA_BINARY_PACKED,
+        Encoding::RLE_DICTIONARY,
+        Encoding::PLAIN,
+    ];
+    Decision::Compare(&TRIALS[..limits.max_trials.min(TRIALS.len())])
+}
+
+fn integer_or_time(field: &SchemaElement) -> bool {
+    use ConvertedType as C;
+    use LogicalType as L;
+    let logical = field.logical_type.as_ref();
+    match field.type_ {
+        Some(Type::INT32) => {
+            matches!(
+                field.converted_type,
+                None | Some(
+                    C::INT_8
+                        | C::INT_16
+                        | C::INT_32
+                        | C::UINT_8
+                        | C::UINT_16
+                        | C::UINT_32
+                        | C::DATE
+                        | C::TIME_MILLIS
+                )
+            ) && match logical {
+                None | Some(L::Date(_)) => true,
+                Some(L::Integer(i)) => matches!(i.bit_width, 8 | 16 | 32),
+                Some(L::Time(t)) => matches!(t.unit, TimeUnit::MILLIS(_)),
+                _ => false,
+            }
+        }
+        Some(Type::INT64) => {
+            matches!(
+                field.converted_type,
+                None | Some(
+                    C::INT_64
+                        | C::UINT_64
+                        | C::TIME_MICROS
+                        | C::TIMESTAMP_MILLIS
+                        | C::TIMESTAMP_MICROS
+                )
+            ) && match logical {
+                None | Some(L::Timestamp(_)) => true,
+                Some(L::Integer(i)) => i.bit_width == 64,
+                Some(L::Time(t)) => matches!(t.unit, TimeUnit::MICROS(_) | TimeUnit::NANOS(_)),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}

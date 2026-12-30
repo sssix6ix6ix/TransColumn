@@ -20,7 +20,7 @@ pub(super) fn stage(
     column.offset_index_length = Some(write_offset_index(&index, indexes)?);
     let pages = index.page_locations.len();
     drop(index);
-    copy_column_index(input, indexes, column, pages)
+    process_column_index(input, Some(indexes), column, pages)
 }
 
 fn write_offset_index(index: &OffsetIndex, out: &mut impl Write) -> Result<i32> {
@@ -70,9 +70,9 @@ pub(in crate::parquet) fn finish_indexes(
     Ok(())
 }
 
-fn copy_column_index(
+pub(super) fn process_column_index(
     input: &mut Input,
-    out: &mut tempfile::SpooledTempFile,
+    out: Option<&mut tempfile::SpooledTempFile>,
     column: &mut ColumnChunk,
     pages: usize,
 ) -> Result<()> {
@@ -84,15 +84,22 @@ fn copy_column_index(
         return Ok(());
     };
     let mut range = input.range(offset, column.column_index_length.unwrap().into())?;
-    column.column_index_offset = Some(out.stream_position()?.try_into()?);
-    let mut buffer = BufWriter::new(out);
-    let reader = RecordingReader {
-        input: &mut range,
-        bytes: &mut buffer,
-    };
-    check_column_index(&mut TCompactInputProtocol::new(reader, 128 << 20), pages)?;
+    if let Some(out) = out {
+        column.column_index_offset = Some(out.stream_position()?.try_into()?);
+        let mut buffer = BufWriter::new(out);
+        let reader = RecordingReader {
+            input: &mut range,
+            bytes: &mut buffer,
+        };
+        check_column_index(&mut TCompactInputProtocol::new(reader, 128 << 20), pages)?;
+        buffer.flush()?;
+    } else {
+        check_column_index(
+            &mut TCompactInputProtocol::new(&mut range, 128 << 20),
+            pages,
+        )?;
+    }
     ensure!(range.limit() == 0, "invalid column index length");
-    buffer.flush()?;
     Ok(())
 }
 

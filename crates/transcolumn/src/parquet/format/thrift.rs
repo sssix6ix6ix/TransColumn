@@ -115,8 +115,8 @@ macro_rules! generated {
 macro_rules! parquet_struct {
     ($name:ident { $($id:literal : $presence:ident $field:ident : $ty:ty),+ $(,)? }) => {
         #[derive(Clone, Debug, PartialEq)]
-        pub(super) struct $name {
-            $(pub(super) $field: parquet_struct!(@type $presence $ty)),+
+        pub struct $name {
+            $(pub $field: parquet_struct!(@type $presence $ty)),+
         }
 
         impl ThriftValue for $name {
@@ -173,7 +173,7 @@ macro_rules! parquet_struct {
 macro_rules! parquet_union {
     ($name:ident { $($id:literal : $variant:ident($ty:ty)),+ $(,)? }) => {
         #[derive(Clone, Debug, PartialEq)]
-        pub(super) enum $name {
+        pub enum $name {
             $($variant($ty)),+
         }
 
