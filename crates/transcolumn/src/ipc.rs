@@ -2,7 +2,7 @@
 pub(crate) mod utf8;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -10,16 +10,18 @@ use std::{
 
 use crate::arrow_stream::Target;
 use anyhow::{Context, Result, ensure};
-use arrow_array::{RecordBatch, StringArray};
+use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray};
 use arrow_ipc::{
     reader::{FileReader, read_footer_length},
     writer::FileWriter,
 };
-use arrow_schema::DataType;
+use arrow_schema::{ArrowError, DataType, SchemaRef};
 use parquet::{
     arrow::{
         ArrowWriter,
-        arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
+        arrow_reader::{
+            ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+        },
         arrow_writer::{ArrowRowGroupWriterFactory, compute_leaves},
         parquet_to_arrow_schema,
     },
@@ -43,7 +45,7 @@ pub(crate) fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>)
 
 // FileReader allocates from the signed lengths in the footer index. Check
 // those ranges against the file before it loads dictionary or record blocks.
-pub(crate) fn check_ipc_index(file: &mut File) -> Result<()> {
+fn check_ipc_index(file: &mut File) -> Result<()> {
     let mut magic = [0; 6];
     file.read_exact(&mut magic)?;
     ensure!(&magic == b"ARROW1", "expected Arrow IPC file");
@@ -104,27 +106,64 @@ pub(crate) fn check_ipc_index(file: &mut File) -> Result<()> {
 /// A schema-only file and zero-length batches produce a valid empty table.
 /// The destination is never replaced.
 pub fn ipc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
-    let mut file = File::open(input)?;
-    check_ipc_index(&mut file)?;
-    let mut reader = FileReader::try_new_buffered(file, None)?;
+    let reader = open_ipc(input.as_ref())?;
     let schema = reader.schema();
-    ensure!(
-        reader.custom_metadata().is_empty(),
-        "cannot preserve IPC footer metadata in Parquet"
-    );
     Target::Parquet
         .check_schema(&schema)
         .map_err(|e| anyhow::anyhow!("unsupported IPC {e}"))?;
-    staged(output.as_ref(), |out| {
+    write_parquet(reader, schema, output.as_ref(), "IPC")
+}
+
+pub(crate) fn open_ipc(input: &Path) -> Result<impl RecordBatchReader + use<>> {
+    let mut file = File::open(input)?;
+    check_ipc_index(&mut file)?;
+    let mut reader = FileReader::try_new_buffered(file, None)?;
+    ensure!(
+        reader.custom_metadata().is_empty(),
+        "cannot preserve IPC footer metadata"
+    );
+    let schema = reader.schema();
+    // FileReader can signal EOF for a malformed indexed message.
+    let batches = (0..reader.num_batches()).map(move |_| {
+        reader
+            .next()
+            .unwrap_or_else(|| Err(ArrowError::IpcError("missing IPC batch".into())))
+    });
+    Ok(until_error(batches, schema))
+}
+
+// A failed reader may not advance. Never poll it again after an error.
+fn until_error(
+    mut batches: impl Iterator<Item = Result<RecordBatch, ArrowError>>,
+    schema: SchemaRef,
+) -> impl RecordBatchReader {
+    let mut done = false;
+    let stream = std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let item = batches.next();
+        done = !matches!(item, Some(Ok(_)));
+        item
+    });
+    RecordBatchIterator::new(stream, schema)
+}
+
+// The caller has already checked the declared schema against Target::Parquet.
+pub(crate) fn write_parquet(
+    reader: impl RecordBatchReader,
+    schema: SchemaRef,
+    output: &Path,
+    source: &str,
+) -> Result<()> {
+    staged(output, |out| {
         let (mut writer, factory) =
-            ArrowWriter::try_new(out, schema, None)?.into_serialized_writer()?;
+            ArrowWriter::try_new(out, schema.clone(), None)?.into_serialized_writer()?;
         let descriptors = writer.schema_descr().columns().to_vec();
-        for i in 0..reader.num_batches() {
-            let batch = reader
-                .next()
-                .context("missing IPC batch")?
-                .with_context(|| format!("reading IPC batch {i}"))?;
-            Target::Parquet.check_values(&batch)?;
+        let mut dictionaries = HashMap::new();
+        for (i, batch) in reader.enumerate() {
+            let batch = batch.with_context(|| format!("reading {source} batch {i}"))?;
+            Target::Parquet.check_batch(&schema, &batch, &mut dictionaries)?;
             for start in (0..batch.num_rows()).step_by(DEFAULT_MAX_ROW_GROUP_ROW_COUNT) {
                 let rows = (batch.num_rows() - start).min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT);
                 write_group(
@@ -204,37 +243,74 @@ fn check_parquet_types(metadata: &ArrowReaderMetadata) -> Result<()> {
 /// Decode flat Parquet to an Arrow IPC file in batches of at most 8192 rows.
 /// Empty groups contribute no rows. The destination is never replaced.
 pub fn parquet_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
+    write_checked_ipc(open_parquet(input.as_ref())?, output.as_ref())
+}
+
+// The flat Parquet reader has already checked schema, row counts and values.
+pub(crate) fn write_checked_ipc(reader: impl RecordBatchReader, output: &Path) -> Result<()> {
+    staged(output, |file| {
+        let mut writer = FileWriter::try_new_buffered(file, &reader.schema())?;
+        for batch in reader {
+            writer.write(&batch?)?;
+        }
+        writer.finish()?;
+        Ok(())
+    })
+}
+
+pub(crate) fn open_parquet(input: &Path) -> Result<impl RecordBatchReader + use<>> {
     let mut file = File::open(input)?;
     let footer = crate::read_parquet_footer_for_arrow(&mut file)?;
     let parquet = ParquetMetaDataReader::decode_metadata(&footer)?;
     let metadata = ArrowReaderMetadata::try_new(parquet.into(), Default::default())?;
     Target::Parquet.check_schema(metadata.schema())?;
     check_parquet_types(&metadata)?;
-    staged(output.as_ref(), |out| {
-        let mut writer = FileWriter::try_new_buffered(out, metadata.schema())?;
-        for (index, group) in metadata.metadata().row_groups().iter().enumerate() {
-            let mut remaining = usize::try_from(group.num_rows())?;
-            if remaining == 0 {
-                continue;
+    let schema = metadata.schema().clone();
+    let mut index = 0usize;
+    let mut remaining = 0usize;
+    let mut current: Option<ParquetRecordBatchReader> = None;
+    let mut next = move || -> Result<Option<RecordBatch>> {
+        loop {
+            if let Some(reader) = &mut current {
+                if let Some(batch) = reader.next() {
+                    let batch =
+                        batch.with_context(|| format!("reading Parquet group {}", index - 1))?;
+                    remaining = remaining
+                        .checked_sub(batch.num_rows())
+                        .context("extra Parquet rows")?;
+                    Target::Parquet.check_values(&batch)?;
+                    // parquet-rs omits file metadata from its per-batch schemas.
+                    return Ok(Some(batch.with_schema(metadata.schema().clone())?));
+                }
+                ensure!(
+                    remaining == 0,
+                    "missing rows in Parquet group {}",
+                    index - 1
+                );
+                current = None;
             }
-            let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
-                file.try_clone()?,
-                metadata.clone(),
-            )
-            .with_row_groups(vec![index])
-            .with_batch_size(8192)
-            .build()?;
-            for batch in reader {
-                let batch = batch.with_context(|| format!("reading Parquet group {index}"))?;
-                Target::Parquet.check_values(&batch)?;
-                remaining = remaining
-                    .checked_sub(batch.num_rows())
-                    .context("extra Parquet rows")?;
-                writer.write(&batch)?;
+            let Some(group) = metadata.metadata().row_groups().get(index) else {
+                return Ok(None);
+            };
+            remaining = usize::try_from(group.num_rows())?;
+            if remaining > 0 {
+                current = Some(
+                    ParquetRecordBatchReaderBuilder::new_with_metadata(
+                        file.try_clone()?,
+                        metadata.clone(),
+                    )
+                    .with_row_groups(vec![index])
+                    .with_batch_size(8192)
+                    .build()?,
+                );
             }
-            ensure!(remaining == 0, "missing rows in Parquet group {index}");
+            index += 1;
         }
-        writer.finish()?;
-        Ok(())
-    })
+    };
+    let batches = std::iter::from_fn(move || {
+        next()
+            .transpose()
+            .map(|result| result.map_err(|e| ArrowError::ExternalError(e.into_boxed_dyn_error())))
+    });
+    Ok(until_error(batches, schema))
 }

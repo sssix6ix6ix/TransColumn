@@ -90,7 +90,7 @@ impl Target {
 
     // RecordBatch accepts some physically compatible arrays with different
     // nested names. Field::eq also ignores the dictionary ordering flag.
-    pub(super) fn check_batch(
+    pub(crate) fn check_batch(
         self,
         schema: &Schema,
         batch: &RecordBatch,

@@ -2,6 +2,7 @@
 
 mod parquet;
 pub mod pg_copy;
+pub mod routing;
 pub mod run_end;
 
 #[cfg(feature = "ipc")]
