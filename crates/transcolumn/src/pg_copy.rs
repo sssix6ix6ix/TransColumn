@@ -1,4 +1,4 @@
-//! Streaming framing for a PostgreSQL COPY TO STDOUT (FORMAT BINARY) export.
+//! Stream PostgreSQL binary COPY data without a database connection.
 //! Column types are supplied by the caller. Field bytes stay in PostgreSQL's wire format.
 
 use anyhow::{Context, Result, ensure};
@@ -8,6 +8,11 @@ use std::io::{self, BufReader, Read};
 mod batches;
 #[cfg(feature = "pg-copy-arrow")]
 pub use batches::{binary_copy_reader, read_binary_copy_batches};
+
+#[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
+mod export;
+#[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
+pub use export::{CopyType, write_binary_copy};
 
 #[cfg(feature = "pg-copy-arrow")]
 mod network;

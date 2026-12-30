@@ -467,6 +467,31 @@ Format::PostgresCopy.to(Format::IpcFile)?
 
 IPC сохраняет все типы из таблицы ниже, включая UUID с расширением `arrow.uuid`. Для Vortex укажите `Format::Vortex` и путь нового файла. Из типов COPY его писатель принимает `INTEGER`, `BIGINT`, `BOOLEAN`, `TEXT` и `BYTEA`. Другие типы, включая UUID, вызывают ошибку при планировании. Для пустой выгрузки оба писателя сохраняют схему. Ошибка чтения или записи отменяет публикацию файла. [Тесты маршрутов](crates/transcolumn/tests/pg_copy_arrow/routing.rs) запускаются командой `cargo test --locked -p transcolumn --all-features --test pg_copy_arrow`.
 
+#### Экспорт из Parquet и Arrow IPC в Binary COPY
+
+При включённых `pg-copy-arrow` и `ipc` функция [`pg_copy::write_binary_copy`](crates/transcolumn/src/pg_copy/export.rs) записывает пакеты любого `RecordBatchReader` в новый файл для `COPY FROM STDIN (FORMAT BINARY)`. Передайте имена и типы столбцов в порядке целевого запроса. Порядок и имена должны совпадать со схемой Arrow. Сам файл COPY не хранит этих сведений.
+
+| Тип PostgreSQL | Тип Arrow |
+|---|---|
+| INTEGER, BIGINT | Int32, Int64 соответственно |
+| BOOLEAN | Boolean |
+| UUID | FixedSizeBinary(16) в сетевом порядке байтов, с расширением `arrow.uuid` или без него |
+| TEXT | Utf8 без нулевого байта, кодировка клиента UTF-8 |
+| BYTEA | Binary, включая пустые и произвольные байты |
+
+Для всех типов NULL кодируется длиной −1. Числа записываются без изменения разрядности. Другие типы, включая время и NUMERIC, отклоняются. На весь файл приходится один заголовок и один маркер конца, даже если источник не выдал ни одного пакета. Ошибка в позднем пакете отменяет публикацию. Существующий файл не заменяется.
+
+[Пример](crates/transcolumn/examples/pg_copy_export.rs) задаёт шесть полей `id INTEGER, amount BIGINT, active BOOLEAN, key UUID, city TEXT, payload BYTEA`. Для Parquet с аннотацией UUID пример использует читатель parquet-rs напрямую. Общий маршрут чтения Parquet пока не принимает расширения Arrow.
+
+```sh
+cargo build --locked -p transcolumn --features pg-copy-arrow,ipc --example pg_copy_export
+target/debug/examples/pg_copy_export parquet input.parquet from-parquet.copy
+target/debug/examples/pg_copy_export ipc input.arrow from-ipc.copy
+python scripts/pg-copy-export-check.py target/debug/examples/pg_copy_export
+```
+
+[Проверка загрузки](scripts/pg-copy-export-check.py) требует PyArrow с поддержкой `pa.uuid()` и программ `initdb`, `pg_ctl`, `psql` в PATH. Запускайте её от непривилегированного пользователя. Скрипт создаёт временный кластер PostgreSQL с отдельным локальным сокетом без TCP, загружает пустые и непустые данные, сверяет строки и останавливает кластер.
+
 #### Пакеты Arrow из Binary COPY
 
 С возможностью `pg-copy-arrow` функция `transcolumn::pg_copy::read_binary_copy_batches(input, schema, batch_size, emit)` заполняет колонки Arrow по мере чтения полей. Передайте схему `arrow_schema::SchemaRef` в порядке колонок выгрузки. Имена, метаданные и допустимость `NULL` сохраняются. Число строк в каждом `RecordBatch` ограничено положительным `batch_size`. Обработчик получает только завершённые пакеты. Последний пакет может быть короче. Пустая выгрузка возвращает ноль без вызова обработчика.

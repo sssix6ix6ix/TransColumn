@@ -1,6 +1,10 @@
 #![cfg(feature = "pg-copy-arrow")]
 
 #[cfg(feature = "ipc")]
+#[path = "pg_copy_arrow/export.rs"]
+mod export;
+
+#[cfg(feature = "ipc")]
 #[path = "pg_copy_arrow/routing.rs"]
 mod routing;
 
