@@ -1,7 +1,7 @@
 mod compression;
 mod integers;
 mod split;
-pub(super) use integers::{IntegerPages, choose};
+pub(super) use integers::{IntegerPages, choose, chunk_bytes};
 
 pub use compression::Compression;
 use compression::decode;

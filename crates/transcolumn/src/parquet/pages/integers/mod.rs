@@ -1,6 +1,7 @@
 mod bits;
 mod delta;
 mod dictionary;
+mod sample;
 mod trial;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,9 +9,9 @@ use polars_parquet_format::{Encoding, PageType, Type};
 
 use crate::parquet::{
     format::{ColumnChunk, PageHeader},
-    optimization::{Decision, Request},
+    optimization::{Decision, IntegerBudget, Request},
 };
-pub(in crate::parquet) use trial::choose;
+pub(in crate::parquet) use trial::{choose, chunk_bytes};
 
 struct Page {
     header: PageHeader,
@@ -22,6 +23,8 @@ struct Page {
 pub(in crate::parquet) struct IntegerPages {
     optional: bool,
     smallest: bool,
+    budget: IntegerBudget,
+    page_limit: bool,
     allow_dictionary: bool,
     width: usize,
     remaining: usize,
@@ -46,6 +49,8 @@ impl IntegerPages {
         Ok(Some(Self {
             optional: request.optional,
             smallest: request.smallest,
+            budget: request.budget,
+            page_limit: false,
             allow_dictionary: request.allow_dictionary,
             width: if meta.type_ == Type::INT32 { 4 } else { 8 },
             remaining: meta.num_values.try_into()?,
@@ -109,6 +114,12 @@ impl IntegerPages {
             Encoding::BYTE_STREAM_SPLIT => unsplit(data, count, self.width, &mut self.values)?,
             other => bail!("invalid integer encoding {other:?}"),
         }
+        // Numerous tiny pages can cost more in cloned headers than in
+        // encoded data. Still validate all values, even after this limit.
+        if self.pages.len() >= if self.smallest { 65536 } else { 8192 } {
+            self.page_limit = true;
+            return Ok(());
+        }
         self.pages.push(Page {
             header: header.clone(),
             levels: if v1.is_empty() { levels } else { v1 }.to_vec(),
@@ -140,6 +151,13 @@ fn plain(data: &[u8], count: usize, width: usize, out: &mut Vec<i64>) -> Result<
         );
     }
     Ok(())
+}
+
+fn encode_plain(values: &[i64], width: usize, body: &mut Vec<u8>) {
+    body.reserve(values.len() * width);
+    for value in values {
+        body.extend_from_slice(&value.to_le_bytes()[..width]);
+    }
 }
 
 fn unsplit(data: &[u8], count: usize, width: usize, out: &mut Vec<i64>) -> Result<()> {

@@ -26,7 +26,10 @@
 
 mod integers;
 mod rewrite;
-pub use integers::{IntegerChoice, IntegerTrial, optimize_integers};
+pub use integers::{
+    IntegerBudget, IntegerChoice, IntegerEstimate, IntegerTrial, optimize_integers,
+    optimize_integers_with_budget,
+};
 pub(super) use integers::{IntegerSelection, Request};
 pub(super) use rewrite::Selection;
 pub use rewrite::{Chunk, Rewrite, rewrite_byte_stream_split};
@@ -124,6 +127,12 @@ pub enum SkipReason {
     UnsupportedType,
     ValueLimit,
     ByteLimit,
+    /// Too many data pages to retain for integer trials.
+    PageLimit,
+    /// Trial output would exceed the byte budget. Discard any partial winner.
+    TrialByteLimit,
+    /// No sample predicted a reduction against the compressed baseline.
+    NoPredictedGain,
 }
 
 /// A trial may change only the encoding. Every alternative uses the same
@@ -132,8 +141,8 @@ pub enum SkipReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     BaselineOnly(SkipReason),
-    /// Compare the baseline against these encodings in order, keeping
-    /// the baseline on ties. No alternative has been chosen for writing yet.
+    /// Candidate encodings. Balanced filters these using a sample at write
+    /// time. No alternative has been chosen for writing yet.
     Compare(&'static [Encoding]),
 }
 

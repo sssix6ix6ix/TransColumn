@@ -77,7 +77,7 @@ pub(super) fn transform(
         for group in groups {
             if part.should_split(&group, target_bytes)? {
                 let previous = std::mem::replace(part, Part::new(parent, &input)?);
-                staged.push(previous.finish()?);
+                staged.push(previous.finish(None)?);
             }
             let write = operation
                 .prepare(&input, &group, row_group)
@@ -87,12 +87,18 @@ pub(super) fn transform(
             row_group += 1;
         }
     }
-    match operation {
-        Operation::Rewrite(selection) => selection.check_complete()?,
-        Operation::Integers(selection) => selection.check_complete()?,
-        _ => {}
-    }
-    staged.push(current.context("missing input")?.finish()?);
+    let report = match operation {
+        Operation::Rewrite(selection) => {
+            selection.check_complete()?;
+            None
+        }
+        Operation::Integers(selection) => {
+            selection.check_complete()?;
+            Some(selection)
+        }
+        _ => None,
+    };
+    staged.push(current.context("missing input")?.finish(report)?);
     publish(staged, output, target_bytes.is_some())
 }
 

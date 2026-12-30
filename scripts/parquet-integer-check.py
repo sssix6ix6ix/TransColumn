@@ -107,14 +107,53 @@ def edge_cases(root, binary):
             raise ValueError("unexpected filtered timestamps")
 
 
+def measure_budget(root, binary):
+    group_rows = 131072
+    for groups in (1, 8):
+        data = benchmark_data(group_rows * groups)
+        source = root / f"input-{groups}.parquet"
+        pq.write_table(data, source, compression="snappy", row_group_size=group_rows)
+        for mode in ("balanced", "smallest"):
+            output = root / f"{mode}-{groups}.parquet"
+            report = json.loads(subprocess.check_output([binary, output, mode, source]))
+            check_groups(output, group_rows, data)
+            chunks = groups * data.num_columns
+            if report["decoded_chunks"] != chunks or report["trial_bytes"] <= 0:
+                raise ValueError(f"unexpected trial accounting: {report}")
+            if mode == "smallest" and report["whole_trials"] != 6 * chunks:
+                raise ValueError(f"incomplete exhaustive search: {report}")
+            if mode == "balanced" and report["whole_trials"] > 2 * chunks:
+                raise ValueError(f"too many whole trials: {report}")
+            print(json.dumps(dict(report, rows=len(data), input_bytes=source.stat().st_size,
+                                  output_bytes=output.stat().st_size, pyarrow=pa.__version__,
+                                  duckdb=duckdb.__version__)), flush=True)
+    # Bound the output file only in a fresh process, away from Arrow threads.
+    before = set(root.iterdir())
+    original = source.read_bytes()
+    limited = subprocess.run([sys.executable, "-c", """
+import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+os.execv(sys.argv[1], sys.argv[1:])
+""", binary, root / "limited.parquet", "balanced", source], capture_output=True, text=True)
+    if limited.returncode != 1 or "File too large" not in limited.stderr:
+        raise ValueError(f"write failure did not abort the operation: {limited}")
+    if set(root.iterdir()) != before or source.read_bytes() != original:
+        raise ValueError("write failure modified input or leaked temporary output")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     release = Path(__file__).resolve().parents[1] / "target/release"
     parser.add_argument("--binary", type=Path, default=release / "examples/parquet_integers")
     parser.add_argument("--cli", type=Path, default=release / "transcolumn")
+    parser.add_argument("--budget", action="store_true",
+                        help="measure trial bytes, decoded chunks and peak RSS on Linux")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
+        if args.budget:
+            return measure_budget(root, args.binary)
         edge_cases(root, args.binary)
         data = benchmark_data(1048576)
         original = root / "original"

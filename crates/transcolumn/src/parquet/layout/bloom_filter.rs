@@ -41,8 +41,8 @@ pub(super) fn process(
         meta.bloom_filter_length.is_none_or(|n| n == len),
         "inconsistent Bloom filter length"
     );
-    let Some(out) = out else { return Ok(()) };
     meta.bloom_filter_length = Some(len);
+    let Some(out) = out else { return Ok(()) };
     meta.bloom_filter_offset = Some(out.stream_position()?.try_into()?);
     out.write_all(&bytes)?;
     ensure!(

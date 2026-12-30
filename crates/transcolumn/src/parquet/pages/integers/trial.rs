@@ -17,22 +17,57 @@ use crate::parquet::{
 };
 
 fn cost(column: &mut ColumnChunk, index: Option<&OffsetIndex>) -> Result<u64> {
-    // A derived index may be dropped when all the inputs are unindexed.
-    let mut bytes = 0;
-    if let Some(index) = index
-        && column.offset_index_offset.is_some()
-    {
+    // Charge derived indexes too. The spool supplies their real offsets
+    // later and the final report reflects any whole-file index removal.
+    if let Some(index) = index {
+        column.offset_index_offset.get_or_insert(0);
         let len = index.write_to_out_protocol(&mut TCompactOutputProtocol::new(std::io::sink()))?;
         column.offset_index_length = Some(len.try_into()?);
-        bytes += len as u64;
     }
+    chunk_bytes(column)
+}
+
+pub(in crate::parquet) fn chunk_bytes(column: &ColumnChunk) -> Result<u64> {
     let mut footer = Vec::new();
     column.write(&mut TCompactOutputProtocol::new(&mut footer))?;
     let meta = column.meta_data.as_ref().unwrap();
-    bytes += u64::try_from(meta.total_compressed_size)? + footer.len() as u64;
+    let mut bytes = u64::try_from(meta.total_compressed_size)? + footer.len() as u64;
+    bytes += u64::try_from(column.offset_index_length.unwrap_or_default())?;
     bytes += u64::try_from(column.column_index_length.unwrap_or_default())?;
     bytes += u64::try_from(meta.bloom_filter_length.unwrap_or_default())?;
     Ok(bytes)
+}
+
+pub(super) struct Budget {
+    limit: u64,
+    candidate_limit: u64,
+    used: u64,
+    exhausted: bool,
+}
+
+impl Budget {
+    fn new(pages: &IntegerPages) -> Self {
+        let (total, candidate_limit) = if pages.smallest {
+            (1536 << 20, 256 << 20)
+        } else {
+            (32 << 20, 32 << 20)
+        };
+        Self {
+            limit: pages.budget.max_trial_bytes.unwrap_or(total),
+            candidate_limit,
+            used: 0,
+            exhausted: false,
+        }
+    }
+
+    pub(super) fn accept(&mut self, current: u64, bytes: u64) -> bool {
+        if bytes > self.limit - self.used || bytes > self.candidate_limit - current {
+            self.exhausted = true;
+            return false;
+        }
+        self.used += bytes;
+        true
+    }
 }
 
 // The baseline was streamed directly into the staged file. Keep just the
@@ -51,6 +86,11 @@ pub(in crate::parquet) fn choose(
         mini_blocks: None,
         baseline_bytes,
         bytes: baseline_bytes,
+        written_bytes: 0,
+        decoded: pages.is_some(),
+        sampled_values: 0,
+        estimates: Vec::new(),
+        trial_bytes: 0,
         skip_reason: None,
         trials: Vec::new(),
     };
@@ -76,31 +116,31 @@ pub(in crate::parquet) fn choose(
         choice.skip_reason = Some(SkipReason::AllNull);
         return Ok(choice);
     }
-    let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
-    let mut best = None;
-    for &encoding in encodings {
-        for &(block, minis) in parameters(encoding, pages.smallest) {
-            let mut trial = IntegerTrial {
-                encoding,
-                block_size: (block != 0).then_some(block),
-                mini_blocks: (minis != 0).then_some(minis),
-                bytes: None,
-            };
-            if let Some(mut candidate) = pages.encode(column, index, start, trial)? {
-                let bytes = cost(&mut candidate.column, candidate.index.as_ref())?;
-                trial.bytes = Some(bytes);
-                if bytes < choice.bytes {
-                    best = Some(candidate);
-                    choice.bytes = bytes;
-                    choice.encoding = Some(encoding);
-                    choice.block_size = trial.block_size;
-                    choice.mini_blocks = trial.mini_blocks;
-                }
-            }
-            choice.trials.push(trial);
-        }
+    if pages.page_limit {
+        choice.skip_reason = Some(SkipReason::PageLimit);
+        return Ok(choice);
     }
-    if let Some(winner) = best {
+    let mut budget = Budget::new(&pages);
+    let shortlist;
+    let encodings = if pages.smallest {
+        encodings
+    } else {
+        shortlist = pages.shortlist(meta, encodings, &mut choice, &mut budget)?;
+        if shortlist.is_empty() {
+            choice.skip_reason = Some(SkipReason::NoPredictedGain);
+        }
+        &shortlist
+    };
+    let best = pages.compare(column, index, encodings, &mut choice, &mut budget)?;
+    choice.trial_bytes = budget.used;
+    if budget.exhausted {
+        choice.skip_reason = Some(SkipReason::TrialByteLimit);
+    } else if let Some((winner, trial)) = best {
+        choice.bytes = trial.bytes.unwrap();
+        choice.encoding = Some(trial.encoding);
+        choice.block_size = trial.block_size;
+        choice.mini_blocks = trial.mini_blocks;
+        let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
         out.seek(SeekFrom::Start(start.try_into()?))?;
         out.write_all(&winner.bytes)?;
         let end = out.stream_position()?;
@@ -129,6 +169,57 @@ struct Candidate {
 }
 
 impl IntegerPages {
+    fn compare(
+        &self,
+        column: &ColumnChunk,
+        index: &Option<OffsetIndex>,
+        encodings: &[Encoding],
+        choice: &mut IntegerChoice,
+        budget: &mut Budget,
+    ) -> Result<Option<(Candidate, IntegerTrial)>> {
+        let meta = column.meta_data.as_ref().unwrap();
+        let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+        let mut best = None;
+        let mut min = choice.baseline_bytes;
+        let mut page_bytes = u64::try_from(meta.total_compressed_size)?;
+        for (i, &encoding) in encodings.iter().enumerate() {
+            // Balanced's shortlist is a prefix of the ordered projections.
+            // Stop once even the next payload would not beat the measured
+            // leader. Smallest has no projections and always runs all trials.
+            if choice
+                .estimates
+                .get(i)
+                .is_some_and(|e| e.estimated_payload_bytes >= page_bytes)
+            {
+                break;
+            }
+            for &(block, minis) in parameters(encoding, self.smallest) {
+                let mut trial = IntegerTrial {
+                    encoding,
+                    block_size: (block != 0).then_some(block),
+                    mini_blocks: (minis != 0).then_some(minis),
+                    page_bytes: None,
+                    bytes: None,
+                };
+                if let Some(mut candidate) = self.encode(column, index, start, trial, budget)? {
+                    let bytes = cost(&mut candidate.column, candidate.index.as_ref())?;
+                    trial.page_bytes = Some(candidate.bytes.len() as u64);
+                    trial.bytes = Some(bytes);
+                    if bytes < min {
+                        page_bytes = candidate.bytes.len() as u64;
+                        best = Some((candidate, trial));
+                        min = bytes;
+                    }
+                }
+                choice.trials.push(trial);
+                if budget.exhausted {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(best)
+    }
+
     fn encode_values(
         &self,
         page: &Page,
@@ -142,10 +233,7 @@ impl IntegerPages {
         } else if let (Some(block), Some(minis)) = (trial.block_size, trial.mini_blocks) {
             delta::encode(values, self.width, block, minis, body);
         } else {
-            body.reserve(values.len() * self.width);
-            for value in values {
-                body.extend_from_slice(&value.to_le_bytes()[..self.width]);
-            }
+            super::encode_plain(values, self.width, body);
         }
     }
 
@@ -155,6 +243,7 @@ impl IntegerPages {
         index: &Option<OffsetIndex>,
         start: i64,
         trial: IntegerTrial,
+        budget: &mut Budget,
     ) -> Result<Option<Candidate>> {
         let mut column = source.clone();
         let mut index = index.clone();
@@ -176,14 +265,17 @@ impl IntegerPages {
             let mut header =
                 dictionary_header((dict.entries.len() / self.width) as i32, self.checksum);
             meta.dictionary_page_offset = Some(start);
-            append(
+            if !append(
                 meta,
                 &mut bytes,
                 codec,
                 &mut header,
                 &[],
                 Cow::Borrowed(&dict.entries),
-            )?;
+                budget,
+            )? {
+                return Ok(None);
+            }
             Some(dict)
         } else {
             None
@@ -194,14 +286,17 @@ impl IntegerPages {
             let mut header = page.header.clone();
             let (levels, mut body) = set_encoding(&mut header, page, trial.encoding);
             self.encode_values(page, trial, dictionary.as_ref(), &mut body);
-            append(
+            if !append(
                 meta,
                 &mut bytes,
                 codec,
                 &mut header,
                 levels,
                 Cow::Owned(body),
-            )?;
+                budget,
+            )? {
+                return Ok(None);
+            }
             if let Some(index) = &mut index {
                 let location = &mut index.page_locations[i];
                 location.offset = offset(start, before)?;
@@ -257,12 +352,18 @@ fn append(
     header: &mut PageHeader,
     levels: &[u8],
     values: Cow<'_, [u8]>,
-) -> Result<()> {
+    budget: &mut Budget,
+) -> Result<bool> {
     header.uncompressed_page_size = (levels.len() + values.len()).try_into()?;
     let body = encode_payload(header, levels, values, codec, None)?;
     let before = bytes.len();
     header.write(&mut TCompactOutputProtocol::new(&mut *bytes))?;
-    let size = i64::try_from(bytes.len() - before)? + i64::from(header.uncompressed_page_size);
+    let header_size = bytes.len() - before;
+    let len = header_size as u64 + u64::try_from(header.compressed_page_size)?;
+    if !budget.accept(before as u64, len) {
+        return Ok(false);
+    }
+    let size = i64::try_from(header_size)? + i64::from(header.uncompressed_page_size);
     meta.total_uncompressed_size = meta
         .total_uncompressed_size
         .checked_add(size)
@@ -282,5 +383,5 @@ fn append(
     } else {
         stats.push(PageEncodingStats::new(header.type_, encoding, 1));
     }
-    Ok(())
+    Ok(true)
 }
