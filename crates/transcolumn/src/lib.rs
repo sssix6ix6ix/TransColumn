@@ -36,7 +36,7 @@ pub use exact::cast_exact;
 mod ipc;
 
 #[cfg(feature = "ipc")]
-pub use ipc::{ipc_to_parquet, parquet_to_ipc};
+pub use ipc::{ipc_to_parquet, open_ipc, open_parquet, parquet_to_ipc, write_ipc, write_parquet};
 
 #[cfg(all(feature = "ipc", feature = "vortex"))]
 mod ipc_vortex;

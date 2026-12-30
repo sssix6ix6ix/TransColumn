@@ -93,7 +93,10 @@ fn stream_file<W: RecordBatchWriter>(
         let mut dictionaries = HashMap::new();
         let mut writer = open(file.try_clone()?, schema.clone()).context("opening Arrow writer")?;
         for (index, batch) in source.enumerate() {
-            let batch = batch.with_context(|| format!("reading Arrow batch {index}"))?;
+            let batch = batch.map_err(|error| {
+                let context = format!("reading Arrow batch {index}: {error}");
+                anyhow::Error::new(error).context(context)
+            })?;
             if let Some(target) = target {
                 target
                     .check_batch(&schema, &batch, &mut dictionaries)

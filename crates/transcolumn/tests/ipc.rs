@@ -12,6 +12,9 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::file::reader::{FileReader as _, SerializedFileReader};
 use transcolumn::{ipc_to_parquet, parquet_to_ipc};
 
+#[path = "ipc/endpoints.rs"]
+mod endpoints;
+
 fn batch() -> Result<RecordBatch> {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int32, false),
