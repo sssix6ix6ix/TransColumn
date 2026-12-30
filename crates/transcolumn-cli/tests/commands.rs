@@ -290,3 +290,82 @@ fn convert_selects_a_single_named_tensor() -> std::io::Result<()> {
     assert_eq!(std::fs::read(root.join("source"))?, original);
     Ok(())
 }
+
+#[test]
+fn convert_zarr_uses_the_selected_array_and_explicit_output_chunks() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = include_bytes!("../../transcolumn/tests/fixtures/tensors/matrix.safetensors");
+    std::fs::write(root.join("source"), source)?;
+    assert!(run(
+        root,
+        &[
+            "convert",
+            "source",
+            "table",
+            "--from",
+            "safetensors",
+            "--to",
+            "ipc",
+            "--tensor",
+            "embedding",
+            "--column",
+            "values"
+        ]
+    ));
+    for (format, input, array) in [("ipc", "table", "weights"), ("parquet", "copy", "second")] {
+        let args = [
+            "convert", input, array, "--from", format, "--to", "zarr", "--chunks", "3x2",
+        ];
+        assert!(run(root, &args));
+        let chunk = root.join(array).join("c/0/1");
+        let bytes = std::fs::read(&chunk)?;
+        assert_eq!(bytes.len(), 3 * 2 * 4);
+        assert!(!run(root, &args));
+        assert_eq!(std::fs::read(&chunk)?, bytes);
+        let (target, name) = if format == "ipc" {
+            ("parquet", "copy")
+        } else {
+            ("ipc", "end")
+        };
+        assert!(run(
+            root,
+            &["convert", array, name, "--from", "zarr", "--to", target]
+        ));
+    }
+    assert_eq!(
+        std::fs::read(root.join("weights/c/0/0"))?,
+        std::fs::read(root.join("second/c/0/0"))?
+    );
+    for options in [
+        &[][..],
+        &["--chunks", "1x0"],
+        &["--chunks", "1x2x3"],
+        &["--chunks", "1x2", "--native-revision", "0"],
+        &["--chunks", "1x2", "--tensor", "W"],
+        &["--chunks", "1x2", "--column", "other"],
+    ] {
+        let mut args = vec!["convert", "table", "bad", "--from", "ipc", "--to", "zarr"];
+        args.extend_from_slice(options);
+        assert!(!run(root, &args));
+    }
+    assert!(!run(
+        root,
+        &[
+            "convert", "weights", "bad", "--from", "zarr", "--to", "ipc", "--chunks", "1x2"
+        ]
+    ));
+    let missing = "weights/c/0/1";
+    std::fs::remove_file(root.join(missing))?;
+    for format in ["ipc", "parquet"] {
+        assert!(!run(
+            root,
+            &[
+                "convert", "weights", missing, "--from", "zarr", "--to", format
+            ]
+        ));
+        assert!(!root.join(missing).exists());
+    }
+    assert!(!root.join("bad").exists());
+    Ok(())
+}

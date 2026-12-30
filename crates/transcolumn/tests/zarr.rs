@@ -2,6 +2,9 @@
 
 #[path = "zarr/reshard.rs"]
 mod reshard;
+#[cfg(feature = "ipc")]
+#[path = "zarr/table.rs"]
+mod table;
 
 use anyhow::Result;
 use serde_json::{Value, json};
