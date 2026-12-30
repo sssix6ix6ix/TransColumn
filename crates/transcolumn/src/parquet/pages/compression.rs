@@ -32,6 +32,18 @@ impl Compression {
         }
     }
 
+    pub(in crate::parquet) fn from_id(codec: Codec) -> Option<Self> {
+        match codec {
+            Codec::UNCOMPRESSED => Some(Self::Uncompressed),
+            Codec::SNAPPY => Some(Self::Snappy),
+            Codec::GZIP => Some(Self::Gzip),
+            Codec::BROTLI => Some(Self::Brotli),
+            Codec::LZ4_RAW => Some(Self::Lz4Raw),
+            Codec::ZSTD => Some(Self::Zstd),
+            _ => None,
+        }
+    }
+
     pub(super) fn encode(self, values: Cow<'_, [u8]>) -> Result<Vec<u8>> {
         let bytes = values.as_ref();
         Ok(match self {

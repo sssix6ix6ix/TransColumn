@@ -3,25 +3,45 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 
 use super::Compression;
+use super::format::RowGroup;
 use super::input::Input;
+use super::optimization::{Selection, check_ranges};
+use super::pages::Change;
 use super::part::Part;
 
-pub(super) enum Operation {
+pub(super) enum GroupWrite {
+    Standard(Option<Compression>),
+    Selective(Vec<Change>),
+}
+
+pub(super) enum Operation<'a> {
+    Rewrite(&'a mut Selection),
     Convert(Compression),
     Merge,
     Compact { target_bytes: u64 },
 }
 
+impl Operation<'_> {
+    fn prepare(&mut self, input: &Input, group: &RowGroup, row_group: usize) -> Result<GroupWrite> {
+        match self {
+            Self::Rewrite(selection) => Ok(GroupWrite::Selective(
+                selection.prepare(input, group, row_group)?,
+            )),
+            Self::Convert(codec) => Ok(GroupWrite::Standard(Some(*codec))),
+            Self::Merge | Self::Compact { .. } => Ok(GroupWrite::Standard(None)),
+        }
+    }
+}
+
 pub(super) fn transform(
     paths: &[impl AsRef<Path>],
     output: &Path,
-    operation: Operation,
+    mut operation: Operation<'_>,
 ) -> Result<()> {
     ensure!(!paths.is_empty(), "no Parquet inputs");
-    let (compression, target_bytes) = match operation {
-        Operation::Convert(codec) => (Some(codec), None),
-        Operation::Merge => (None, None),
-        Operation::Compact { target_bytes } => (None, Some(target_bytes)),
+    let target_bytes = match operation {
+        Operation::Compact { target_bytes } => Some(target_bytes),
+        _ => None,
     };
     let parent = if target_bytes.is_some() {
         output
@@ -30,6 +50,7 @@ pub(super) fn transform(
     };
     let mut staged = Vec::new();
     let mut current = None;
+    let mut row_group = 0;
     for path in paths {
         let path = path.as_ref();
         let (mut input, groups) =
@@ -39,14 +60,24 @@ pub(super) fn transform(
             None => current.insert(Part::new(parent, &input)?),
         };
         part.check_compatible(&input, path)?;
+        if matches!(operation, Operation::Rewrite(_)) {
+            check_ranges(&groups).with_context(|| format!("checking {}", path.display()))?;
+        }
         for group in groups {
             if part.should_split(&group, target_bytes)? {
                 let previous = std::mem::replace(part, Part::new(parent, &input)?);
                 staged.push(previous.finish()?);
             }
-            part.append(&mut input, group, compression)
-                .with_context(|| format!("processing {}", path.display()))?;
+            let write = operation
+                .prepare(&input, &group, row_group)
+                .with_context(|| format!("checking {} row group {row_group}", path.display()))?;
+            part.append(&mut input, group, write)
+                .with_context(|| format!("processing {} row group {row_group}", path.display()))?;
+            row_group += 1;
         }
+    }
+    if let Operation::Rewrite(selection) = operation {
+        selection.check_complete()?;
     }
     staged.push(current.context("missing input")?.finish()?);
     publish(staged, output, target_bytes.is_some())
@@ -61,6 +92,8 @@ fn publish(staged: Vec<tempfile::TempPath>, output: &Path, multipart: bool) -> R
             output.into()
         };
         file.persist_noclobber(&path)
+            // Release the temporary path even if the caller keeps the error.
+            .map_err(|e| e.error)
             .with_context(|| format!("publishing {}", path.display()))?;
     }
     Ok(())

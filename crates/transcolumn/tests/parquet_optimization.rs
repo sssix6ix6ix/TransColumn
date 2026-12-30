@@ -447,3 +447,6 @@ fn partial_statistics_and_corrupt_footer_metadata_are_distinct() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "parquet_optimization/rewrite.rs"]
+mod rewrite;

@@ -7,7 +7,7 @@ use tempfile::NamedTempFile;
 
 use super::format::{FileMetaData, RowGroup, ThriftValue};
 use super::input::Input;
-use super::{Compression, layout, metadata};
+use super::{layout, metadata, transform::GroupWrite};
 
 pub(super) struct Part {
     file: NamedTempFile,
@@ -53,7 +53,7 @@ impl Part {
         &mut self,
         input: &mut Input,
         mut group: RowGroup,
-        compression: Option<Compression>,
+        write: GroupWrite,
     ) -> Result<()> {
         let created_by = input.template().created_by.as_deref();
         if self.footer.row_groups.is_empty() {
@@ -71,7 +71,7 @@ impl Part {
             self.file.as_file_mut(),
             &mut self.indexes,
             &mut group,
-            compression,
+            write,
         )?;
         self.bytes += group.total_compressed_size.context("missing group size")? as u64;
         self.footer.num_rows = self

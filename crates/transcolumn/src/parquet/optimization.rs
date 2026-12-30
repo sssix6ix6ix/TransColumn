@@ -1,4 +1,6 @@
-//! Plan Parquet → Parquet transformations without writing an output file.
+//! Plan Parquet → Parquet transformations or explicitly rewrite selected chunks.
+//! [`plan`] does not write a file. [`rewrite_byte_stream_split`] is independent
+//! of trial planning and takes explicit physical coordinates.
 //!
 //! Each input is planned independently. Use `compression: None` to preserve
 //! the per-chunk codecs (as in `merge` and `compact`), or request one codec
@@ -20,6 +22,10 @@
 //! }
 //! # Ok::<(), anyhow::Error>(())
 //! ```
+
+mod rewrite;
+pub(super) use rewrite::Selection;
+pub use rewrite::{Chunk, Rewrite, rewrite_byte_stream_split};
 
 use std::path::Path;
 
@@ -213,7 +219,7 @@ pub fn plan(path: impl AsRef<Path>, options: Options) -> Result<Plan> {
 
 // A corrupt footer can point two individually valid chunks at the same pages.
 // Check physical ranges independently of the logical group and column order.
-fn check_ranges(groups: &[RowGroup]) -> Result<()> {
+pub(super) fn check_ranges(groups: &[RowGroup]) -> Result<()> {
     let mut ranges = Vec::new();
     for column in groups.iter().flat_map(|group| &group.columns) {
         let meta = column
@@ -259,23 +265,7 @@ fn plan_column(
         target.is_some() || limits.is_some(),
     )?;
     let meta = column.meta_data.unwrap();
-    if let Some(stats) = &meta.statistics {
-        ensure!(
-            [stats.null_count, stats.distinct_count, stats.nan_count]
-                .into_iter()
-                .flatten()
-                .all(|n| (0..=meta.num_values).contains(&n)),
-            "invalid statistics count"
-        );
-        if meta.path_in_schema.len() == 1
-            && field.repetition_type == Some(FieldRepetitionType::REQUIRED)
-        {
-            ensure!(
-                stats.null_count.is_none_or(|n| n == 0),
-                "NULL in required column statistics"
-            );
-        }
-    }
+    check_statistics(&meta, field)?;
     let decision = decide(&meta, field, limits);
     Ok(ColumnPlan {
         path: meta.path_in_schema,
@@ -293,6 +283,27 @@ fn plan_column(
         },
         decision,
     })
+}
+
+fn check_statistics(meta: &ColumnMetaData, field: &SchemaElement) -> Result<()> {
+    if let Some(stats) = &meta.statistics {
+        ensure!(
+            [stats.null_count, stats.distinct_count, stats.nan_count]
+                .into_iter()
+                .flatten()
+                .all(|n| (0..=meta.num_values).contains(&n)),
+            "invalid statistics count"
+        );
+        if meta.path_in_schema.len() == 1
+            && field.repetition_type == Some(FieldRepetitionType::REQUIRED)
+        {
+            ensure!(
+                stats.null_count.is_none_or(|n| n == 0),
+                "NULL in required column statistics"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn decide(meta: &ColumnMetaData, field: &SchemaElement, limits: Option<TrialLimits>) -> Decision {

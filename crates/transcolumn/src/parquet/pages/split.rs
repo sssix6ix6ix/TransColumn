@@ -1,0 +1,182 @@
+use anyhow::{Context, Result, bail, ensure};
+use polars_parquet_format::{Encoding, PageEncodingStats, PageType};
+
+use super::{ColumnMetaData, PageHeader};
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::parquet) struct Split {
+    optional: bool,
+    nulls: i64,
+    v1: i32,
+    v2: i32,
+}
+
+impl Split {
+    pub(super) fn new(optional: bool) -> Self {
+        Self {
+            optional,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn finish(self, meta: &mut ColumnMetaData) -> Result<()> {
+        ensure!(
+            meta.statistics
+                .as_ref()
+                .and_then(|s| s.null_count)
+                .is_none_or(|n| n == self.nulls),
+            "incorrect column statistics null count"
+        );
+        for encoding in &mut meta.encodings {
+            if *encoding == Encoding::PLAIN {
+                *encoding = Encoding::BYTE_STREAM_SPLIT;
+            }
+        }
+        // Some producers report V2 pages as V1 in the footer.
+        let mut stats = Vec::new();
+        for (kind, n) in [
+            (PageType::DATA_PAGE, self.v1),
+            (PageType::DATA_PAGE_V2, self.v2),
+        ] {
+            if n != 0 {
+                stats.push(PageEncodingStats::new(kind, Encoding::BYTE_STREAM_SPLIT, n));
+            }
+        }
+        meta.encoding_stats = Some(stats);
+        Ok(())
+    }
+
+    // V1 puts its length-prefixed levels inside the compressed stream. V2
+    // separates them. A flat optional INT64 has a single one-bit level per row.
+    pub(super) fn transpose(
+        &mut self,
+        header: &mut PageHeader,
+        levels: &[u8],
+        values: &[u8],
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            header.dictionary_page_header.is_none() && header.index_page_header.is_none(),
+            "unexpected page headers"
+        );
+        let (prefix, count, nulls, statistics, encoding) = match (
+            header.type_,
+            &mut header.data_page_header,
+            &mut header.data_page_header_v2,
+        ) {
+            (PageType::DATA_PAGE, Some(page), None) => {
+                let count = usize::try_from(page.num_values)?;
+                let (prefix, nulls) = if self.optional {
+                    ensure!(
+                        page.definition_level_encoding == Encoding::RLE,
+                        "expected RLE levels"
+                    );
+                    let (len, rest) = values
+                        .split_first_chunk::<4>()
+                        .context("missing level length")?;
+                    let len = u32::from_le_bytes(*len) as usize;
+                    let levels = rest.get(..len).context("truncated levels")?;
+                    (len + 4, count_nulls(levels, count)?)
+                } else {
+                    (0, 0)
+                };
+                (prefix, count, nulls, &page.statistics, &mut page.encoding)
+            }
+            (PageType::DATA_PAGE_V2, None, Some(page)) => {
+                ensure!(
+                    page.num_rows == page.num_values && page.repetition_levels_byte_length == 0,
+                    "unexpected V2 rows or repetition levels"
+                );
+                let count = usize::try_from(page.num_values)?;
+                let nulls = if self.optional {
+                    count_nulls(levels, count)?
+                } else {
+                    ensure!(levels.is_empty(), "unexpected V2 definition levels");
+                    0
+                };
+                ensure!(nulls == page.num_nulls as usize, "incorrect V2 null count");
+                (0, count, nulls, &page.statistics, &mut page.encoding)
+            }
+            _ => bail!("expected a single data page header"),
+        };
+        ensure!(*encoding == Encoding::PLAIN, "expected PLAIN data page");
+        ensure!(
+            statistics
+                .as_ref()
+                .and_then(|s| s.null_count)
+                .is_none_or(|n| n == nulls as i64),
+            "incorrect page statistics null count"
+        );
+        let (prefix, plain) = values.split_at(prefix);
+        let (integers, trailing) = plain.as_chunks::<8>();
+        ensure!(
+            trailing.is_empty() && integers.len() == count - nulls,
+            "incorrect PLAIN INT64 page length"
+        );
+        // Transpose the matrix of little-endian bytes without interpreting the
+        // logical type. Both encodings use exactly eight bytes per present value.
+        self.nulls = self
+            .nulls
+            .checked_add(nulls as i64)
+            .context("null count overflow")?;
+        let pages = if header.type_ == PageType::DATA_PAGE {
+            &mut self.v1
+        } else {
+            &mut self.v2
+        };
+        *pages = pages.checked_add(1).context("page count overflow")?;
+        let mut result = Vec::with_capacity(values.len());
+        result.extend_from_slice(prefix);
+        for lane in 0..8 {
+            result.extend(integers.iter().map(|value| value[lane]));
+        }
+        *encoding = Encoding::BYTE_STREAM_SPLIT;
+        Ok(result)
+    }
+}
+
+// Count only the actual bits, excluding padding in the final literal byte.
+// No per-row buffer is needed, even for large runs of nulls.
+fn count_nulls(mut bytes: &[u8], mut remaining: usize) -> Result<usize> {
+    let mut nulls = 0;
+    while remaining > 0 {
+        let run = run_header(&mut bytes)?;
+        let len = (run >> 1) as usize;
+        ensure!(len > 0, "empty definition level run");
+        if run & 1 == 0 {
+            let value = bytes.split_off_first().context("truncated level run")?;
+            ensure!(
+                len <= remaining && *value <= 1,
+                "invalid definition level run"
+            );
+            if *value == 0 {
+                nulls += len;
+            }
+            remaining -= len;
+        } else {
+            ensure!(len <= remaining.div_ceil(8), "excess definition levels");
+            let literal = bytes.split_off(..len).context("truncated level literals")?;
+            for &byte in literal {
+                let bits = remaining.min(8);
+                nulls += ((!byte << (8 - bits)).count_ones()) as usize;
+                remaining -= bits;
+            }
+        }
+    }
+    ensure!(bytes.is_empty(), "trailing definition levels");
+    Ok(nulls)
+}
+
+fn run_header(bytes: &mut &[u8]) -> Result<u32> {
+    let mut run = 0;
+    for shift in (0..32).step_by(7) {
+        let byte = *bytes
+            .split_off_first()
+            .context("missing definition levels")?;
+        ensure!(shift < 28 || byte < 16, "definition level length overflow");
+        run |= u32::from(byte & 127) << shift;
+        if byte < 128 {
+            return Ok(run);
+        }
+    }
+    bail!("invalid definition level length")
+}
