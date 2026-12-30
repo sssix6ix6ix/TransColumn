@@ -96,6 +96,24 @@ Java и Arrow используют поле `created_by` всего файла �
 
 В Rust доступны функции `transcolumn::convert`, `transcolumn::merge`, `transcolumn::compact` и перечисление `transcolumn::Compression`.
 
+### Поток Arrow RecordBatch в библиотеке
+
+С возможностью `ipc` функция [`transcolumn::arrow_stream::write_file`](crates/transcolumn/src/arrow_stream.rs) принимает `RecordBatchReader`, путь назначения и функцию создания `RecordBatchWriter`. До первого чтения писатель получает временный файл в каталоге назначения и схему, в том числе для пустой таблицы. Исполнитель сверяет схему каждого пакета, передаёт пакеты по порядку, включая пустые, и освобождает предыдущий пакет до запроса следующего. Медленный писатель тем самым ограничивает чтение. Промежуточный файл IPC не создаётся.
+
+Писатель должен сбросить свои буферы в `close` и сообщить об ошибках. После успешного закрытия и синхронизации файла библиотека публикует результат без замены существующего пути. [Тесты](crates/transcolumn/tests/arrow_stream.rs) проверяют также сбои при чтении, записи и публикации, сохранность источника и повтор операции.
+
+```sh
+cargo test --locked -p transcolumn --all-features --test arrow_stream
+for run in 1 2 3; do
+  for n in 64 1024; do
+    TRANSCOLUMN_BATCHES=$n cargo test --locked -p transcolumn --all-features \
+      --test arrow_stream peak_rss -- --ignored --exact --nocapture
+  done
+done
+```
+
+В замере на Linux источник создавал по 16 384 значения `UInt64` за раз (128 КиБ), а писатель IPC Stream задерживал каждую запись на 1 мс. Для 64 пакетов (8 МиБ данных) медиана пикового RSS составила 6 132 КиБ, для 1 024 пакетов (128 МиБ) — 6 016 КиБ. Каждый запуск измерял `VmHWM` своего тестового процесса в `/proc/self/status`. Результат относится к этим адаптерам. Другие читатели и писатели могут хранить собственные буферы.
+
 ### Arrow IPC ↔ Parquet
 
 ```sh
