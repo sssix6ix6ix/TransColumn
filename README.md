@@ -669,6 +669,12 @@ python scripts/orc-write-check.py target/debug/examples/write_orc
 
 Значения времени должны помещаться в целое знаковое число наносекунд разрядности 64. Для отрицательных долей секунды писатель следует представлению PyArrow. Другие часовые пояса, расширения, вложенные типы, пустая схема и повторяющиеся имена полей отклоняются. В ORC поля допускают NULL, метаданные Arrow не переносятся. [Проверка совместимости](scripts/orc-write-check.py) требует Python с PyArrow и сверяет данные и схему для обоих источников.
 
+Для Date32 используется пролептический григорианский календарь. Писатель отмечает его в футере, чтобы Java ORC правильно читал даты до 15 октября 1582 года. Для дополнительной проверки даты 1 января 1500 года нужны JDK 17 или новее и [Apache ORC Tools 2.3.1](https://repo.maven.apache.org/maven2/org/apache/orc/orc-tools/2.3.1/orc-tools-2.3.1-uber.jar).
+
+```sh
+python scripts/orc-write-check.py target/debug/examples/write_orc --orc-tools /path/to/orc-tools-2.3.1-uber.jar
+```
+
 ### ORC → Parquet
 
 ```sh

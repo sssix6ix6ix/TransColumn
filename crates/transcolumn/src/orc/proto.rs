@@ -33,6 +33,8 @@ pub(super) struct Footer {
     pub rows: Option<u64>,
     #[prost(bytes, optional, tag = "10")]
     pub encryption: Option<Vec<u8>>,
+    #[prost(int32, optional, tag = "11")]
+    pub calendar: Option<i32>,
 }
 
 #[derive(Message, Clone)]

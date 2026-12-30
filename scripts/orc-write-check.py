@@ -1,7 +1,8 @@
 """Compare write_orc output with independent PyArrow ORC reads."""
 
+import argparse
 import subprocess
-import sys
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -67,9 +68,25 @@ def check(binary, root, fmt, table, rows):
     assert dest.read_bytes() == before
 
 
-def main(binary):
+def check_calendar(binary, root, jar):
+    # Java ORC interprets missing calendar metadata as the hybrid calendar.
+    source = root / "calendar.arrow"
+    dest = root / "calendar.orc"
+    table = pa.table({"day": pa.array([date(1500, 1, 1)], type=pa.date32())})
+    with ipc.new_file(str(source), table.schema) as writer:
+        writer.write_table(table)
+    subprocess.run([binary, "ipc", source, dest, "1"], check=True)
+    assert orc.ORCFile(dest).read().equals(table)
+    test = Path(__file__).with_name("OrcCalendarCheck.java")
+    subprocess.run(["java", "-cp", jar, test, dest], check=True)
+    print("Apache ORC Java OK, proleptic Gregorian date 1500-01-01")
+
+
+def main(binary, jar):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
+        if jar:
+            check_calendar(binary, root, jar)
         table = fixture()
         for fmt in ("ipc", "parquet"):
             check(binary, root, fmt, table.slice(0, 0), 3)
@@ -79,4 +96,8 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("--orc-tools", help="Apache ORC tools uber jar for the Java check")
+    args = parser.parse_args()
+    main(args.binary, args.orc_tools)

@@ -217,3 +217,15 @@ fn last_stripe_and_close_failures_leave_no_file() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn historical_dates_declare_the_proleptic_gregorian_calendar() -> Result<()> {
+    let dir = tempdir()?;
+    let output = dir.path().join("date.orc");
+    let dates = arrow_array::Date32Array::from(vec![-171664]); // 1500-01-01
+    let batch = RecordBatch::try_from_iter([("day", Arc::new(dates) as ArrayRef)])?;
+    write_orc(source(batch), &output, options(1))?;
+    let (footer, _, _) = crate::orc::footer(&mut File::open(output)?)?;
+    assert_eq!(footer.calendar, Some(2)); // CalendarKind.PROLEPTIC_GREGORIAN
+    Ok(())
+}

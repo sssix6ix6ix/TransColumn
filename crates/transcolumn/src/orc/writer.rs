@@ -106,6 +106,9 @@ fn schema_footer(schema: &Schema) -> Result<Vec<u8>> {
     }
     let footer = Footer {
         header_length: Some(3),
+        // Arrow Date32 counts days in the proleptic Gregorian calendar.
+        // With no flag Java ORC defaults to a hybrid calendar before 1582.
+        calendar: Some(2), // CalendarKind.PROLEPTIC_GREGORIAN
         types,
         ..Footer::default()
     };
