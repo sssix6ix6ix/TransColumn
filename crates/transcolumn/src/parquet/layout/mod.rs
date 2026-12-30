@@ -9,7 +9,11 @@ use polars_parquet_format::OffsetIndex;
 
 use super::format::{ColumnChunk, ColumnMetaData, RowGroup};
 use super::input::Input;
-use super::{Compression, pages};
+use super::{
+    Compression,
+    pages::{self, Change},
+    transform::GroupWrite,
+};
 pub(super) use page_index::finish_indexes;
 
 pub(super) fn compressed_size_bytes(group: &RowGroup) -> Result<u64> {
@@ -29,12 +33,22 @@ pub(super) fn write_group(
     out: &mut File,
     indexes: &mut tempfile::SpooledTempFile,
     group: &mut RowGroup,
-    compression: Option<Compression>,
+    write: GroupWrite,
 ) -> Result<()> {
     group.file_offset = Some(out.stream_position()?.try_into()?);
     group.total_byte_size = 0;
     for (i, column) in group.columns.iter_mut().enumerate() {
-        let index = write_chunk(input, out, column, compression, group.num_rows)
+        let change = match &write {
+            GroupWrite::Standard(target) => {
+                let meta = column
+                    .meta_data
+                    .as_ref()
+                    .context("missing column metadata")?;
+                recompression(meta, *target).map_or(Change::Copy, Change::Recompress)
+            }
+            GroupWrite::Selective(changes) => changes[i],
+        };
+        let index = write_chunk(input, out, column, change, group.num_rows)
             .with_context(|| format!("column {i}"))?;
         let size = column.meta_data.as_ref().unwrap().total_uncompressed_size;
         group.total_byte_size = group
@@ -58,7 +72,7 @@ fn write_chunk(
     input: &mut Input,
     out: &mut File,
     column: &mut ColumnChunk,
-    compression: Option<Compression>,
+    change: Change,
     rows: i64,
 ) -> Result<Option<OffsetIndex>> {
     let mut index = check_chunk(input, column, rows)?;
@@ -67,25 +81,34 @@ fn write_chunk(
     column.file_offset = 0; // Deprecated pointer to separately serialized metadata.
     if meta.total_compressed_size == 0 {
         meta.data_page_offset = dest;
-        if let Some(codec) = compression {
+        if let Change::Recompress(codec) = change {
             meta.codec = codec.id();
+        }
+        if change.selective() && index.is_none() {
+            index = Some(OffsetIndex::new(Vec::new(), None));
         }
         return Ok(index);
     }
+    let action = pages::Action::Write(BufWriter::new(out), change);
+    let pages = transfer(input, action, meta, &mut index, rows)?;
+    meta.dictionary_page_offset = meta.dictionary_page_offset.map(|_| dest);
+    if change.selective() && index.is_none() {
+        page_index::process_column_index(input, None, column, pages)?;
+    }
+    Ok(index)
+}
+
+fn transfer(
+    input: &mut Input,
+    action: pages::Action<'_>,
+    meta: &mut ColumnMetaData,
+    index: &mut Option<OffsetIndex>,
+    rows: i64,
+) -> Result<usize> {
     let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
     let legacy_v2 = input.writer().legacy_v2;
     let mut data = input.range(start, meta.total_compressed_size)?;
-    let target = recompression(meta, compression);
-    pages::transfer(
-        &mut data,
-        pages::Action::Write(BufWriter::new(out), target),
-        meta,
-        index.as_mut(),
-        legacy_v2,
-        rows,
-    )?;
-    meta.dictionary_page_offset = meta.dictionary_page_offset.map(|_| dest);
-    Ok(index)
+    pages::transfer(&mut data, action, meta, index, legacy_v2, rows)
 }
 
 pub(super) fn recompression(
@@ -106,15 +129,11 @@ pub(super) fn inspect_chunk(
     let pages = if meta.total_compressed_size == 0 {
         0
     } else {
-        let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
-        let legacy_v2 = input.writer().legacy_v2;
-        let mut data = input.range(start, meta.total_compressed_size)?;
-        pages::transfer(
-            &mut data,
+        transfer(
+            input,
             pages::Action::Inspect { verify },
             meta,
-            index.as_mut(),
-            legacy_v2,
+            &mut index,
             rows,
         )?
     };
