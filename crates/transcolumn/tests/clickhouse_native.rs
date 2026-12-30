@@ -7,7 +7,7 @@ use arrow_array::{
 };
 use arrow_buffer::Buffer;
 use arrow_schema::DataType;
-use transcolumn::clickhouse_native::read_block;
+use transcolumn::clickhouse_native::{read_block, write_block};
 
 const NATIVE: &[u8] = include_bytes!("fixtures/clickhouse/two.native");
 
@@ -68,9 +68,12 @@ fn reads_other_integer_widths_and_preserves_float_bits() -> Result<()> {
     for word in bits {
         wire.extend(word.to_le_bytes());
     }
-    let mut input = Buffer::from_vec(wire);
+    let mut input = Buffer::from_slice_ref(&wire);
     let batch = read_block(&mut input)?.unwrap();
     assert!(input.is_empty());
+    let mut encoded = Vec::new();
+    write_block(&mut encoded, &batch)?;
+    assert_eq!(encoded, wire);
     assert_eq!(
         batch.column(0).as_ref(),
         &Int8Array::from(vec![i8::MIN, i8::MAX])
@@ -193,4 +196,166 @@ fn rejects_bad_framing_type_and_mask() {
     rejected(&[0xff; 10]);
     rejected(b"\x01\xff\xff\xff\xff\xff\xff\xff\xff\x7f\x01x\x06UInt64");
     rejected(b"\x01\xff\xff\xff\xff\xff\xff\xff\xff\x7f\x01x\x06String");
+}
+
+#[test]
+fn writes_clickhouse_blocks_and_sliced_arrays() -> Result<()> {
+    let [a, b] = read_two()?;
+    let mut bytes = Vec::new();
+    write_block(&mut bytes, &a)?;
+    write_block(&mut bytes, &b)?;
+    assert_eq!(bytes, NATIVE);
+
+    let rows = [a.slice(1, 2), b.slice(1, 1)];
+    let mut bytes = Vec::new();
+    for batch in &rows {
+        write_block(&mut bytes, batch)?;
+    }
+    let mut input = Buffer::from_vec(bytes);
+    for batch in rows {
+        assert_eq!(read_block(&mut input)?, Some(batch));
+    }
+    assert!(input.is_empty());
+    Ok(())
+}
+
+#[test]
+fn refuses_unsupported_schemas_before_writing() {
+    use arrow_schema::{Field, Schema};
+    let id = Field::new("id", DataType::UInt64, false);
+    for schema in [
+        Schema::empty(),
+        Schema::new(vec![Field::new("text", DataType::Utf8, true)]),
+        Schema::new(vec![id.clone(), id.clone()]),
+        Schema::new(vec![id.clone().with_metadata([("unit", "count")])]),
+        Schema::new_with_metadata(vec![id], [("source", "test")]),
+    ] {
+        let mut bytes = Vec::new();
+        assert!(write_block(&mut bytes, &RecordBatch::new_empty(schema.into())).is_err());
+        assert!(bytes.is_empty());
+    }
+}
+
+#[cfg(feature = "ipc")]
+mod routing {
+    use super::*;
+    use std::fs;
+    use transcolumn::routing::{Format::*, Options, Route};
+
+    fn revision(value: u64) -> Options {
+        Options {
+            native_revision: Some(value),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn native_round_trips_through_both_files_and_never_replaces_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("two.native");
+        fs::write(&source, NATIVE)?;
+        for format in [Parquet, IpcFile] {
+            let middle = dir.path().join(format!("{format}"));
+            let output = middle.with_extension("native");
+            let plan = ClickHouseNative
+                .to(format)?
+                .plan(&source, Options::default())?;
+            assert_eq!(plan.route(), Route::Arrow);
+            plan.execute(&middle)?;
+            let batches = format.reader().unwrap()(&middle)?.collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(batches, read_two()?);
+            let convert = format.to(ClickHouseNative)?;
+            convert.plan(&middle, revision(0))?.execute(&output)?;
+            assert_eq!(fs::read(&output)?, NATIVE);
+            fs::write(&output, b"keep")?;
+            assert!(
+                convert
+                    .plan(&middle, Options::default())?
+                    .execute(&output)
+                    .is_err()
+            );
+            assert_eq!(fs::read(output)?, b"keep");
+        }
+        assert_eq!(fs::read(source)?, NATIVE);
+        Ok(())
+    }
+
+    #[test]
+    fn revision_is_validated_before_opening_inputs() -> Result<()> {
+        for conversion in [ClickHouseNative.to(Parquet)?, IpcFile.to(ClickHouseNative)?] {
+            let error = conversion.plan("missing", revision(54454)).err().unwrap();
+            assert!(error.to_string().contains("revision 54454"), "{error:#}");
+        }
+        let error = IpcFile
+            .to(Parquet)?
+            .plan("missing", revision(0))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Native revision"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn typed_empty_table_survives_even_without_arrow_batches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("empty.native");
+        fs::write(&source, [])?;
+        let conversion = ClickHouseNative.to(Parquet)?;
+        let error = conversion.plan(&source, Options::default()).err().unwrap();
+        assert!(error.to_string().contains("no schema"), "{error:#}");
+
+        let empty = b"\x02\x00\x01x\x10Nullable(String)\x01y\x06UInt64";
+        fs::write(&source, empty)?;
+        let middle = dir.path().join("empty.parquet");
+        let output = dir.path().join("back.native");
+        conversion
+            .plan(&source, Options::default())?
+            .execute(&middle)?;
+        assert!(Parquet.reader().unwrap()(&middle)?.next().is_none());
+        Parquet
+            .to(ClickHouseNative)?
+            .plan(middle, Options::default())?
+            .execute(&output)?;
+        assert_eq!(fs::read(output)?, empty);
+        Ok(())
+    }
+
+    #[test]
+    fn late_schema_changes_and_truncation_are_terminal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("input");
+        let output = dir.path().join("output");
+        let first = b"\x01\x01\x01x\x05UInt8\x01";
+        for (last, reason) in [
+            (b"\x01\x00\x01y\x05UInt8".as_slice(), "schema changed"),
+            (b"\x01\x00\x01x\x04Int8", "schema changed"),
+            (b"\x01\x00\x01x\x0fNullable(UInt8)", "schema changed"),
+            (b"\x01\x02\x01x\x05UInt8\xff", "truncated"),
+        ] {
+            fs::write(&source, [first.as_slice(), last].concat())?;
+            let mut reader = ClickHouseNative.reader().unwrap()(&source)?;
+            assert_eq!(reader.next().unwrap()?.num_rows(), 1);
+            assert!(reader.next().unwrap().is_err());
+            assert!(reader.next().is_none());
+            for target in [Parquet, IpcFile, ClickHouseNative] {
+                let plan = ClickHouseNative
+                    .to(target)?
+                    .plan(&source, Options::default())?;
+                let error = plan
+                    .execute(&output)
+                    .expect_err("invalid second Native block");
+                let message = format!("{error:#}");
+                assert!(message.contains(reason), "{target}: {message}");
+                let files = fs::read_dir(dir.path())?
+                    .map(|entry| entry.map(|item| item.path()))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                assert_eq!(
+                    files,
+                    std::slice::from_ref(&source),
+                    "{target} left a partial output"
+                );
+            }
+        }
+        Ok(())
+    }
 }

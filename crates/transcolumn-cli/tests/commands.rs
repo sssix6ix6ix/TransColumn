@@ -94,3 +94,83 @@ fn rejects_invalid_options() {
         assert_eq!(result.status.code(), Some(2));
     }
 }
+
+#[test]
+fn converts_native_both_ways_and_rejects_incompatible_flags() -> std::io::Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = include_bytes!("../../transcolumn/tests/fixtures/clickhouse/two.native");
+    fs::write(root.join("source"), source)?;
+    for format in ["parquet", "ipc"] {
+        let target = format!("from-{format}.native");
+        assert!(run(
+            root,
+            &[
+                "convert",
+                "source",
+                format,
+                "--from",
+                "clickhouse-native",
+                "--to",
+                format
+            ]
+        ));
+        assert!(run(
+            root,
+            &[
+                "convert",
+                format,
+                &target,
+                "--from",
+                format,
+                "--to",
+                "clickhouse-native",
+                "--native-revision",
+                "0"
+            ]
+        ));
+        assert_eq!(fs::read(root.join(target))?, source);
+    }
+    for flags in [
+        &[][..],
+        &["--from", "clickhouse-native"],
+        &["--to", "clickhouse-native"],
+        &["--from", "ipc", "--to", "parquet"],
+        &["--compression", "zstd", "--native-revision", "0"],
+        &[
+            "--compression",
+            "zstd",
+            "--from",
+            "clickhouse-native",
+            "--to",
+            "parquet",
+        ],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_transcolumn"))
+            .current_dir(root)
+            .args(["convert", "source", "out"])
+            .args(flags)
+            .output()?;
+        assert_eq!(result.status.code(), Some(2), "{flags:?}");
+        assert!(!root.join("out").exists());
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_transcolumn"))
+        .current_dir(root)
+        .args([
+            "convert",
+            "source",
+            "out",
+            "--from",
+            "clickhouse-native",
+            "--to",
+            "ipc",
+            "--native-revision",
+            "1",
+        ])
+        .output()?;
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("revision 1"));
+    assert!(!root.join("out").exists());
+    Ok(())
+}

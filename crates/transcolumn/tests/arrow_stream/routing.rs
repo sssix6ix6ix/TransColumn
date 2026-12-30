@@ -20,6 +20,16 @@ use transcolumn::{
     routing::{Adapter, Format, Options, Route, Writer},
 };
 
+fn snappy_options() -> Options {
+    Options {
+        compression: Some(Compression::Snappy),
+        #[cfg(feature = "pg-copy-arrow")]
+        copy: None,
+        #[cfg(feature = "clickhouse-native")]
+        native_revision: None,
+    }
+}
+
 #[test]
 fn directions_and_parameters_follow_the_build() -> Result<()> {
     use Format::*;
@@ -36,11 +46,17 @@ fn directions_and_parameters_follow_the_build() -> Result<()> {
     );
     let conversion = Parquet.to(IpcFile)?;
     assert!(!conversion.accepts_compression());
-    let options = Options {
-        compression: Some(Compression::Snappy),
-        ..Default::default()
-    };
-    let error = conversion.plan("missing", options).err().unwrap();
+    for format in [Parquet, IpcFile, ClickHouseNative] {
+        assert_eq!(
+            format.to(ClickHouseNative).is_ok(),
+            cfg!(feature = "clickhouse-native")
+        );
+        assert_eq!(
+            ClickHouseNative.to(format).is_ok(),
+            cfg!(feature = "clickhouse-native")
+        );
+    }
+    let error = conversion.plan("missing", snappy_options()).err().unwrap();
     assert!(error.to_string().contains("compression"), "{error:#}");
     Ok(())
 }
@@ -137,13 +153,7 @@ fn schema_selects_reuse_or_arrow_then_encoded_pages_take_priority() -> Result<()
         );
     }
 
-    let plan = Parquet.to(Parquet)?.plan(
-        &source,
-        Options {
-            compression: Some(Compression::Snappy),
-            ..Default::default()
-        },
-    )?;
+    let plan = Parquet.to(Parquet)?.plan(&source, snappy_options())?;
     assert_eq!(plan.route(), Route::ParquetPages);
     plan.execute(&compressed)?;
     let parquet = SerializedFileReader::new(File::open(&compressed)?)?;

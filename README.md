@@ -597,6 +597,28 @@ cmp "$fixtures/two.native" "$out/two.native"
 cmp "$fixtures/reference.arrow" "$out/reference.arrow"
 ```
 
+#### ClickHouse Native ↔ Parquet и Arrow IPC
+
+Команда `convert` принимает явную пару `--from` и `--to` для преобразований между Native и Parquet или файлом IPC. Поддерживается только ревизия Native 0, она же используется по умолчанию. Файл не содержит номера ревизии. Другую явно заданную ревизию команда отклоняет.
+
+```sh
+transcolumn convert input.native out.parquet --from clickhouse-native --to parquet
+transcolumn convert input.native out.arrow --from clickhouse-native --to ipc
+transcolumn convert out.parquet from-parquet.native --from parquet --to clickhouse-native
+transcolumn convert out.arrow from-ipc.native --from ipc --to clickhouse-native --native-revision 0
+```
+
+В библиотеке с возможностями `clickhouse-native` и `ipc` используйте `routing::Format::ClickHouseNative` с `Format::Parquet` или `Format::IpcFile`. Функция `clickhouse_native::write_block` принимает один пакет тех же типов, которые возвращает `read_block`. Писатель отклоняет метаданные схемы и полей, повторяющиеся имена и схемы без колонок. Поле `String` передаётся как `Binary`, поэтому произвольные байты, пустая строка и NULL различаются. Подпись типа `Nullable` определяется схемой, даже если в пакете все значения заполнены. Границы блоков после преобразования могут измениться.
+
+При чтении первый блок задаёт схему. Последующие блоки должны сохранять имена, порядок, типы и допустимость NULL. Пустой файл Native без схемы отклоняется. Для пустой таблицы с известной схемой писатель создаёт блок без строк. При обрыве последнего блока или смене схемы выходной файл не публикуется.
+
+[Проверка обратного чтения](scripts/clickhouse-native-check.py) использует PyArrow и `clickhouse local`. Она сверяет оба направления с эталонным `ArrowStream`, включая максимальный UInt64, и отдельно меняет границы групп Parquet.
+
+```sh
+cargo build --locked --release --bin transcolumn
+python scripts/clickhouse-native-check.py
+```
+
 ### Эксперимент · HDF5 → Zarr v3
 
 [Скрипт](scripts/hdf5_zarr.py) создаёт во временном каталоге эталонную матрицу Int32 размером 53 × 37. Элемент `[i, j]` равен `100 × i − 3 × (j mod 9) − 2145`. Оба формата хранят элементы по строкам, младшим байтом вперёд. Начало чанка HDF5 `(32 × r, 24 × c)` соответствует ключу Zarr `c/<r>/<c>` в сетке 2 × 2. В правом нижнем чанке занята область 21 × 13, остальные позиции заполнены значением −9999.
