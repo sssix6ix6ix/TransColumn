@@ -2,10 +2,9 @@
 use std::{fs::File, io::Seek, num::NonZeroUsize, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchReader, cast::AsArray};
 use arrow_ipc::{
     convert::try_schema_from_flatbuffer_bytes,
-    reader::FileReader,
     writer::{DictionaryTracker, FileWriter, IpcDataGenerator},
 };
 use arrow_schema::{DataType, Field, Schema};
@@ -33,7 +32,7 @@ use vortex::{
 
 use crate::{
     arrow_stream::Target,
-    ipc::{check_ipc_index, staged},
+    ipc::{open_ipc, staged},
 };
 
 // A Vortex dtype describes the values, not code widths, offsets or encodings.
@@ -43,15 +42,13 @@ const IPC_SCHEMA: &str = "transcolumn.arrow.schema";
 /// Write a flat Arrow IPC file to Vortex. Each nonempty batch is a separate
 /// chunk, preserving dictionary order, code types, run boundaries and NULLs.
 pub fn ipc_to_vortex(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
-    let mut file = File::open(input)?;
-    check_ipc_index(&mut file)?;
-    let mut reader = FileReader::try_new_buffered(file, None)?;
-    ensure!(
-        reader.custom_metadata().is_empty(),
-        "cannot preserve IPC footer metadata"
-    );
+    let reader = open_ipc(input.as_ref())?;
+    Target::Vortex.check_schema(&reader.schema())?;
+    write_vortex(reader, output.as_ref())
+}
+
+pub(crate) fn write_vortex(reader: impl RecordBatchReader, output: &Path) -> Result<()> {
     let schema = reader.schema();
-    Target::Vortex.check_schema(&schema)?;
     let runtime = SingleThreadRuntime::default();
     let session = VortexSession::default().with_handle(runtime.handle());
     let dtype = session.arrow().from_arrow_schema(&schema)?;
@@ -65,14 +62,11 @@ pub fn ipc_to_vortex(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resul
         .write_options()
         .with_strategy(Arc::new(StructStrategy::new(column.clone(), column)))
         .with_metadata_segment(IPC_SCHEMA, message.ipc_message);
-    staged(output.as_ref(), |out| {
+    staged(output, |out| {
         let mut writer = options.blocking(&runtime).writer(out, dtype);
         let mut rows = 0u64;
-        for i in 0..reader.num_batches() {
-            let batch = reader
-                .next()
-                .context("missing IPC batch")?
-                .with_context(|| format!("reading IPC batch {i}"))?;
+        for (i, batch) in reader.enumerate() {
+            let batch = batch.with_context(|| format!("reading IPC batch {i}"))?;
             if batch.num_rows() == 0 {
                 continue;
             }

@@ -1,0 +1,124 @@
+use std::{fs::File, path::Path};
+
+use anyhow::Result;
+use arrow_array::RecordBatchReader;
+use arrow_ipc::writer::FileWriter;
+use arrow_schema::{DataType, Schema};
+
+use super::{Format, Plan, Route};
+use crate::{arrow_stream::Target, ipc};
+
+/// Open a file and expose its schema without reading the entire table.
+pub type Reader = fn(&Path) -> Result<Box<dyn RecordBatchReader>>;
+
+/// Endpoints for one extra file format. A reader connects to every compatible
+/// writer, and a writer to every compatible reader, with no pair registration.
+#[derive(Clone, Copy, Debug)]
+pub struct Adapter {
+    pub name: &'static str,
+    pub reader: Option<Reader>,
+    pub writer: Option<Writer>,
+}
+
+/// An independent destination. An adapter must check that its schema mapping
+/// is lossless, consume the entire stream and propagate errors. The callback
+/// must finish writing the borrowed staged file before returning success.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Writer {
+    Parquet,
+    IpcFile,
+    Adapter {
+        check_schema: fn(&Schema) -> Result<()>,
+        write: fn(Box<dyn RecordBatchReader>, &mut File) -> Result<()>,
+    },
+}
+
+impl Format {
+    /// Independent batch reader. Pair-specific operations are listed by
+    /// [`Format::to`] even if there is no general reader or writer.
+    pub fn reader(self) -> Option<Reader> {
+        match self {
+            Self::IpcFile => Some(|path| Ok(Box::new(ipc::open_ipc(path)?))),
+            Self::Parquet => Some(|path| Ok(Box::new(ipc::open_parquet(path)?))),
+            Self::Adapter(adapter) => adapter.reader,
+            _ => None,
+        }
+    }
+
+    pub fn writer(self) -> Option<Writer> {
+        match self {
+            Self::IpcFile => Some(Writer::IpcFile),
+            Self::Parquet => Some(Writer::Parquet),
+            Self::Adapter(adapter) => adapter.writer,
+            _ => None,
+        }
+    }
+}
+
+impl Writer {
+    pub(super) fn plan(self, reader: Box<dyn RecordBatchReader>, checked: bool) -> Result<Plan> {
+        let schema = reader.schema();
+        Ok(match self {
+            Self::Parquet => {
+                Target::Parquet.check_schema(&schema)?;
+                let reuse = schema
+                    .fields()
+                    .iter()
+                    .any(|f| f.data_type() == &DataType::Utf8);
+                let route = if reuse {
+                    Route::Utf8Buffers
+                } else {
+                    Route::Arrow
+                };
+                Plan::new(route, move |out| {
+                    ipc::write_parquet(reader, schema, out, "Arrow")
+                })
+            }
+            Self::IpcFile => {
+                Target::IpcFile.check_schema(&schema)?;
+                Plan::new(Route::Arrow, move |out| {
+                    if checked {
+                        return ipc::write_checked_ipc(reader, out);
+                    }
+                    Target::IpcFile.write_file(reader, out, |file, schema| {
+                        Ok(FileWriter::try_new_buffered(file, &schema)?)
+                    })
+                })
+            }
+            Self::Adapter {
+                check_schema,
+                write,
+            } => {
+                check_schema(&schema)?;
+                Plan::new(Route::Arrow, move |out| {
+                    ipc::staged(out, |file| {
+                        write(reader, file)?;
+                        Ok(file.sync_all()?)
+                    })
+                })
+            }
+        })
+    }
+}
+
+#[cfg(feature = "vortex")]
+pub(super) fn ipc_to_vortex(input: &Path) -> Result<Plan> {
+    let reader = ipc::open_ipc(input)?;
+    let schema = reader.schema();
+    Target::Vortex.check_schema(&schema)?;
+    let encoded = schema.fields().iter().any(|field| {
+        matches!(
+            field.data_type(),
+            DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+        )
+    });
+    let route = if encoded {
+        Route::VortexEncodings
+    } else {
+        Route::Arrow
+    };
+    Ok(Plan::new(route, move |output| {
+        crate::ipc_vortex::write_vortex(reader, output)
+    }))
+}

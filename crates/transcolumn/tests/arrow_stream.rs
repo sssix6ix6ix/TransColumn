@@ -249,3 +249,6 @@ fn existing_file_and_directory_are_rejected_before_reading() -> Result<()> {
 
 #[path = "arrow_stream/schema.rs"]
 mod schema;
+
+#[path = "arrow_stream/routing.rs"]
+mod routing;

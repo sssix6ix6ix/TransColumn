@@ -1,0 +1,327 @@
+//! Choose a file conversion for this build. A plan executes once. Neither
+//! failure to open a reader nor an error in a specialized operation triggers
+//! another conversion attempt.
+//!
+//! ```no_run
+//! use transcolumn::{Compression, routing::{Format, Options}};
+//!
+//! let conversion = Format::Parquet.to(Format::Parquet)?;
+//! let plan = conversion.plan("source.parquet", Options {
+//!     compression: Some(Compression::Zstd),
+//!     ..Default::default()
+//! })?;
+//! println!("{}", plan.route().reason());
+//! plan.execute("output.parquet")?;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+
+use std::{fmt, path::Path};
+
+use anyhow::{Result, bail, ensure};
+
+use crate::Compression;
+
+#[cfg(feature = "ipc")]
+mod batches;
+#[cfg(feature = "ipc")]
+pub use batches::{Adapter, Reader, Writer};
+
+/// File formats remain addressable even when disabled. Use [`Format::to`]
+/// for a build-specific answer without opening any files.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Format {
+    Parquet,
+    IpcFile,
+    Orc,
+    Vortex,
+    PostgresCopy,
+    /// A user-supplied format with independent Arrow endpoints.
+    #[cfg(feature = "ipc")]
+    Adapter(Adapter),
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(feature = "ipc")]
+        if let Self::Adapter(adapter) = self {
+            return f.write_str(adapter.name);
+        }
+        write!(f, "{self:?}")
+    }
+}
+
+impl Format {
+    /// Built-in formats, including those without a route in this build.
+    pub const ALL: &[Self] = &[
+        Self::Parquet,
+        Self::IpcFile,
+        Self::Orc,
+        Self::Vortex,
+        Self::PostgresCopy,
+    ];
+
+    /// Resolve the pair before any I/O. A specialized conversion takes
+    /// precedence over composing independent Arrow endpoints.
+    pub fn to(self, target: Self) -> Result<Conversion> {
+        use Format::*;
+        let (operation, preferred) = match (self, target) {
+            (Parquet, Parquet) => (Operation::Pages, Route::ParquetPages),
+            #[cfg(feature = "orc")]
+            (Orc, Parquet) => (Operation::OrcStrings, Route::OrcStrings),
+            #[cfg(feature = "vortex")]
+            (Parquet, Vortex) => (Operation::VortexColumns, Route::VortexColumns),
+            #[cfg(feature = "vortex")]
+            (Vortex, Parquet) => (Operation::ReadVortex, Route::Arrow),
+            #[cfg(all(feature = "ipc", feature = "vortex"))]
+            (IpcFile, Vortex) => (Operation::IpcToVortex, Route::VortexEncodings),
+            #[cfg(all(feature = "ipc", feature = "vortex"))]
+            (Vortex, IpcFile) => (Operation::VortexToIpc, Route::VortexEncodings),
+            #[cfg(feature = "pg-copy-parquet")]
+            (PostgresCopy, Parquet) => (Operation::Copy, Route::Arrow),
+            #[cfg(feature = "ipc")]
+            _ if let (Some(open), Some(writer)) = (self.reader(), target.writer()) => {
+                let preferred = if matches!(writer, Writer::Parquet) {
+                    Route::Utf8Buffers
+                } else {
+                    Route::Arrow
+                };
+                (
+                    Operation::Batches {
+                        open,
+                        writer,
+                        checked: matches!(self, Parquet),
+                    },
+                    preferred,
+                )
+            }
+            _ => bail!("unsupported conversion in this build: {self} -> {target}"),
+        };
+        Ok(Conversion {
+            operation,
+            preferred,
+        })
+    }
+}
+
+/// Parameters available for the selected pair. Supplying an inapplicable
+/// parameter is an error. By default, Parquet → Parquet retains each
+/// source codec. New Parquet pages use uncompressed output.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub compression: Option<Compression>,
+    /// External schema in wire order and maximum rows per batch.
+    #[cfg(feature = "pg-copy-parquet")]
+    pub copy: Option<(arrow_schema::SchemaRef, usize)>,
+}
+
+/// The physical operation selected for a file. Per-column decisions are
+/// made by the existing converter as it sees each group or batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Route {
+    ParquetPages,
+    OrcStrings,
+    VortexColumns,
+    VortexEncodings,
+    Utf8Buffers,
+    Arrow,
+}
+
+impl Route {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::ParquetPages => {
+                "copy compatible Parquet chunks and recompress other encoded pages"
+            }
+            Self::OrcStrings => {
+                "reuse ORC Direct string data and preserve stripe-local dictionaries"
+            }
+            Self::VortexColumns => {
+                "plan dictionary transfer or Arrow separately per Parquet column and group"
+            }
+            Self::VortexEncodings => {
+                "retain compatible dictionary codes and run ends between IPC and Vortex"
+            }
+            Self::Utf8Buffers => {
+                "reuse contiguous Utf8 buffers per column, encode other values through Arrow"
+            }
+            Self::Arrow => {
+                "the reader and writer exchange RecordBatch values without a direct transfer"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Operation {
+    Pages,
+    #[cfg(feature = "orc")]
+    OrcStrings,
+    #[cfg(feature = "vortex")]
+    VortexColumns,
+    #[cfg(feature = "vortex")]
+    ReadVortex,
+    #[cfg(all(feature = "ipc", feature = "vortex"))]
+    IpcToVortex,
+    #[cfg(all(feature = "ipc", feature = "vortex"))]
+    VortexToIpc,
+    #[cfg(feature = "pg-copy-parquet")]
+    Copy,
+    #[cfg(feature = "ipc")]
+    Batches {
+        open: Reader,
+        writer: Writer,
+        checked: bool,
+    },
+}
+
+/// A supported direction in the current build, before inspecting its input.
+#[derive(Clone, Copy, Debug)]
+pub struct Conversion {
+    operation: Operation,
+    preferred: Route,
+}
+
+impl Conversion {
+    /// Best available route before inspecting the schema. A batch writer
+    /// can select plain Arrow when no field qualifies for buffer reuse.
+    pub fn preferred_route(self) -> Route {
+        self.preferred
+    }
+
+    pub fn accepts_compression(self) -> bool {
+        #[cfg(feature = "vortex")]
+        if matches!(self.operation, Operation::ReadVortex) {
+            return true;
+        }
+        matches!(self.operation, Operation::Pages)
+    }
+
+    pub fn requires_copy_schema(self) -> bool {
+        #[cfg(feature = "pg-copy-parquet")]
+        {
+            matches!(self.operation, Operation::Copy)
+        }
+        #[cfg(not(feature = "pg-copy-parquet"))]
+        {
+            false
+        }
+    }
+
+    /// Check the parameters and, for composed readers and writers, open the
+    /// reader and check its actual schema before staging or reading batches.
+    /// Specialized operations with their own input validation run that
+    /// validation once, in [`Plan::execute`].
+    pub fn plan(self, input: impl AsRef<Path>, options: Options) -> Result<Plan> {
+        ensure!(
+            self.accepts_compression() || options.compression.is_none(),
+            "compression is not supported for this conversion"
+        );
+        #[cfg(feature = "pg-copy-parquet")]
+        ensure!(
+            self.requires_copy_schema() || options.copy.is_none(),
+            "COPY parameters require a PostgreSQL binary COPY input"
+        );
+        let input = input.as_ref().to_owned();
+        let route = self.preferred;
+        Ok(match self.operation {
+            Operation::Pages => Plan::new(route, move |out| {
+                // The input format is explicit. Do not auto-detect Vortex.
+                match options.compression {
+                    Some(codec) => crate::parquet::convert(input, out, codec),
+                    None => crate::parquet::merge(&[input], out),
+                }
+            }),
+            #[cfg(feature = "orc")]
+            Operation::OrcStrings => Plan::new(route, move |out| {
+                crate::orc_to_parquet(input, out).map(|_| ())
+            }),
+            #[cfg(feature = "vortex")]
+            Operation::VortexColumns => {
+                use crate::parquet_to_vortex::{Mode, convert};
+                Plan {
+                    route,
+                    run: Box::new(move |out| Ok(convert(input, out, Mode::Auto)?.decisions)),
+                }
+            }
+            #[cfg(feature = "vortex")]
+            Operation::ReadVortex => Plan::new(route, move |out| {
+                crate::vortex_input::convert(
+                    &input,
+                    out,
+                    options.compression.unwrap_or(Compression::Uncompressed),
+                )
+            }),
+            #[cfg(all(feature = "ipc", feature = "vortex"))]
+            Operation::IpcToVortex => batches::ipc_to_vortex(&input)?,
+            #[cfg(all(feature = "ipc", feature = "vortex"))]
+            Operation::VortexToIpc => Plan::new(route, move |out| crate::vortex_to_ipc(input, out)),
+            #[cfg(feature = "pg-copy-parquet")]
+            Operation::Copy => {
+                use anyhow::Context;
+                let (schema, rows) = options
+                    .copy
+                    .context("COPY requires a schema and batch size")?;
+                ensure!(rows > 0, "COPY batch size must be positive");
+                Plan::new(route, move |out| {
+                    crate::pg_copy::copy_to_parquet(std::fs::File::open(input)?, out, schema, rows)
+                })
+            }
+            #[cfg(feature = "ipc")]
+            Operation::Batches {
+                open,
+                writer,
+                checked,
+            } => writer.plan(open(&input)?, checked)?,
+        })
+    }
+}
+
+type Execute = Box<dyn FnOnce(&Path) -> Result<Vec<String>>>;
+
+/// A single-use conversion. Batch readers are retained so execution cannot
+/// accidentally reopen the input with a different schema.
+pub struct Plan {
+    route: Route,
+    run: Execute,
+}
+
+impl Plan {
+    fn new(route: Route, write: impl FnOnce(&Path) -> Result<()> + 'static) -> Self {
+        Self {
+            route,
+            run: Box::new(move |out| {
+                write(out)?;
+                Ok(Vec::new())
+            }),
+        }
+    }
+
+    pub fn route(&self) -> Route {
+        self.route
+    }
+
+    /// Write without replacing an existing destination. Returns the original
+    /// per-group, per-column decisions for Parquet → Vortex, empty otherwise.
+    pub fn execute(self, output: impl AsRef<Path>) -> Result<Vec<String>> {
+        let output = output.as_ref();
+        ensure!(
+            !output.try_exists()?,
+            "destination already exists: {}",
+            output.display()
+        );
+        (self.run)(output)
+    }
+}
+
+#[cfg(all(test, not(feature = "ipc")))]
+#[test]
+fn no_ipc_endpoints_without_ipc() {
+    use Format::*;
+    assert!(Parquet.to(Parquet).is_ok());
+    for &format in Format::ALL {
+        assert!(format.to(IpcFile).is_err());
+        assert!(IpcFile.to(format).is_err());
+    }
+}
