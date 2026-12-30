@@ -29,7 +29,7 @@ use super::{
 
 const N: usize = 4103;
 
-fn hash(i: usize) -> i64 {
+pub(super) fn hash(i: usize) -> i64 {
     // SplitMix64 with a nonzero initial state.
     let mut n = (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
     n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -226,7 +226,7 @@ fn per_group_choices_preserve_pages_indexes_filters_and_annotations() -> Result<
     Ok(())
 }
 
-fn write_groups(
+pub(super) fn write_groups(
     input: &Path,
     props: WriterProperties,
     groups: impl IntoIterator<Item = Vec<i64>>,

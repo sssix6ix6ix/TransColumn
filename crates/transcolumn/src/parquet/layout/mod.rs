@@ -51,6 +51,7 @@ pub(super) fn write_group(
                     .context("missing column metadata")?;
                 recompression(meta, *target).map_or(Change::Copy, Change::Recompress)
             }
+            GroupWrite::Packed { .. } => Change::Copy,
             GroupWrite::Selective(changes) => changes[i],
         };
         let mut index = write_chunk(input, out, column, change, group.num_rows, pages.as_mut())
