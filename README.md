@@ -272,6 +272,35 @@ cargo test --locked -p transcolumn --no-default-features --features ipc --test a
   -- --ignored --exact json_lines::independent_python_readers
 ```
 
+#### Apache Avro OCF ↔ Parquet и Arrow IPC
+
+Возможность `ipc` включает [адаптер `transcolumn::avro::FORMAT`](crates/transcolumn/src/avro.rs) для `routing::Format::to`. Читатель берёт схему из заголовка Object Container File. Внешняя схема и доступ к Schema Registry не нужны. Поддержан только кодек `null` (без сжатия), в том числе при отсутствии ключа `avro.codec`.
+
+```sh
+./target/release/transcolumn convert rows.avro rows.parquet --from avro --to parquet
+./target/release/transcolumn convert rows.parquet copy.avro --from parquet --to avro
+./target/release/transcolumn convert rows.avro rows.arrow --from avro --to ipc
+./target/release/transcolumn convert rows.arrow export.avro --from ipc --to avro
+```
+
+Нужна плоская запись `record` с одним или несколькими полями. Имена полей уникальны и соответствуют `[A-Za-z_][A-Za-z0-9_]*`. Типы `int`, `long`, `float`, `double`, `boolean`, `string` и `bytes` соответствуют `Int32`, `Int64`, `Float32`, `Float64`, `Boolean`, `Utf8` и `Binary`. Любой из этих типов `T` допускает NULL в виде `["null", T]` или `[T, "null"]`. Пустые строки и байтовые последовательности отличаются от NULL. Прочие объединения, вложенные типы и логические типы, включая date, timestamp и decimal, отклоняются при проверке схемы.
+
+Для обычной схемы Arrow писатель создаёт запись `Row` с `null` в первой позиции. Если исходная схема Avro отличается, читатель сохраняет её JSON в метаданных схемы Arrow под ключом `avro.schema`. При обратном преобразовании писатель сверяет поля, их порядок, типы и допустимость NULL с этой схемой и восстанавливает исходное имя записи и порядок ветвей. Другие метаданные схемы Arrow, метаданные полей и дополнительные ключи заголовка OCF отклоняются.
+
+Схема Avro ограничена 1 МиБ, блок OCF и отдельная запись — 16 МиБ. Читатель собирает до 8192 строк за пакет, границы блоков и пакетов могут не совпадать. Писатель группирует записи в блоки до 64 КиБ или 8192 строк, более крупную запись помещает в отдельный блок. Заголовок без блоков задаёт пустую таблицу. Читатель проверяет размер блока, число записей и 16-байтовый маркер синхронизации. Кодек `null` не содержит контрольной суммы, поэтому изменение байта, которое даёт другое допустимое значение, обнаружить нельзя. При ошибке выходной файл не публикуется, занятый путь не заменяется.
+
+[Тесты](crates/transcolumn/tests/avro.rs) дополняет [сверка через fastavro и PyArrow](scripts/avro-check.py). Параметр `--memory` включает замер пикового RSS отдельных процессов CLI в Linux. В сборке dev с fastavro 1.15.0 и PyArrow 27, при тех же пакетах до 8192 строк и интервале синхронизации входного Avro 16 КиБ, получены следующие значения в КиБ.
+
+| Строк | Avro → IPC | IPC → Avro | Avro → Parquet | Parquet → Avro |
+|---:|---:|---:|---:|---:|
+| 32 768 | 27 788 | 26 108 | 36 276 | 36 012 |
+| 262 144 | 27 604 | 26 112 | 36 704 | 35 900 |
+
+```sh
+cargo build --locked --workspace --all-features --bin transcolumn
+python3 scripts/avro-check.py --binary target/debug/transcolumn --memory
+```
+
 ### Arrow IPC ↔ Parquet
 
 ```sh

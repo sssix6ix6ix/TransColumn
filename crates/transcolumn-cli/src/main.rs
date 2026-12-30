@@ -7,7 +7,7 @@ use transcolumn::{
 };
 
 #[derive(Parser)]
-#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, ClickHouse Native, PostgreSQL COPY, ORC and Vortex data")]
+#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, Avro OCF, ClickHouse Native, PostgreSQL COPY, ORC and Vortex data")]
 struct Cli {
     /// Report operation time in seconds, excluding startup and argument parsing.
     #[arg(long, global = true)]
@@ -18,7 +18,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write Parquet with --compression or convert ClickHouse Native with --from and --to.
+    /// Write Parquet with --compression or convert Avro OCF or ClickHouse Native with --from and --to.
     Convert {
         input: PathBuf,
         output: PathBuf,
@@ -31,7 +31,7 @@ enum Command {
             conflicts_with_all = ["from", "to", "native_revision"]
         )]
         compression: Option<Codec>,
-        /// Explicit input format. One side must be clickhouse-native.
+        /// Explicit input format. One side must be avro or clickhouse-native.
         #[arg(long, value_enum, requires = "to")]
         from: Option<FileFormat>,
         /// Explicit output format.
@@ -85,6 +85,7 @@ enum Command {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum FileFormat {
+    Avro,
     #[value(name = "clickhouse-native")]
     ClickHouseNative,
     Parquet,
@@ -94,6 +95,7 @@ enum FileFormat {
 impl From<FileFormat> for Format {
     fn from(format: FileFormat) -> Self {
         match format {
+            FileFormat::Avro => transcolumn::avro::FORMAT,
             FileFormat::ClickHouseNative => Self::ClickHouseNative,
             FileFormat::Parquet => Self::Parquet,
             FileFormat::Ipc => Self::IpcFile,
@@ -242,13 +244,13 @@ fn main() -> ExitCode {
             native_revision,
             ..
         } => {
-            if !matches!(from, FileFormat::ClickHouseNative)
-                && !matches!(to, FileFormat::ClickHouseNative)
+            if !matches!(from, FileFormat::ClickHouseNative | FileFormat::Avro)
+                && !matches!(to, FileFormat::ClickHouseNative | FileFormat::Avro)
             {
                 Cli::command()
                     .error(
                         clap::error::ErrorKind::InvalidValue,
-                        "--from or --to must be clickhouse-native",
+                        "--from or --to must be avro or clickhouse-native",
                     )
                     .exit();
             }
