@@ -7,6 +7,7 @@ use tempfile::NamedTempFile;
 
 use super::format::{FileMetaData, RowGroup, ThriftValue};
 use super::input::Input;
+use super::writer::Writer;
 use super::{layout, metadata, optimization::IntegerSelection, transform::GroupWrite};
 
 pub(super) struct Part {
@@ -47,8 +48,72 @@ impl Part {
     pub(super) fn should_split(&self, group: &RowGroup, target_bytes: Option<u64>) -> Result<bool> {
         // Validate the input size even when writing a single output file.
         let group_bytes = layout::compressed_size_bytes(group)?;
-        Ok(!self.footer.row_groups.is_empty()
-            && target_bytes.is_some_and(|limit| self.bytes.saturating_add(group_bytes) > limit))
+        let total = self
+            .bytes
+            .checked_add(group_bytes)
+            .context("part size overflow")?;
+        Ok(!self.footer.row_groups.is_empty() && target_bytes.is_some_and(|limit| total > limit))
+    }
+
+    pub(super) fn allows_dictionary(&self, input: &Input) -> bool {
+        // The first group determines created_by, even after empty inputs.
+        if self.footer.row_groups.is_empty() {
+            !input.writer().short_dictionary
+        } else {
+            !Writer::parse(self.footer.created_by.as_deref()).short_dictionary
+        }
+    }
+
+    // Encode the next group only once. If it starts a new part, keep the
+    // temporary file directly. Otherwise copy its encoded pages into this
+    // part and relocate indexes and filters through the normal copy path.
+    pub(super) fn pack(
+        &mut self,
+        parent: &Path,
+        input: &mut Input,
+        group: RowGroup,
+        row_group: usize,
+        selection: &mut IntegerSelection,
+        limit: u64,
+    ) -> Result<Option<Self>> {
+        if self.footer.row_groups.is_empty() {
+            let write =
+                selection.prepare(input, &group, row_group, self.allows_dictionary(input))?;
+            self.append(input, group, write)?;
+            return Ok(None);
+        }
+        let mut next = Self::new(parent, input)?;
+        let write = selection.prepare(input, &group, row_group, next.allows_dictionary(input))?;
+        next.append(input, group, write)?;
+        let group = &next.footer.row_groups[0];
+        let incompatible = self.footer.created_by != next.footer.created_by
+            && (!input.writer().compatible_with(&self.footer, group)
+                || (!self.allows_dictionary(input)
+                    && group.columns.iter().any(|c| {
+                        c.meta_data
+                            .as_ref()
+                            .is_some_and(|m| m.dictionary_page_offset.is_some())
+                    })));
+        if incompatible || self.should_split(group, Some(limit))? {
+            return Ok(Some(std::mem::replace(self, next)));
+        }
+
+        let mut group = next.footer.row_groups.pop().unwrap();
+        layout::finish_indexes(
+            &mut next.indexes,
+            next.file.as_file_mut(),
+            std::slice::from_mut(&mut group),
+            true,
+        )?;
+        let mut staged = Input::staged(next.file.into_file(), next.footer)?;
+        self.append(
+            &mut staged,
+            group,
+            GroupWrite::Packed {
+                keep_indexes: next.keep_indexes,
+            },
+        )?;
+        Ok(None)
     }
 
     pub(super) fn append(
@@ -70,11 +135,14 @@ impl Part {
         }
         // A selective rewrite derives missing offsets for mixed inputs. If no
         // input had any page index, avoid charging for entirely new indexes.
-        self.keep_indexes |= !matches!(write, GroupWrite::Integers(..))
-            || group
+        self.keep_indexes |= match write {
+            GroupWrite::Packed { keep_indexes } => keep_indexes,
+            GroupWrite::Integers(..) => group
                 .columns
                 .iter()
-                .any(|c| c.offset_index_offset.is_some() || c.column_index_offset.is_some());
+                .any(|c| c.offset_index_offset.is_some() || c.column_index_offset.is_some()),
+            _ => true,
+        };
         layout::write_group(
             input,
             self.file.as_file_mut(),
@@ -82,7 +150,12 @@ impl Part {
             &mut group,
             write,
         )?;
-        self.bytes += group.total_compressed_size.context("missing group size")? as u64;
+        let group_bytes =
+            u64::try_from(group.total_compressed_size.context("missing group size")?)?;
+        self.bytes = self
+            .bytes
+            .checked_add(group_bytes)
+            .context("part size overflow")?;
         self.footer.num_rows = self
             .footer
             .num_rows

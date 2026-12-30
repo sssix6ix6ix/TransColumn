@@ -9,9 +9,9 @@ mod transform;
 mod writer;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use transform::{Operation, transform};
 
 pub use input::read_parquet_footer_for_arrow;
@@ -35,6 +35,10 @@ pub fn merge(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Result<()
 /// chunk bytes, excluding indexes and footers. A large group stays intact.
 pub fn compact(input: impl AsRef<Path>, output: impl AsRef<Path>, target: u64) -> Result<()> {
     ensure!(target > 0, "target file size must be positive");
+    compact_files(&compact_inputs(input.as_ref())?, output.as_ref(), target)
+}
+
+fn compact_inputs(input: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(input)? {
         let entry = entry?;
@@ -48,24 +52,12 @@ pub fn compact(input: impl AsRef<Path>, output: impl AsRef<Path>, target: u64) -
         }
     }
     files.sort();
-    compact_files(&files, output.as_ref(), target)
+    Ok(files)
 }
 
 fn compact_files(files: &[impl AsRef<Path>], output: &Path, target: u64) -> Result<()> {
-    let parent = output.parent().context("missing output directory name")?;
-    let stage = tempfile::tempdir_in(parent)?;
-    let parts = stage.path().join("parts");
-    fs::create_dir(&parts)?;
-    transform(
-        files,
-        &parts,
-        Operation::Compact {
-            target_bytes: target,
-        },
-    )?;
-    renamore::rename_exclusive(&parts, output)
-        .with_context(|| format!("publishing {}", output.display()))?;
-    Ok(())
+    let (parts, _) = transform::stage(files, output, Operation::Merge, Some(target), None)?;
+    parts.publish(output, true)
 }
 
 #[cfg(test)]

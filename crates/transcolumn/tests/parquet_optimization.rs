@@ -453,3 +453,6 @@ mod rewrite;
 
 #[path = "parquet_optimization/integers.rs"]
 mod integers;
+
+#[path = "parquet_optimization/operation.rs"]
+mod operation;

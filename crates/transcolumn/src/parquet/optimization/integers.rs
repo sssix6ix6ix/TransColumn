@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use polars_parquet_format::FieldRepetitionType;
 
 use super::{Chunk, Decision, Encoding, Mode, Options, SkipReason, TrialLimits};
@@ -10,7 +10,7 @@ use crate::parquet::{
     input::Input,
     layout,
     pages::{Change, chunk_bytes},
-    transform::{GroupWrite, Operation, transform},
+    transform::GroupWrite,
 };
 
 /// Additional per-chunk limits for [optimize_integers_with_budget].
@@ -90,7 +90,8 @@ pub struct IntegerChoice {
 /// and 128 deltas in one mini-block.
 /// Chunks outside the limits keep their baseline. Fast never decodes values.
 /// A read, validation or write failure aborts the operation. The destination
-/// must not exist.
+/// must not exist. The complete output must beat Fast to replace it.
+/// See [super::optimize] for the operation-wide size report.
 pub fn optimize_integers(
     inputs: &[impl AsRef<Path>],
     output: impl AsRef<Path>,
@@ -111,25 +112,7 @@ pub fn optimize_integers_with_budget(
     selected: Option<&[Chunk]>,
     budget: IntegerBudget,
 ) -> Result<BTreeMap<Chunk, IntegerChoice>> {
-    ensure!(
-        options.mode != Mode::Fast || budget == IntegerBudget::default(),
-        "fast mode does not run trials"
-    );
-    let pending = selected.map(|chunks| chunks.iter().copied().collect::<BTreeSet<_>>());
-    ensure!(
-        pending.as_ref().map(BTreeSet::len) == selected.map(<[Chunk]>::len),
-        "duplicate chunk selection"
-    );
-    let mut selection = IntegerSelection {
-        options,
-        budget,
-        limits: options.trial_limits()?,
-        pending,
-        allow_dictionary: true,
-        report: BTreeMap::new(),
-    };
-    transform(inputs, output.as_ref(), Operation::Integers(&mut selection))?;
-    Ok(selection.report)
+    Ok(super::operation::run(inputs, output.as_ref(), None, options, selected, budget)?.choices)
 }
 
 pub(in crate::parquet) struct IntegerSelection {
@@ -137,8 +120,8 @@ pub(in crate::parquet) struct IntegerSelection {
     budget: IntegerBudget,
     limits: Option<TrialLimits>,
     pending: Option<BTreeSet<Chunk>>,
-    allow_dictionary: bool,
-    report: BTreeMap<Chunk, IntegerChoice>,
+    recorded: usize,
+    pub(super) report: BTreeMap<Chunk, IntegerChoice>,
 }
 
 pub(in crate::parquet) struct Request {
@@ -152,22 +135,46 @@ pub(in crate::parquet) struct Request {
 }
 
 impl IntegerSelection {
+    pub(super) fn new(
+        options: Options,
+        selected: Option<&[Chunk]>,
+        budget: IntegerBudget,
+    ) -> Result<Self> {
+        ensure!(
+            options.mode != Mode::Fast || budget == IntegerBudget::default(),
+            "fast mode does not run trials"
+        );
+        let pending = selected.map(|chunks| chunks.iter().copied().collect::<BTreeSet<_>>());
+        ensure!(
+            pending.as_ref().map(BTreeSet::len) == selected.map(<[Chunk]>::len),
+            "duplicate chunk selection"
+        );
+        Ok(Self {
+            options,
+            budget,
+            limits: options.trial_limits()?,
+            pending,
+            recorded: 0,
+            report: BTreeMap::new(),
+        })
+    }
+
+    pub(in crate::parquet) fn runs_trials(&self) -> bool {
+        self.options.mode != Mode::Fast
+    }
+
     pub(in crate::parquet) fn prepare(
         &mut self,
         input: &Input,
         group: &RowGroup,
         row_group: usize,
+        allow_dictionary: bool,
     ) -> Result<GroupWrite<'_>> {
-        // Part inherits created_by from the first group, even if earlier
-        // inputs were empty. A short-dictionary tag affects every group.
-        if row_group == 0 {
-            self.allow_dictionary = !input.writer().short_dictionary;
-        }
         let mut requests = Vec::with_capacity(group.columns.len());
         for column in super::checked_columns(input, group, row_group) {
             let (key, meta, field) = column?;
             ensure!(
-                self.allow_dictionary || meta.dictionary_page_offset.is_none(),
+                allow_dictionary || meta.dictionary_page_offset.is_none(),
                 "incompatible created_by for dictionary in column {} (PARQUET-816)",
                 key.column
             );
@@ -189,7 +196,7 @@ impl IntegerSelection {
                 optional: field.repetition_type == Some(FieldRepetitionType::OPTIONAL),
                 smallest: self.options.mode == Mode::Smallest,
                 budget: self.budget,
-                allow_dictionary: self.allow_dictionary,
+                allow_dictionary,
             });
         }
         Ok(GroupWrite::Integers(requests, &mut self.report))
@@ -203,8 +210,20 @@ impl IntegerSelection {
     }
 
     pub(in crate::parquet) fn record_sizes(&mut self, groups: &[RowGroup]) -> Result<()> {
-        for (key, choice) in &mut self.report {
-            choice.written_bytes = chunk_bytes(&groups[key.row_group].columns[key.column])?;
+        let first = self.recorded;
+        self.recorded = first
+            .checked_add(groups.len())
+            .context("group count overflow")?;
+        let start = Chunk {
+            row_group: first,
+            column: 0,
+        };
+        let end = Chunk {
+            row_group: self.recorded,
+            column: 0,
+        };
+        for (key, choice) in self.report.range_mut(start..end) {
+            choice.written_bytes = chunk_bytes(&groups[key.row_group - first].columns[key.column])?;
         }
         Ok(())
     }

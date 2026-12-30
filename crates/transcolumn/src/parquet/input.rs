@@ -147,6 +147,16 @@ impl Input {
         ))
     }
 
+    // A private, fully encoded row group with its footer still in memory.
+    pub(super) fn staged(file: File, template: FileMetaData) -> Result<Self> {
+        Ok(Self {
+            end: file.metadata()?.len(),
+            reader: BufReader::new(file),
+            writer: Writer::parse(template.created_by.as_deref()),
+            template,
+        })
+    }
+
     pub(super) fn template(&self) -> &FileMetaData {
         &self.template
     }

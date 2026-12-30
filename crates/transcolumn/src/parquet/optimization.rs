@@ -1,7 +1,7 @@
 //! Plan Parquet → Parquet transformations or explicitly rewrite selected chunks.
 //! [`plan`] does not write a file. [`rewrite_byte_stream_split`] is independent
 //! of trial planning and takes explicit physical coordinates.
-//! [`optimize_integers`] runs trials and writes the local size winners.
+//! [`optimize`] compares completed outputs before publishing a file or directory.
 //!
 //! Each input is planned independently. Use `compression: None` to preserve
 //! the per-chunk codecs (as in `merge` and `compact`), or request one codec
@@ -25,6 +25,8 @@
 //! ```
 
 mod integers;
+mod operation;
+pub use operation::{Operation, Outcome, Report, optimize};
 mod rewrite;
 pub use integers::{
     IntegerBudget, IntegerChoice, IntegerEstimate, IntegerTrial, optimize_integers,
