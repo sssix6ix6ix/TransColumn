@@ -56,7 +56,7 @@ fn compact_inputs(input: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn compact_files(files: &[impl AsRef<Path>], output: &Path, target: u64) -> Result<()> {
-    let (parts, _) = transform::stage(files, output, Operation::Merge, Some(target), None)?;
+    let (parts, _) = transform::stage(files, Some(output), Operation::Merge, Some(target), None)?;
     parts.publish(output, true)
 }
 

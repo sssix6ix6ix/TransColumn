@@ -3,7 +3,10 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 
-use super::{Chunk, IntegerBudget, IntegerChoice, Mode, Options, SkipReason, TrialSelection};
+use super::{
+    Chunk, CompressionCodec, Decision, Encoding, IntegerBudget, IntegerChoice, Mode, Options,
+    SkipReason, TrialSelection,
+};
 use crate::parquet::{compact_inputs, transform};
 
 /// The input and output layout. Only Convert accepts an explicit codec.
@@ -31,6 +34,18 @@ pub enum Outcome {
     Budget,
 }
 
+/// Source metadata captured during a preview. Never contains statistics or values.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Source {
+    pub path: Vec<String>,
+    pub encodings: Vec<Encoding>,
+    pub codec: CompressionCodec,
+    pub target_codec: CompressionCodec,
+    pub decision: Decision,
+    /// Whether the output writer permits dictionary pages.
+    pub allow_dictionary: bool,
+}
+
 /// Final file lengths or checked totals across all parts, including metadata.
 /// Candidate figures are absent in Fast mode. Chunk coordinates count across
 /// all inputs and parts. Choices describe the published output, retaining
@@ -44,6 +59,8 @@ pub struct Report {
     pub candidate_parts: Option<usize>,
     pub written_parts: usize,
     pub outcome: Outcome,
+    /// Only populated by [explain], with the same keys as `choices`.
+    pub sources: BTreeMap<Chunk, Source>,
     pub choices: BTreeMap<Chunk, IntegerChoice>,
 }
 
@@ -72,6 +89,42 @@ pub fn optimize(
     selected: Option<&[Chunk]>,
     budget: IntegerBudget,
 ) -> Result<Report> {
+    process(
+        inputs,
+        Some(output.as_ref()),
+        operation,
+        options,
+        selected,
+        budget,
+    )
+}
+
+/// Measure the same complete temporary files as [optimize], without publishing
+/// any of them. Includes every chunk, with default sampling and trial budgets.
+/// Written sizes describe the winning staged result. Uses the system temp directory.
+pub fn explain(
+    inputs: &[impl AsRef<Path>],
+    operation: Operation,
+    options: Options,
+) -> Result<Report> {
+    process(
+        inputs,
+        None,
+        operation,
+        options,
+        None,
+        IntegerBudget::default(),
+    )
+}
+
+fn process(
+    inputs: &[impl AsRef<Path>],
+    output: Option<&Path>,
+    operation: Operation,
+    options: Options,
+    selected: Option<&[Chunk]>,
+    budget: IntegerBudget,
+) -> Result<Report> {
     ensure!(
         options.compression.is_some() == (operation == Operation::Convert),
         "only convert requires and accepts a compression codec"
@@ -83,7 +136,7 @@ pub fn optimize(
             let files = compact_inputs(inputs[0].as_ref())?;
             run(
                 &files,
-                output.as_ref(),
+                output,
                 Some(target_bytes),
                 options,
                 selected,
@@ -96,29 +149,24 @@ pub fn optimize(
                 operation == Operation::Merge || inputs.len() == 1,
                 "convert requires one input file"
             );
-            run(
-                inputs,
-                output.as_ref(),
-                None,
-                options,
-                selected,
-                budget,
-                true,
-            )
+            run(inputs, output, None, options, selected, budget, true)
         }
     }
 }
 
 pub(super) fn run(
     inputs: &[impl AsRef<Path>],
-    output: &Path,
+    output: Option<&Path>,
     target: Option<u64>,
     options: Options,
     selected: Option<&[Chunk]>,
     budget: IntegerBudget,
     all_types: bool,
 ) -> Result<Report> {
-    let requested = TrialSelection::new(options, selected, budget, all_types)?;
+    let mut requested = TrialSelection::new(options, selected, budget, all_types)?;
+    if output.is_none() {
+        requested.sources = Some(BTreeMap::new());
+    }
     let (mut fast, mut trials) = if options.mode == Mode::Fast {
         (requested, None)
     } else {
@@ -138,6 +186,12 @@ pub(super) fn run(
         target,
         trials.as_mut(),
     )?;
+    let sources = trials
+        .as_mut()
+        .unwrap_or(&mut fast)
+        .sources
+        .take()
+        .unwrap_or_default();
     let baseline_bytes = baseline.bytes;
     let baseline_parts = baseline.count();
     let candidate_bytes = candidate.as_ref().map(|result| result.bytes);
@@ -179,7 +233,10 @@ pub(super) fn run(
         written_parts: winner.count(),
         outcome,
         choices,
+        sources,
     };
-    winner.publish(output, target.is_some())?;
+    if let Some(output) = output {
+        winner.publish(output, target.is_some())?;
+    }
     Ok(report)
 }
