@@ -54,7 +54,10 @@ use anyhow::{Context, Result};
 #[cfg(feature = "vortex")]
 use std::{fs::File, io::Read, path::Path};
 
-pub use parquet::{Compression, compact, merge, read_parquet_footer_for_arrow};
+pub use parquet::{
+    Compression, compact, merge, optimization as parquet_optimization,
+    read_parquet_footer_for_arrow,
+};
 
 /// Version of the TransColumn library.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

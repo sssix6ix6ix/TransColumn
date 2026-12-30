@@ -8,6 +8,7 @@ use polars_parquet_format::{
     CompressionCodec as Codec, OffsetIndex, PageLocation, PageType,
     thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol},
 };
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Take, Write};
 
@@ -84,27 +85,38 @@ impl Body<'_> {
     }
 }
 
-fn payload<'a>(
-    header: &mut PageHeader,
+fn decode_payload<'a>(
+    header: &PageHeader,
     bytes: &'a [u8],
     mut source: Codec,
-    target: Compression,
-) -> Result<Body<'a>> {
+) -> Result<(&'a [u8], Cow<'a, [u8]>)> {
     if let Some(crc) = header.crc {
         ensure!(crc32fast::hash(bytes) == crc as u32, "page CRC mismatch");
     }
     let size = usize::try_from(header.uncompressed_page_size)?;
     let prefix = level_length(header)?;
-    if let Some(v2) = &mut header.data_page_header_v2 {
-        if !v2.is_compressed.unwrap_or(true) {
-            source = Codec::UNCOMPRESSED;
-        }
-        v2.is_compressed = Some(target.id() != Codec::UNCOMPRESSED);
+    if let Some(v2) = &header.data_page_header_v2
+        && !v2.is_compressed.unwrap_or(true)
+    {
+        source = Codec::UNCOMPRESSED;
     }
     let (levels, encoded) = bytes
         .split_at_checked(prefix)
         .context("invalid V2 prefix")?;
-    let values = target.encode(decode(source, encoded, size - prefix)?)?;
+    Ok((levels, decode(source, encoded, size - prefix)?))
+}
+
+fn payload<'a>(
+    header: &mut PageHeader,
+    bytes: &'a [u8],
+    source: Codec,
+    target: Compression,
+) -> Result<Body<'a>> {
+    let (levels, values) = decode_payload(header, bytes, source)?;
+    if let Some(v2) = &mut header.data_page_header_v2 {
+        v2.is_compressed = Some(target.id() != Codec::UNCOMPRESSED);
+    }
+    let values = target.encode(values)?;
     header.compressed_page_size = (levels.len() + values.len()).try_into()?;
     if let Some(crc) = &mut header.crc {
         let mut hasher = crc32fast::Hasher::new();
@@ -234,19 +246,76 @@ impl Counts {
     }
 }
 
+pub(super) enum Action<'a> {
+    Write(BufWriter<&'a mut File>, Option<Compression>),
+    Inspect { verify: bool },
+}
+
+impl Action<'_> {
+    fn process_page(
+        &mut self,
+        data: &mut Take<&mut io::BufReader<File>>,
+        header: &mut PageHeader,
+        buf: &mut Vec<u8>,
+        bytes: &mut Vec<u8>,
+        source: Codec,
+        legacy_v2: bool,
+    ) -> Result<()> {
+        let len = u64::try_from(header.compressed_page_size)?;
+        match self {
+            Self::Write(out, None) => {
+                level_length(header)?;
+                out.write_all(buf)?;
+                ensure!(
+                    io::copy(&mut (&mut *data).take(len), out)? == len,
+                    "truncated page"
+                );
+            }
+            Self::Inspect { verify: false } => {
+                level_length(header)?;
+                data.get_mut()
+                    .seek_relative(i64::from(header.compressed_page_size))?;
+                data.set_limit(data.limit() - len);
+            }
+            Self::Write(_, Some(_)) | Self::Inspect { verify: true } => {
+                bytes.clear();
+                (&mut *data).take(len).read_to_end(bytes)?;
+                ensure!(bytes.len() as u64 == len, "short page");
+                if legacy_v2 && let Some(v2) = &mut header.data_page_header_v2 {
+                    // ARROW-10353: old parquet-cpp wrote false even for compressed pages.
+                    v2.is_compressed = Some(true);
+                }
+                if let Self::Write(out, Some(codec)) = self {
+                    let body = payload(header, bytes, source, *codec)?;
+                    buf.clear();
+                    header.write(&mut TCompactOutputProtocol::new(&mut *buf))?;
+                    out.write_all(buf)?;
+                    body.write_to(out)?;
+                } else {
+                    decode_payload(header, bytes, source)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Planning follows the same page, offset index and count checks as writing.
+// In a plan the source positions stay unchanged and no bytes are emitted.
 pub(super) fn transfer(
-    data: &mut Take<impl Read>,
-    out: &mut File,
+    data: &mut Take<&mut io::BufReader<File>>,
+    mut action: Action<'_>,
     meta: &mut ColumnMetaData,
     mut index: Option<&mut OffsetIndex>,
-    target: Option<Compression>,
     legacy_v2: bool,
     rows: i64,
-) -> Result<()> {
-    let start = i64::try_from(out.stream_position()?)?;
-    let mut out = BufWriter::new(out);
-    let mut position = start;
+) -> Result<usize> {
     let mut source = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+    let start = match &mut action {
+        Action::Write(out, _) => i64::try_from(out.stream_position()?)?,
+        Action::Inspect { .. } => source,
+    };
+    let mut position = start;
     let mut counts = Counts {
         rows: Some(0),
         one_value_per_row: meta.num_values == rows,
@@ -273,27 +342,14 @@ pub(super) fn transfer(
         source = source
             .checked_add(size)
             .context("source page offset overflow")?;
-        if let Some(codec) = target {
-            bytes.clear();
-            (&mut *data).take(len).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 == len, "short page");
-            if legacy_v2 && let Some(v2) = &mut header.data_page_header_v2 {
-                // ARROW-10353: old parquet-cpp wrote false even for compressed pages.
-                v2.is_compressed = Some(true);
-            }
-            let body = payload(&mut header, &bytes, meta.codec, codec)?;
-            buf.clear();
-            header.write(&mut TCompactOutputProtocol::new(&mut buf))?;
-            out.write_all(&buf)?;
-            body.write_to(&mut out)?;
-        } else {
-            level_length(&header)?;
-            out.write_all(&buf)?;
-            ensure!(
-                io::copy(&mut (&mut *data).take(len), &mut out)? == len,
-                "truncated page"
-            );
-        }
+        action.process_page(
+            data,
+            &mut header,
+            &mut buf,
+            &mut bytes,
+            meta.codec,
+            legacy_v2,
+        )?;
         let header_len = i64::try_from(buf.len())?;
         let written = header_len + i64::from(header.compressed_page_size);
         if let Some(page) = location {
@@ -325,13 +381,20 @@ pub(super) fn transfer(
         );
         meta.data_page_offset = position;
     }
-    if let Some(codec) = target {
-        meta.codec = codec.id();
+    if let Action::Write(mut out, target) = action {
+        if let Some(codec) = target {
+            meta.codec = codec.id();
+        }
+        meta.total_compressed_size = position - start;
+        meta.total_uncompressed_size = raw_size;
+        out.flush()?;
+    } else {
+        ensure!(
+            raw_size == meta.total_uncompressed_size,
+            "incorrect uncompressed column size"
+        );
     }
-    meta.total_compressed_size = position - start;
-    meta.total_uncompressed_size = raw_size;
-    out.flush()?;
-    Ok(())
+    Ok(counts.pages)
 }
 
 #[cfg(test)]

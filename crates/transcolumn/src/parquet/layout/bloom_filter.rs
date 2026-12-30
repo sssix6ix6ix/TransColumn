@@ -7,9 +7,9 @@ use polars_parquet_format::{BloomFilterHeader, thrift::protocol::TCompactInputPr
 use crate::parquet::format::{ColumnMetaData, RecordingReader};
 use crate::parquet::input::Input;
 
-pub(super) fn copy_bloom_filter(
+pub(super) fn process(
     input: &mut Input,
-    out: &mut File,
+    out: Option<&mut File>,
     meta: &mut ColumnMetaData,
 ) -> Result<()> {
     let Some(offset) = meta.bloom_filter_offset else {
@@ -41,6 +41,7 @@ pub(super) fn copy_bloom_filter(
         meta.bloom_filter_length.is_none_or(|n| n == len),
         "inconsistent Bloom filter length"
     );
+    let Some(out) = out else { return Ok(()) };
     meta.bloom_filter_length = Some(len);
     meta.bloom_filter_offset = Some(out.stream_position()?.try_into()?);
     out.write_all(&bytes)?;

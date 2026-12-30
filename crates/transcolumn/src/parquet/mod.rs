@@ -2,6 +2,7 @@ mod format;
 mod input;
 mod layout;
 mod metadata;
+pub mod optimization;
 mod pages;
 mod part;
 mod transform;
