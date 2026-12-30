@@ -36,6 +36,7 @@ pub enum Format {
     Orc,
     Vortex,
     PostgresCopy,
+    ClickHouseNative,
     /// A user-supplied format with independent Arrow endpoints.
     #[cfg(feature = "ipc")]
     Adapter(Adapter),
@@ -59,6 +60,7 @@ impl Format {
         Self::Orc,
         Self::Vortex,
         Self::PostgresCopy,
+        Self::ClickHouseNative,
     ];
 
     /// Resolve the pair before any I/O. A specialized conversion takes
@@ -105,6 +107,8 @@ impl Format {
         Ok(Conversion {
             operation,
             preferred,
+            #[cfg(all(feature = "clickhouse-native", feature = "ipc"))]
+            native: matches!(self, ClickHouseNative) || matches!(target, ClickHouseNative),
         })
     }
 }
@@ -115,6 +119,9 @@ impl Format {
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub compression: Option<Compression>,
+    /// Native files carry no revision header. Only revision 0 (the default) is supported.
+    #[cfg(all(feature = "clickhouse-native", feature = "ipc"))]
+    pub native_revision: Option<u64>,
     /// External schema in wire order and maximum rows per batch.
     #[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
     pub copy: Option<(arrow_schema::SchemaRef, usize)>,
@@ -184,6 +191,8 @@ enum Operation {
 pub struct Conversion {
     operation: Operation,
     preferred: Route,
+    #[cfg(all(feature = "clickhouse-native", feature = "ipc"))]
+    native: bool,
 }
 
 impl Conversion {
@@ -226,6 +235,17 @@ impl Conversion {
             self.requires_copy_schema() || options.copy.is_none(),
             "COPY parameters require a PostgreSQL binary COPY input"
         );
+        #[cfg(all(feature = "clickhouse-native", feature = "ipc"))]
+        if let Some(revision) = options.native_revision {
+            ensure!(
+                self.native,
+                "Native revision requires a ClickHouse Native input or output"
+            );
+            ensure!(
+                revision == 0,
+                "unsupported ClickHouse Native revision {revision}, expected 0"
+            );
+        }
         let input = input.as_ref().to_owned();
         let route = self.preferred;
         Ok(match self.operation {

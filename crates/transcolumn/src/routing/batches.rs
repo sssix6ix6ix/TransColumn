@@ -43,6 +43,8 @@ impl Format {
         match self {
             Self::IpcFile => Some(|path| Ok(Box::new(ipc::open_ipc(path)?))),
             Self::Parquet => Some(|path| Ok(Box::new(ipc::open_parquet(path)?))),
+            #[cfg(feature = "clickhouse-native")]
+            Self::ClickHouseNative => Some(crate::clickhouse_native::open),
             Self::Adapter(adapter) => adapter.reader,
             _ => None,
         }
@@ -54,6 +56,11 @@ impl Format {
             Self::Parquet => Some(Writer::Parquet),
             #[cfg(feature = "vortex")]
             Self::Vortex => Some(Writer::Vortex),
+            #[cfg(feature = "clickhouse-native")]
+            Self::ClickHouseNative => Some(Writer::Adapter {
+                check_schema: crate::clickhouse_native::check_schema,
+                write: crate::clickhouse_native::write,
+            }),
             Self::Adapter(adapter) => adapter.writer,
             _ => None,
         }

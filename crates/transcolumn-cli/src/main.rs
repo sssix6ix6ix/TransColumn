@@ -1,10 +1,13 @@
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit, extension::Uuid};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::{fs::File, io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
-use transcolumn::Compression;
+use transcolumn::{
+    Compression,
+    routing::{Format, Options},
+};
 
 #[derive(Parser)]
-#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, PostgreSQL COPY, ORC and Vortex data")]
+#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, ClickHouse Native, PostgreSQL COPY, ORC and Vortex data")]
 struct Cli {
     /// Report operation time in seconds, excluding startup and argument parsing.
     #[arg(long, global = true)]
@@ -15,12 +18,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Recompress Parquet pages or write flat Vortex data to Parquet via Arrow.
+    /// Write Parquet with --compression or convert ClickHouse Native with --from and --to.
     Convert {
         input: PathBuf,
         output: PathBuf,
-        #[arg(long, value_enum, ignore_case = true)]
-        compression: Codec,
+        /// Recompress Parquet pages or encode flat Vortex data as Parquet.
+        #[arg(
+            long,
+            value_enum,
+            ignore_case = true,
+            required_unless_present = "from",
+            conflicts_with_all = ["from", "to", "native_revision"]
+        )]
+        compression: Option<Codec>,
+        /// Explicit input format. One side must be clickhouse-native.
+        #[arg(long, value_enum, requires = "to")]
+        from: Option<FileFormat>,
+        /// Explicit output format.
+        #[arg(long, value_enum, requires = "from")]
+        to: Option<FileFormat>,
+        /// ClickHouse Native revision (default and only supported value: 0).
+        #[arg(long, requires = "from")]
+        native_revision: Option<u64>,
     },
     /// Encode Arrow IPC file batches as Parquet row groups.
     IpcToParquet { input: PathBuf, output: PathBuf },
@@ -62,6 +81,24 @@ enum Command {
         #[arg(long,default_value="512MB",value_parser=parse_size)]
         target_file_size: u64,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FileFormat {
+    #[value(name = "clickhouse-native")]
+    ClickHouseNative,
+    Parquet,
+    Ipc,
+}
+
+impl From<FileFormat> for Format {
+    fn from(format: FileFormat) -> Self {
+        match format {
+            FileFormat::ClickHouseNative => Self::ClickHouseNative,
+            FileFormat::Parquet => Self::Parquet,
+            FileFormat::Ipc => Self::IpcFile,
+        }
+    }
 }
 
 #[derive(Clone, ValueEnum)]
@@ -194,8 +231,38 @@ fn main() -> ExitCode {
         Command::Convert {
             input,
             output,
-            compression,
-        } => transcolumn::convert(input, output, compression.into()),
+            compression: Some(codec),
+            ..
+        } => transcolumn::convert(input, output, codec.into()),
+        Command::Convert {
+            input,
+            output,
+            from: Some(from),
+            to: Some(to),
+            native_revision,
+            ..
+        } => {
+            if !matches!(from, FileFormat::ClickHouseNative)
+                && !matches!(to, FileFormat::ClickHouseNative)
+            {
+                Cli::command()
+                    .error(
+                        clap::error::ErrorKind::InvalidValue,
+                        "--from or --to must be clickhouse-native",
+                    )
+                    .exit();
+            }
+            let options = Options {
+                native_revision,
+                ..Default::default()
+            };
+            Format::from(from)
+                .to(to.into())
+                .and_then(|conversion| conversion.plan(input, options))
+                .and_then(|plan| plan.execute(output))
+                .map(|_| ())
+        }
+        Command::Convert { .. } => unreachable!("clap requires --compression or both formats"),
         Command::IpcToParquet { input, output } => transcolumn::ipc_to_parquet(input, output),
         Command::IpcToVortex { input, output } => transcolumn::ipc_to_vortex(input, output),
         Command::VortexToIpc { input, output } => transcolumn::vortex_to_ipc(input, output),
