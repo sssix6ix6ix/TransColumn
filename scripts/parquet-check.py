@@ -913,6 +913,9 @@ if __name__ == "__main__":
         check_codecs(Path(tmp))
         check_pg_copy(Path(tmp))
         check_ipc(Path(tmp))
+        # Isolate the Flight server and bound the entire cancellation test.
+        subprocess.run([sys.executable, Path(__file__).with_name("flight_check.py")],
+                       check=True, timeout=90)
         check_ipc_precision(Path(tmp))
         check_nested()
         check_tensors()
