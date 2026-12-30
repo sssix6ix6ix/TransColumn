@@ -15,6 +15,8 @@ pub mod delimited;
 pub mod json_lines;
 #[cfg(feature = "ipc")]
 pub mod matrix;
+#[cfg(feature = "ipc")]
+pub mod safetensors;
 
 #[cfg(feature = "clickhouse-native")]
 pub mod clickhouse_native;

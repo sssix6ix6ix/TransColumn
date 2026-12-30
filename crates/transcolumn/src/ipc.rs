@@ -48,7 +48,7 @@ pub(crate) fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>)
 
 // FileReader allocates from the signed lengths in the footer index. Check
 // those ranges against the file before it loads dictionary or record blocks.
-fn check_ipc_index(file: &mut File) -> Result<()> {
+fn check_ipc_index(file: &mut File, rows: Option<&mut usize>) -> Result<()> {
     let mut magic = [0; 6];
     file.read_exact(&mut magic)?;
     ensure!(&magic == b"ARROW1", "expected Arrow IPC file");
@@ -79,20 +79,26 @@ fn check_ipc_index(file: &mut File) -> Result<()> {
             );
         }
     }
+    // Some destinations must write the shape before the first batch. Count
+    // rows from message headers only, using the same open file as FileReader.
+    let mut metadata = Vec::new();
+    if let Some(rows) = rows {
+        *rows = 0;
+        for block in footer.recordBatches().into_iter().flatten() {
+            let message = read_ipc_message(file, block, &mut metadata)?;
+            let batch = message
+                .header_as_record_batch()
+                .context("expected IPC record batch")?;
+            *rows = rows
+                .checked_add(usize::try_from(batch.length())?)
+                .context("IPC row count overflow")?;
+        }
+    }
     // FileReader loads every dictionary before the first batch. A second base
     // with the same id would silently change the meaning of earlier indices.
     let mut ids = HashSet::new();
     for block in footer.dictionaries().into_iter().flatten() {
-        file.seek(SeekFrom::Start(block.offset() as u64))?;
-        let mut metadata = vec![0; block.metaDataLength() as usize];
-        file.read_exact(&mut metadata)?;
-        let prefix = if metadata.starts_with(&[0xff; 4]) {
-            8
-        } else {
-            4
-        };
-        let message = arrow_ipc::root_as_message(&metadata[prefix..])
-            .map_err(|e| anyhow::anyhow!("invalid IPC dictionary message: {e}"))?;
+        let message = read_ipc_message(file, block, &mut metadata)?;
         let dict = message
             .header_as_dictionary_batch()
             .context("expected IPC dictionary")?;
@@ -103,6 +109,23 @@ fn check_ipc_index(file: &mut File) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn read_ipc_message<'a>(
+    file: &mut File,
+    block: &arrow_ipc::Block,
+    metadata: &'a mut Vec<u8>,
+) -> Result<arrow_ipc::Message<'a>> {
+    file.seek(SeekFrom::Start(block.offset() as u64))?;
+    metadata.resize(block.metaDataLength() as usize, 0);
+    file.read_exact(metadata)?;
+    let prefix = if metadata.starts_with(&[0xff; 4]) {
+        8
+    } else {
+        4
+    };
+    arrow_ipc::root_as_message(&metadata[prefix..])
+        .map_err(|e| anyhow::anyhow!("invalid IPC message: {e}"))
 }
 
 /// Encode a flat Arrow IPC file as Parquet, flushing at each nonempty batch.
@@ -121,8 +144,15 @@ pub fn ipc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
 /// reads one indexed batch, including empty batches. An error ends iteration.
 /// Separate footer metadata is rejected because it has no place in the schema.
 pub fn open_ipc(input: impl AsRef<Path>) -> Result<impl RecordBatchReader + 'static> {
+    open_ipc_file(input.as_ref(), None)
+}
+
+pub(crate) fn open_ipc_file(
+    input: &Path,
+    rows: Option<&mut usize>,
+) -> Result<impl RecordBatchReader + use<>> {
     let mut file = File::open(input)?;
-    check_ipc_index(&mut file)?;
+    check_ipc_index(&mut file, rows)?;
     let mut reader = FileReader::try_new_buffered(file, None)?;
     ensure!(
         reader.custom_metadata().is_empty(),

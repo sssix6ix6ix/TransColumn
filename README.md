@@ -14,6 +14,7 @@
 | **PostgreSQL Binary COPY** | [`pg-copy-to-parquet`](#postgresql-binary-copy--parquet) | [Библиотека Rust](#binary-copy-в-ipc-и-vortex) | [Библиотека Rust, плоские типы](#binary-copy-в-ipc-и-vortex) |
 | **ORC Direct и Dictionary** | `orc-to-parquet` | — | — |
 | **[Отдельный файл Lance 2.2](#отдельный-файл-lance-22)** | `convert --from lance --to parquet` | `convert --from lance --to ipc` | Библиотека Rust, совместимые плоские поля |
+| **[Один тензор SafeTensors](#safetensors--arrow-ipc-и-parquet)** | `convert --from safetensors --to parquet --tensor NAME` | `convert --from safetensors --to ipc --tensor NAME` | — |
 | **Vortex** | `convert` через Arrow в v0.2 | [`vortex-to-ipc`](#arrow-ipc--vortex) | — |
 
 Чтобы записать [отдельный файл Lance 2.2](#отдельный-файл-lance-22) из Parquet или Arrow IPC, укажите в `convert` соответственно `--from parquet` или `--from ipc` вместе с `--to lance`. Наборы данных Lance и векторные поля `FixedSizeList` не поддерживаются.
@@ -21,6 +22,31 @@
 [Обратное преобразование в CSV и TSV](#csv-и-tsv--parquet-и-arrow-ipc) доступно в библиотеке для Parquet и Arrow IPC. Для повторного чтения текста сохраните схему Arrow и параметры диалекта.
 
 Пример `run_end` не входит в v0.1. Для преобразования Parquet → Vortex ему нужны плоская схема и непустые группы строк. Файлы Arrow IPC служат эталоном в тестах примера.
+
+### Выбор тензора в CLI
+
+Для [SafeTensors ↔ Arrow IPC и Parquet](#safetensors--arrow-ipc-и-parquet) укажите `--tensor` даже при единственном тензоре. На входе это имя выбранной числовой матрицы формы `[N, W]`, на выходе — имя единственного тензора в новом файле. В таблице ей соответствует поле `FixedSizeList` ширины `W` без пропусков. По умолчанию поле называется так же, как тензор. Параметр `--column` позволяет задать другое имя.
+
+```sh
+transcolumn convert weights.safetensors matrix.arrow --from safetensors --to ipc --tensor layer.W --column features
+transcolumn convert matrix.arrow selected.safetensors --from ipc --to safetensors --column features --tensor W
+transcolumn convert weights.safetensors matrix.parquet --from safetensors --to parquet --tensor layer.W
+transcolumn convert matrix.parquet one.safetensors --from parquet --to safetensors --tensor layer.W
+```
+
+[Независимая проверка](scripts/safetensors-check.py) использует NumPy 2.5.5, safetensors 0.8.0 и PyArrow 27.0.0. Она сверяет имена, типы, форму и биты элементов в обоих направлениях. При ширине 0 и ненулевом числе строк PyArrow 27 отвергает собственную запись Parquet из-за неверной длины списка. Такой файл отклоняет и CLI. Файл той же формы, записанный TransColumn, читают оба инструмента.
+
+```sh
+cargo build --locked --workspace --all-features --bin transcolumn
+python3 scripts/safetensors-check.py --binary target/debug/transcolumn --memory
+```
+
+Пиковый RSS отдельного процесса CLI на Linux, КиБ. Каждый запуск обрабатывал матрицу Float32 ширины 32 с пакетами по 8192 строки. Размер входных данных указан без заголовка и соседнего тензора.
+
+| Строки | Данные | SafeTensors → IPC | IPC → SafeTensors | SafeTensors → Parquet | Parquet → SafeTensors |
+|---:|---:|---:|---:|---:|---:|
+| 32 768 | 4 МиБ | 27 992 | 26 060 | 48 076 | 37 832 |
+| 262 144 | 32 МиБ | 28 104 | 26 340 | 49 768 | 37 644 |
 
 ### Сжатие Parquet в `convert`
 
@@ -484,7 +510,7 @@ cargo test --locked --all-features -p transcolumn --test ipc_vortex -- --ignored
 
 ### Эксперимент · NPY, SafeTensors и Arrow Tensor
 
-[Проверка обмена](scripts/tensor_fixtures.py) проводит одну матрицу по пути NPY → SafeTensors → Arrow Tensor → колонка FixedSizeList в файле IPC → NPY. После каждой записи штатный читатель восстанавливает форму, тип и биты элементов. В [эталонах](crates/transcolumn/tests/fixtures/tensors) две строки по три признака, включая отрицательный ноль, NaN с заданными битами и минимальное положительное субнормальное число. Эксперимент выполняется в памяти, команды CLI для этих форматов не добавлены.
+[Проверка обмена](scripts/tensor_fixtures.py) проводит одну матрицу по пути NPY → SafeTensors → Arrow Tensor → колонка FixedSizeList в файле IPC → NPY. После каждой записи штатный читатель восстанавливает форму, тип и биты элементов. В [эталонах](crates/transcolumn/tests/fixtures/tensors) две строки по три признака, включая отрицательный ноль, NaN с заданными битами и минимальное положительное субнормальное число. Эксперимент выполняется в памяти. Перенос одного тензора [SafeTensors ↔ Arrow IPC и Parquet](#safetensors--arrow-ipc-и-parquet) также доступен в CLI.
 
 Проверен плотный двумерный Float32 с младшим байтом вперёд. Ось 0 задаёт строки, ось 1 — признаки. Для непустой матрицы ширины `W` шаги в байтах равны `(4 × W, 4)`. Элемент `[i, j]` лежит по смещению `4 × (i × W + j)` от начала матрицы. Во всех трёх контейнерах совпадают 24 байта матрицы. Заголовки и смещения формируются заново. Совпадение байтов позволяет перенести сами значения без перекодирования, хотя библиотечные писатели могут их копировать.
 
@@ -517,6 +543,7 @@ cargo test --locked -p transcolumn --features ipc --test tensors
 |---|---|---|
 | Одна матрица ↔ Arrow IPC | `write_ipc` с `matrix::Reader` | `open_ipc` и `matrix::Writer` |
 | Одна матрица ↔ Parquet | `matrix::Reader::write_parquet` сохраняет LIST и встроенную схему Arrow | `parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder` и `matrix::Writer` |
+| [Именованный тензор SafeTensors](#safetensors--arrow-ipc-и-parquet) ↔ IPC и Parquet | `safetensors::open` и запись выбранной матрицы | `safetensors::from_ipc` или `safetensors::from_parquet` |
 | Целые контейнеры NPY, SafeTensors, Zarr и HDF5 | — | — |
 
 Ось 0 задаёт `N` строк таблицы. Ось 1 задаёт `W` элементов одного `FixedSizeList`. Допустимы Int8/16/32/64, UInt8/16/32/64 и Float16/32/64. На машинах little-endian модуль принимает плотно уложенные данные в порядке C с младшим байтом вперёд. Смещение элемента `[i, j]` равно `(i × W + j) × размер_элемента`. Порядок Fortran и обратный порядок байтов вызывают отказ. Ширина должна помещаться в `i32`. Метод `Layout::byte_range` проверяет диапазон строк и возвращает соответствующий диапазон байтов от начала массива.
@@ -556,6 +583,16 @@ for n in 64 1024 64 1024 64 1024; do
   TRANSCOLUMN_BATCHES=$n cargo test --locked -p transcolumn --all-features --test tensors -- --ignored --exact --nocapture matrix::peak_rss
 done
 ```
+
+### SafeTensors ↔ Arrow IPC и Parquet
+
+[В CLI](#выбор-тензора-в-cli) и библиотеке укажите точное имя одного двумерного тензора. Имена тензора и колонки должны быть непустыми. Имя тензора `__metadata__` зарезервировано.
+
+Форма `[N, W]` соответствует `N` строкам одной колонки `FixedSizeList` ширины `W`. Поддерживаются `I8/16/32/64`, `U8/16/32/64`, `F16/32/64` и обе пустые оси. Для Parquet нужна встроенная схема Arrow с фиксированной шириной списка. NULL списка или элемента, неоднозначное имя колонки и несовпадение объявленного числа строк с данными приводят к отказу. CLI читает SafeTensors и Parquet пакетами до 8192 строк. При чтении файла IPC сохраняются границы его пакетов.
+
+Модуль [`transcolumn::safetensors`](crates/transcolumn/src/safetensors.rs) с возможностью `ipc` проверяет JSON-заголовок размером до 100 000 000 байт и размеры всех тензоров. Диапазоны `data_offsets` отсчитываются от конца заголовка и должны покрывать данные без разрывов и перекрытий. `open` возвращает `matrix::Reader` только для выбранной области. Остальные тензоры, `__metadata__` и другие колонки в результат не входят. Исходные файлы остаются неизменными. Занятое назначение и ошибки чтения или записи исключают публикацию результата.
+
+`from_ipc` получает число строк из заголовков пакетов, `from_parquet` — из футера. Для своего потока `RecordBatchReader` используйте `safetensors::write` и задайте `Some(N)`, если в поле нет `transcolumn.matrix.rows`.
 
 ### Эксперимент · Разреженный вектор COO ↔ Arrow IPC
 
