@@ -252,3 +252,6 @@ mod schema;
 
 #[path = "arrow_stream/routing.rs"]
 mod routing;
+
+#[path = "arrow_stream/json_lines.rs"]
+mod json_lines;
