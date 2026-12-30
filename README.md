@@ -156,6 +156,49 @@ plan.execute("output.parquet")?;
 
 Если поле несовместимо, ошибка содержит его имя, исходный тип, формат и причину отказа. До записи пакета проверяются также фактическая точность коэффициентов Decimal, обязательные поля и неизменность схемы. [Тесты](crates/transcolumn/tests/arrow_stream/schema.rs) проверяют границы чисел и отказ без публикации при ошибке в позднем пакете.
 
+#### JSON Lines ↔ Parquet и Arrow IPC
+
+С возможностью `ipc` модуль [`transcolumn::json_lines`](crates/transcolumn/src/json_lines.rs) читает JSON Lines (NDJSON) через `RecordBatchReader` и записывает через `RecordBatchWriter`. Схему Arrow нужно передать явно при чтении. Сам JSON Lines не хранит типы, часовой пояс и метаданные. В примере из `rows.jsonl` получается файл IPC, затем из него — новый файл JSON Lines.
+
+```rust
+use std::{fs::File, io::BufReader, sync::Arc};
+use arrow_schema::{DataType, Field, Schema};
+use transcolumn::{arrow_stream::Target, json_lines, routing::Format};
+
+let schema = Arc::new(Schema::new(vec![
+    Field::new("id", DataType::UInt64, false),
+    Field::new("text", DataType::Utf8, true),
+]));
+let input = BufReader::new(File::open("rows.jsonl")?);
+let rows = json_lines::Reader::try_new(input, schema, 8192)?;
+Target::IpcFile.write_file(rows, "rows.arrow", |file, schema| {
+    Ok(arrow_ipc::writer::FileWriter::try_new(file, &schema)?)
+})?;
+Format::IpcFile.to(json_lines::OUTPUT)?
+    .plan("rows.arrow", Default::default())?
+    .execute("copy.jsonl")?;
+```
+
+[Пример для Parquet](crates/transcolumn/src/json_lines.rs) использует `Target::Parquet` с `parquet::arrow::ArrowWriter` и `Format::Parquet`. В обоих направлениях результат публикуется только после успешного завершения операции. Существующий путь не заменяется.
+
+На каждой физической строке UTF-8 нужен один объект. Допустимы LF, CRLF и последняя строка без перевода строки. Пустой файл задаёт ноль строк, пустая строка файла считается ошибкой. Читатель хранит буфер строки и собирает один пакет до заданного числа строк. Номер строки в ошибке начинается с единицы. Для известного ключа указывается путь вида `$["id"]`.
+
+Порядок ключей произвольный. Неизвестные и повторяющиеся ключи отклоняются после разбора экранирования. Пропуск ключа и явный `null` дают NULL в допускающем его поле, для обязательного поля оба случая запрещены. Писатель выводит все ключи в порядке схемы и завершает каждую запись LF.
+
+| Тип Arrow | Представление JSON |
+|---|---|
+| Знаковые и беззнаковые целые | Целое число в диапазоне типа, без кавычек, дробной части и экспоненты. Преобразования в Float64 нет. |
+| Boolean, Utf8, LargeUtf8 | `true`, `false` или строка соответствующего типа. Пустая строка `""` отличается от `null`. Перевод строки в значении записывается как `\n`. |
+| Decimal128(p, s) | Строка с ровно `s` цифрами после точки, например `"-0.01"` при `s = 2`. При `s = 0` точка отсутствует. Нужна каноническая запись без знака плюс, лишних нулей слева, отрицательного нуля и экспоненты. Требуется `0 ≤ s ≤ p ≤ 38` и `p ≥ 1`. |
+| Date32, Timestamp | Целое число дней или единиц времени из схемы от 1970-01-01. Поправки на часовой пояс нет. Для Parquet допустимы миллисекунды, микросекунды и наносекунды. |
+
+Остальные типы, в том числе вещественные, вложенные и расширения Arrow, отклоняются при проверке схемы. [Основные тесты](crates/transcolumn/tests/arrow_stream/json_lines.rs) входят в `arrow_stream`. Для [независимой сверки](crates/transcolumn/tests/arrow_stream/json_lines.py) через Python `json` и PyArrow нужен `python3` с установленным `pyarrow`.
+
+```sh
+cargo test --locked -p transcolumn --no-default-features --features ipc --test arrow_stream \
+  -- --ignored --exact json_lines::independent_python_readers
+```
+
 ### Arrow IPC ↔ Parquet
 
 ```sh
