@@ -197,8 +197,10 @@ fn decisions_use_each_chunks_type_and_optional_statistics() -> Result<()> {
         );
         assert_eq!(
             first[4].decision,
-            Decision::BaselineOnly(SkipReason::UnsupportedType)
+            Decision::Compare(&[Encoding::BYTE_STREAM_SPLIT, Encoding::PLAIN])
         );
+        assert!(first[..4].iter().all(|c| c.alp_exclusion.is_none()));
+        assert!(first[4].alp_exclusion.is_some());
         assert_eq!(
             result.groups[1].columns[0].decision,
             Decision::BaselineOnly(SkipReason::AllNull)
@@ -308,7 +310,7 @@ fn empty_inputs_and_exact_trial_limits_are_explicit() -> Result<()> {
 }
 
 #[test]
-fn corruption_never_selects_fallback_even_in_the_last_unsupported_column() -> Result<()> {
+fn corruption_never_selects_fallback_even_in_an_unsupported_column() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("input");
     let gzip = Codec::GZIP(Default::default());
@@ -320,7 +322,7 @@ fn corruption_never_selects_fallback_even_in_the_last_unsupported_column() -> Re
     )?;
     let mut bytes = fs::read(&input)?;
     let reader = SerializedFileReader::new(File::open(&input)?)?;
-    for j in [0, 4] {
+    for j in [0, 2, 4] {
         let (start, len) = reader.metadata().row_group(1).column(j).byte_range();
         let crc = (start + len - 8) as usize;
         bytes[crc] ^= 1;
@@ -459,3 +461,6 @@ mod operation;
 
 #[path = "parquet_optimization/byte_array.rs"]
 mod byte_array;
+
+#[path = "parquet_optimization/floats.rs"]
+mod floats;

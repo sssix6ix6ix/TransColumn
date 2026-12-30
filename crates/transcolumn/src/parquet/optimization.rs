@@ -57,8 +57,8 @@ pub enum Mode {
     /// By default allow two trials for chunks up to
     /// 1,048,576 values and 16 MiB of uncompressed pages.
     Balanced,
-    /// By default allow all encodings (three for integers, four for
-    /// byte arrays) for chunks up to 16,777,216 values and 256 MiB of
+    /// By default allow all encodings (two for floats, three for integers,
+    /// four for byte arrays) for chunks up to 16,777,216 values and 256 MiB of
     /// uncompressed pages.
     Smallest,
 }
@@ -136,6 +136,8 @@ pub enum SkipReason {
     AllNull,
     NestedOrRepeated,
     UnsupportedType,
+    /// The source uses a floating-point encoding outside the supported set.
+    UnsupportedEncoding,
     ValueLimit,
     ByteLimit,
     /// Legacy prefixes or writer-specific size statistics require the baseline.
@@ -193,6 +195,14 @@ pub struct ColumnPlan {
     pub statistics: Option<Statistics>,
     pub baseline: Baseline,
     pub decision: Decision,
+    /// Why ALP is excluded from FLOAT and DOUBLE trials, independently of
+    /// the decision to compare other encodings.
+    pub alp_exclusion: Option<&'static str>,
+}
+
+pub(super) fn alp_exclusion(kind: Type) -> Option<&'static str> {
+    matches!(kind, Type::FLOAT | Type::DOUBLE)
+        .then_some("ALP is experimental: no verified reader profile selected")
 }
 
 /// Plan one local Parquet file. A valid file without groups yields an empty
@@ -308,6 +318,7 @@ fn plan_column(
             Baseline::Copy
         },
         decision,
+        alp_exclusion: alp_exclusion(meta.type_),
     })
 }
 
@@ -359,7 +370,7 @@ fn decide(
     meta: &ColumnMetaData,
     field: &SchemaElement,
     limits: Option<TrialLimits>,
-    byte_writer: Option<&writer::Writer>,
+    output_writer: Option<&writer::Writer>,
 ) -> Decision {
     use Decision::BaselineOnly;
     let Some(limits) = limits else {
@@ -376,7 +387,7 @@ fn decide(
     {
         return BaselineOnly(SkipReason::NestedOrRepeated);
     }
-    let trials = match trial_encodings(meta, field, byte_writer) {
+    let trials = match trial_encodings(meta, field, output_writer) {
         Ok(encodings) => encodings,
         Err(reason) => return BaselineOnly(reason),
     };
@@ -400,7 +411,7 @@ fn decide(
 fn trial_encodings(
     meta: &ColumnMetaData,
     field: &SchemaElement,
-    byte_writer: Option<&writer::Writer>,
+    output_writer: Option<&writer::Writer>,
 ) -> Result<&'static [Encoding], SkipReason> {
     let trials: &'static [Encoding] = if integer_or_time(field) {
         &[
@@ -408,7 +419,28 @@ fn trial_encodings(
             Encoding::RLE_DICTIONARY,
             Encoding::PLAIN,
         ]
-    } else if let Some(writer) = byte_writer
+    } else if output_writer.is_some()
+        && matches!(field.type_, Some(Type::FLOAT | Type::DOUBLE))
+        && field.logical_type.is_none()
+        && field.converted_type.is_none()
+    {
+        // Preserve existing ALP and other unsupported source encodings
+        // through the baseline. Never introduce them as candidates.
+        if !meta.encodings.iter().all(|e| {
+            matches!(
+                *e,
+                Encoding::PLAIN
+                    | Encoding::BYTE_STREAM_SPLIT
+                    | Encoding::RLE_DICTIONARY
+                    | Encoding::PLAIN_DICTIONARY
+                    | Encoding::RLE
+                    | Encoding::BIT_PACKED
+            )
+        }) {
+            return Err(SkipReason::UnsupportedEncoding);
+        }
+        &[Encoding::BYTE_STREAM_SPLIT, Encoding::PLAIN]
+    } else if let Some(writer) = output_writer
         && field.type_ == Some(Type::BYTE_ARRAY)
         && matches!(field.converted_type, None | Some(ConvertedType::UTF8))
         && matches!(field.logical_type, None | Some(LogicalType::String(_)))
