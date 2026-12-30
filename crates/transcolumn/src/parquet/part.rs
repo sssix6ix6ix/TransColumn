@@ -15,6 +15,7 @@ pub(super) struct Part {
     footer: FileMetaData,
     source_rows: i64,
     bytes: u64,
+    keep_indexes: bool,
 }
 
 impl Part {
@@ -30,6 +31,7 @@ impl Part {
             footer,
             source_rows: template.num_rows,
             bytes: 0,
+            keep_indexes: false,
         })
     }
 
@@ -53,7 +55,7 @@ impl Part {
         &mut self,
         input: &mut Input,
         mut group: RowGroup,
-        write: GroupWrite,
+        write: GroupWrite<'_>,
     ) -> Result<()> {
         let created_by = input.template().created_by.as_deref();
         if self.footer.row_groups.is_empty() {
@@ -66,6 +68,13 @@ impl Part {
                 created_by
             );
         }
+        // A selective rewrite derives missing offsets for mixed inputs. If no
+        // input had any page index, avoid charging for entirely new indexes.
+        self.keep_indexes |= !matches!(write, GroupWrite::Integers(..))
+            || group
+                .columns
+                .iter()
+                .any(|c| c.offset_index_offset.is_some() || c.column_index_offset.is_some());
         layout::write_group(
             input,
             self.file.as_file_mut(),
@@ -96,7 +105,8 @@ impl Part {
         layout::finish_indexes(
             &mut self.indexes,
             self.file.as_file_mut(),
-            &mut self.footer.row_groups,
+            groups,
+            self.keep_indexes,
         )?;
         let mut footer = Vec::new();
         self.footer

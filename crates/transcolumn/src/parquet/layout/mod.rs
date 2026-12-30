@@ -33,12 +33,17 @@ pub(super) fn write_group(
     out: &mut File,
     indexes: &mut tempfile::SpooledTempFile,
     group: &mut RowGroup,
-    write: GroupWrite,
+    mut write: GroupWrite<'_>,
 ) -> Result<()> {
     group.file_offset = Some(out.stream_position()?.try_into()?);
     group.total_byte_size = 0;
     for (i, column) in group.columns.iter_mut().enumerate() {
+        let mut pages = None;
         let change = match &write {
+            GroupWrite::Integers(requests, _) => {
+                pages = pages::IntegerPages::for_request(&requests[i], column)?;
+                requests[i].change
+            }
             GroupWrite::Standard(target) => {
                 let meta = column
                     .meta_data
@@ -48,8 +53,15 @@ pub(super) fn write_group(
             }
             GroupWrite::Selective(changes) => changes[i],
         };
-        let index = write_chunk(input, out, column, change, group.num_rows)
+        let mut index = write_chunk(input, out, column, change, group.num_rows, pages.as_mut())
             .with_context(|| format!("column {i}"))?;
+        if let GroupWrite::Integers(requests, report) = &mut write
+            && let Some(decision) = requests[i].decision
+        {
+            let choice = pages::choose(out, column, &mut index, decision, pages)
+                .with_context(|| format!("column {i}"))?;
+            report.insert(requests[i].key, choice);
+        }
         let size = column.meta_data.as_ref().unwrap().total_uncompressed_size;
         group.total_byte_size = group
             .total_byte_size
@@ -74,6 +86,7 @@ fn write_chunk(
     column: &mut ColumnChunk,
     change: Change,
     rows: i64,
+    trials: Option<&mut pages::IntegerPages>,
 ) -> Result<Option<OffsetIndex>> {
     let mut index = check_chunk(input, column, rows)?;
     let meta = column.meta_data.as_mut().unwrap();
@@ -81,7 +94,7 @@ fn write_chunk(
     column.file_offset = 0; // Deprecated pointer to separately serialized metadata.
     if meta.total_compressed_size == 0 {
         meta.data_page_offset = dest;
-        if let Change::Recompress(codec) = change {
+        if let Change::Recompress(codec) | Change::Verify(Some(codec)) = change {
             meta.codec = codec.id();
         }
         if change.selective() && index.is_none() {
@@ -89,7 +102,7 @@ fn write_chunk(
         }
         return Ok(index);
     }
-    let action = pages::Action::Write(BufWriter::new(out), change);
+    let action = pages::Action::Write(BufWriter::new(out), change, trials);
     let pages = transfer(input, action, meta, &mut index, rows)?;
     meta.dictionary_page_offset = meta.dictionary_page_offset.map(|_| dest);
     if change.selective() && index.is_none() {

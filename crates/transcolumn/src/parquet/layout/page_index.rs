@@ -37,11 +37,13 @@ pub(in crate::parquet) fn finish_indexes(
     indexes: &mut tempfile::SpooledTempFile,
     out: &mut File,
     groups: &mut [RowGroup],
+    keep: bool,
 ) -> Result<()> {
-    let complete = groups
-        .iter()
-        .flat_map(|group| &group.columns)
-        .all(|column| column.offset_index_offset.is_some());
+    let complete = keep
+        && groups
+            .iter()
+            .flat_map(|group| &group.columns)
+            .all(|column| column.offset_index_offset.is_some());
     let base = i64::try_from(out.stream_position()?)?;
     for column in groups.iter_mut().flat_map(|group| &mut group.columns) {
         if !complete {

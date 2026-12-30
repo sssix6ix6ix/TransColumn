@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use polars_parquet_format::{Encoding, FieldRepetitionType, Type};
 
 use crate::parquet::format::{ColumnMetaData, RowGroup, SchemaElement};
@@ -68,17 +68,9 @@ impl Selection {
         group: &RowGroup,
         row_group: usize,
     ) -> Result<Vec<Change>> {
-        let fields = input.template().schema[1..]
-            .iter()
-            .filter(|f| f.type_.is_some());
         let mut changes = Vec::with_capacity(group.columns.len());
-        for (column, (chunk, field)) in group.columns.iter().zip(fields).enumerate() {
-            let meta = chunk
-                .meta_data
-                .as_ref()
-                .context("missing column metadata")?;
-            super::check_statistics(meta, field).with_context(|| format!("column {column}"))?;
-            let key = Chunk { row_group, column };
+        for column in super::checked_columns(input, group, row_group) {
+            let (key, meta, field) = column?;
             let change = if self.pending.remove(&key) {
                 match split(meta, field, input.writer().legacy_v2) {
                     Ok(change) => {

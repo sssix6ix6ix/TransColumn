@@ -450,3 +450,6 @@ fn partial_statistics_and_corrupt_footer_metadata_are_distinct() -> Result<()> {
 
 #[path = "parquet_optimization/rewrite.rs"]
 mod rewrite;
+
+#[path = "parquet_optimization/integers.rs"]
+mod integers;

@@ -1,5 +1,7 @@
 mod compression;
+mod integers;
 mod split;
+pub(super) use integers::{IntegerPages, choose};
 
 pub use compression::Compression;
 use compression::decode;
@@ -113,14 +115,13 @@ fn decode_payload<'a>(
     Ok((levels, decode(source, encoded, size - prefix)?))
 }
 
-fn payload<'a>(
+fn encode_payload<'a>(
     header: &mut PageHeader,
-    bytes: &'a [u8],
-    source: Codec,
+    levels: &'a [u8],
+    mut values: Cow<'_, [u8]>,
     mut target: Compression,
     split: Option<&mut Split>,
 ) -> Result<Body<'a>> {
-    let (levels, mut values) = decode_payload(header, bytes, source)?;
     if let Some(split) = split {
         values = Cow::Owned(split.transpose(header, levels, &values)?);
         // A V2 page can opt out of the column codec independently.
@@ -268,6 +269,7 @@ impl Counts {
 pub(super) enum Change {
     Copy,
     CheckedCopy,
+    Verify(Option<Compression>),
     Recompress(Compression),
     Split(Compression, Split),
 }
@@ -278,13 +280,19 @@ impl Change {
     }
 
     pub(super) fn selective(self) -> bool {
-        matches!(self, Self::Split(..) | Self::CheckedCopy)
+        matches!(self, Self::Split(..) | Self::CheckedCopy | Self::Verify(_))
     }
 }
 
 pub(super) enum Action<'a> {
-    Write(BufWriter<&'a mut File>, Change),
-    Inspect { verify: bool },
+    Write(
+        BufWriter<&'a mut File>,
+        Change,
+        Option<&'a mut IntegerPages>,
+    ),
+    Inspect {
+        verify: bool,
+    },
 }
 
 impl Action<'_> {
@@ -299,7 +307,7 @@ impl Action<'_> {
     ) -> Result<()> {
         let len = u64::try_from(header.compressed_page_size)?;
         match self {
-            Self::Write(out, change)
+            Self::Write(out, change, _)
                 if matches!(change, Change::Copy)
                     || matches!(change, Change::CheckedCopy) && header.crc.is_none() =>
             {
@@ -327,26 +335,35 @@ impl Action<'_> {
             // ARROW-10353: old parquet-cpp wrote false even for compressed pages.
             v2.is_compressed = Some(true);
         }
-        if let Self::Write(out, change) = self {
-            let (target, split) = match change {
-                Change::Copy | Change::CheckedCopy => {
-                    level_length(header)?;
-                    check_crc(header, bytes)?;
-                    out.write_all(buf)?;
-                    out.write_all(bytes)?;
-                    return Ok(());
-                }
-                Change::Recompress(codec) => (*codec, None),
-                Change::Split(codec, split) => (*codec, Some(split)),
-            };
-            let body = payload(header, bytes, source, target, split)?;
-            buf.clear();
-            header.write(&mut TCompactOutputProtocol::new(&mut *buf))?;
+        if let Self::Write(out, Change::Copy | Change::CheckedCopy, _) = self {
+            level_length(header)?;
+            check_crc(header, bytes)?;
             out.write_all(buf)?;
-            body.write_to(out)?;
-        } else {
-            decode_payload(header, bytes, source)?;
+            out.write_all(bytes)?;
+            return Ok(());
         }
+        let (levels, values) = decode_payload(header, bytes, source)?;
+        let Self::Write(out, change, trials) = self else {
+            return Ok(());
+        };
+        if let Some(pages) = trials {
+            pages.collect(header, levels, &values)?;
+        }
+        let (target, split) = match change {
+            Change::Recompress(codec) | Change::Verify(Some(codec)) => (*codec, None),
+            Change::Split(codec, split) => (*codec, Some(split)),
+            Change::Verify(None) => {
+                out.write_all(buf)?;
+                out.write_all(bytes)?;
+                return Ok(());
+            }
+            Change::Copy | Change::CheckedCopy => unreachable!(),
+        };
+        let body = encode_payload(header, levels, values, target, split)?;
+        buf.clear();
+        header.write(&mut TCompactOutputProtocol::new(&mut *buf))?;
+        out.write_all(buf)?;
+        body.write_to(out)?;
         Ok(())
     }
 }
@@ -387,10 +404,11 @@ pub(super) fn transfer(
 ) -> Result<usize> {
     let mut source = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
     let start = match &mut action {
-        Action::Write(out, _) => i64::try_from(out.stream_position()?)?,
+        Action::Write(out, _, _) => i64::try_from(out.stream_position()?)?,
         Action::Inspect { .. } => source,
     };
-    let selective = matches!(action, Action::Write(_, change) if change.selective());
+    let selective = matches!(action, Action::Write(_, change, _) if change.selective());
+    let check_size = selective || matches!(action, Action::Inspect { .. });
     let mut derived = (selective && index.is_none()).then(|| OffsetIndex::new(Vec::new(), None));
     let mut original_size = 0i64;
     let mut position = start;
@@ -418,6 +436,10 @@ pub(super) fn transfer(
         original_size = original_size
             .checked_add(header_size + i64::from(header.uncompressed_page_size))
             .context("uncompressed column size overflow")?;
+        ensure!(
+            !check_size || original_size <= meta.total_uncompressed_size,
+            "incorrect uncompressed column size"
+        );
         let first_row = counts.rows;
         let size = header_size + i64::from(header.compressed_page_size);
         let location = counts.check_page(&header, index.as_mut(), meta, source, size, position)?;
@@ -469,15 +491,14 @@ pub(super) fn transfer(
     }
     *index = index.take().or(derived);
     ensure!(
-        matches!(action, Action::Write(_, change) if !change.selective())
-            || original_size == meta.total_uncompressed_size,
+        !check_size || original_size == meta.total_uncompressed_size,
         "incorrect uncompressed column size"
     );
-    if let Action::Write(mut out, target) = action {
+    if let Action::Write(mut out, target, _) = action {
         match target {
-            Change::Recompress(codec) => meta.codec = codec.id(),
+            Change::Recompress(codec) | Change::Verify(Some(codec)) => meta.codec = codec.id(),
             Change::Split(_, split) => split.finish(meta)?,
-            Change::Copy | Change::CheckedCopy => {}
+            Change::Copy | Change::CheckedCopy | Change::Verify(None) => {}
         }
         meta.total_compressed_size = position - start;
         meta.total_uncompressed_size = raw_size;
@@ -499,7 +520,8 @@ mod tests {
         target: Compression,
     ) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        payload(header, data, source, target, None)?.write_to(&mut bytes)?;
+        let (levels, values) = decode_payload(header, data, source)?;
+        encode_payload(header, levels, values, target, None)?.write_to(&mut bytes)?;
         Ok(bytes)
     }
 

@@ -76,7 +76,7 @@ fn fixture(path: &Path, version: WriterVersion, first: i64, writer_tag: &str) ->
     Ok(())
 }
 
-fn footer(data: &[u8]) -> Result<(usize, FileMetaData)> {
+pub(super) fn footer(data: &[u8]) -> Result<(usize, FileMetaData)> {
     let trailer = data.len() - 8;
     let size = u32::from_le_bytes(data[trailer..trailer + 4].try_into()?) as usize;
     let start = trailer - size;
@@ -87,7 +87,7 @@ fn footer(data: &[u8]) -> Result<(usize, FileMetaData)> {
     Ok((start, meta))
 }
 
-fn save(path: &Path, mut bytes: Vec<u8>, meta: &FileMetaData) -> Result<()> {
+pub(super) fn save(path: &Path, mut bytes: Vec<u8>, meta: &FileMetaData) -> Result<()> {
     let start = bytes.len();
     meta.write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut bytes))?;
     bytes.extend(u32::try_from(bytes.len() - start)?.to_le_bytes());
@@ -96,18 +96,18 @@ fn save(path: &Path, mut bytes: Vec<u8>, meta: &FileMetaData) -> Result<()> {
     Ok(())
 }
 
-fn area(data: &[u8], start: Option<i64>, len: Option<i32>) -> &[u8] {
+pub(super) fn area(data: &[u8], start: Option<i64>, len: Option<i32>) -> &[u8] {
     let start = start.unwrap() as usize;
     &data[start..start + len.unwrap() as usize]
 }
 
-fn chunk<'a>(data: &'a [u8], column: &ColumnChunk) -> &'a [u8] {
+pub(super) fn chunk<'a>(data: &'a [u8], column: &ColumnChunk) -> &'a [u8] {
     let meta = column.meta_data.as_ref().unwrap();
     let start = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset) as usize;
     &data[start..start + meta.total_compressed_size as usize]
 }
 
-fn locations(data: &[u8], column: &ColumnChunk) -> Result<OffsetIndex> {
+pub(super) fn locations(data: &[u8], column: &ColumnChunk) -> Result<OffsetIndex> {
     Ok(OffsetIndex::read_from_in_protocol(
         &mut TCompactInputProtocol::new(
             area(data, column.offset_index_offset, column.offset_index_length),
@@ -116,13 +116,13 @@ fn locations(data: &[u8], column: &ColumnChunk) -> Result<OffsetIndex> {
     )?)
 }
 
-fn rows(path: &Path) -> Result<Vec<parquet::record::Row>> {
+pub(super) fn rows(path: &Path) -> Result<Vec<parquet::record::Row>> {
     Ok(SerializedFileReader::new(File::open(path)?)?
         .get_row_iter(None)?
         .collect::<parquet::errors::Result<_>>()?)
 }
 
-const fn select(row_group: usize, column: usize) -> Chunk {
+pub(super) const fn select(row_group: usize, column: usize) -> Chunk {
     Chunk { row_group, column }
 }
 

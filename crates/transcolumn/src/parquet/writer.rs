@@ -5,7 +5,7 @@ use super::format::{ColumnMetaData, FileMetaData, LogicalType, RowGroup, SchemaE
 
 // Readers select workarounds for all chunks in a file from one created_by tag.
 pub(super) struct Writer {
-    short_dictionary: bool,
+    pub(super) short_dictionary: bool,
     pub(super) legacy_v2: bool,
     legacy_sort_order: bool,
     legacy_binary_stats: bool,
