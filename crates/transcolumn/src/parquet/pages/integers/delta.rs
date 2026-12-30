@@ -32,11 +32,24 @@ pub(super) fn decode(
     width: usize,
     out: &mut Vec<i64>,
 ) -> Result<()> {
+    decode_stream(&mut data, count, width, out)?;
+    ensure!(data.is_empty(), "trailing delta data");
+    Ok(())
+}
+
+// BYTE_ARRAY pages concatenate one or two DELTA_BINARY_PACKED streams
+// with the raw payload, without storing the stream lengths separately.
+pub(super) fn decode_stream(
+    data: &mut &[u8],
+    count: usize,
+    width: usize,
+    out: &mut Vec<i64>,
+) -> Result<()> {
     if count == 0 && data.is_empty() {
         return Ok(());
     }
-    let block = usize::try_from(unsigned(&mut data)?)?;
-    let minis = usize::try_from(unsigned(&mut data)?)?;
+    let block = usize::try_from(unsigned(data)?)?;
+    let minis = usize::try_from(unsigned(data)?)?;
     ensure!(
         block > 0
             && block.is_multiple_of(128)
@@ -47,16 +60,16 @@ pub(super) fn decode(
     );
     let mini = block / minis;
     ensure!(
-        unsigned(&mut data)? == count as u64,
+        unsigned(data)? == count as u64,
         "incorrect delta value count"
     );
-    let mut value = signed(&mut data, width)?;
+    let mut value = signed(data, width)?;
     if count != 0 {
         out.push(value);
     }
     let mut remaining = count.saturating_sub(1);
     while remaining > 0 {
-        let min = signed(&mut data, width)?;
+        let min = signed(data, width)?;
         let widths = data.split_off(..minis).context("truncated delta widths")?;
         for &bits in widths {
             if remaining == 0 {
@@ -65,7 +78,7 @@ pub(super) fn decode(
             }
             ensure!(usize::from(bits) <= width * 8, "invalid delta width");
             let n = remaining.min(mini);
-            for offset in unpack(&mut data, bits, mini, n)? {
+            for offset in unpack(data, bits, mini, n)? {
                 let delta = min.wrapping_add(offset as i64);
                 value = narrow(value.wrapping_add(delta), width);
                 out.push(value);
@@ -73,7 +86,6 @@ pub(super) fn decode(
             remaining -= n;
         }
     }
-    ensure!(data.is_empty(), "trailing delta data");
     Ok(())
 }
 

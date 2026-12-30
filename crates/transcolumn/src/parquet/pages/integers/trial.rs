@@ -8,7 +8,7 @@ use polars_parquet_format::{
     thrift::protocol::TCompactOutputProtocol,
 };
 
-use super::{IntegerPages, Page, delta, dictionary::Dictionary};
+use super::{Page, TrialPages, Values, dictionary::Dictionary};
 use crate::parquet::{
     Compression,
     format::{ColumnChunk, ColumnMetaData, PageHeader, ThriftValue},
@@ -46,7 +46,7 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    fn new(pages: &IntegerPages) -> Self {
+    fn new(pages: &TrialPages) -> Self {
         let (total, candidate_limit) = if pages.smallest {
             (1536 << 20, 256 << 20)
         } else {
@@ -77,7 +77,7 @@ pub(in crate::parquet) fn choose(
     column: &mut ColumnChunk,
     index: &mut Option<OffsetIndex>,
     decision: Decision,
-    pages: Option<IntegerPages>,
+    pages: Option<TrialPages>,
 ) -> Result<IntegerChoice> {
     let baseline_bytes = cost(column, index.as_ref())?;
     let mut choice = IntegerChoice {
@@ -101,9 +101,15 @@ pub(in crate::parquet) fn choose(
         }
         Decision::Compare(encodings) => encodings,
     };
-    let mut pages = pages.context("missing integer pages")?;
-    pages.dictionary = None;
+    let mut pages = pages.context("missing trial pages")?;
     let meta = column.meta_data.as_ref().unwrap();
+    let skip = match &mut pages.values {
+        Values::Integers { dictionary, .. } => {
+            *dictionary = None;
+            None
+        }
+        Values::Bytes(values) => values.finish(meta, index.as_ref())?,
+    };
     let nulls = meta.num_values - i64::try_from(pages.values.len())?;
     ensure!(
         meta.statistics
@@ -112,7 +118,11 @@ pub(in crate::parquet) fn choose(
             .is_none_or(|n| n == nulls),
         "incorrect column statistics null count"
     );
-    if pages.values.is_empty() {
+    if skip.is_some() {
+        choice.skip_reason = skip;
+        return Ok(choice);
+    }
+    if pages.values.len() == 0 {
         choice.skip_reason = Some(SkipReason::AllNull);
         return Ok(choice);
     }
@@ -168,7 +178,7 @@ struct Candidate {
     bytes: Vec<u8>,
 }
 
-impl IntegerPages {
+impl TrialPages {
     fn compare(
         &self,
         column: &ColumnChunk,
@@ -227,13 +237,17 @@ impl IntegerPages {
         dictionary: Option<&Dictionary>,
         body: &mut Vec<u8>,
     ) {
-        let values = &self.values[page.start..page.start + page.count];
         if let Some(dict) = dictionary {
             dict.encode(page.start, page.count, body);
-        } else if let (Some(block), Some(minis)) = (trial.block_size, trial.mini_blocks) {
-            delta::encode(values, self.width, block, minis, body);
         } else {
-            super::encode_plain(values, self.width, body);
+            self.values
+                .slice(page.start..page.start + page.count)
+                .encode(
+                    trial.encoding,
+                    trial.block_size.unwrap_or(128),
+                    trial.mini_blocks.unwrap_or(4),
+                    body,
+                );
         }
     }
 
@@ -259,11 +273,10 @@ impl IntegerPages {
             if !self.allow_dictionary {
                 return Ok(None);
             }
-            let Some(dict) = Dictionary::build(&self.values, self.width) else {
+            let Some(dict) = self.values.slice(0..self.values.len()).dictionary() else {
                 return Ok(None);
             };
-            let mut header =
-                dictionary_header((dict.entries.len() / self.width) as i32, self.checksum);
+            let mut header = dictionary_header(dict.distinct as i32, self.checksum);
             meta.dictionary_page_offset = Some(start);
             if !append(
                 meta,

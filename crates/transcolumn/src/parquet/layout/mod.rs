@@ -40,8 +40,8 @@ pub(super) fn write_group(
     for (i, column) in group.columns.iter_mut().enumerate() {
         let mut pages = None;
         let change = match &write {
-            GroupWrite::Integers(requests, _) => {
-                pages = pages::IntegerPages::for_request(&requests[i], column)?;
+            GroupWrite::Trials(requests, _) => {
+                pages = pages::TrialPages::for_request(&requests[i], column)?;
                 requests[i].change
             }
             GroupWrite::Standard(target) => {
@@ -56,7 +56,7 @@ pub(super) fn write_group(
         };
         let mut index = write_chunk(input, out, column, change, group.num_rows, pages.as_mut())
             .with_context(|| format!("column {i}"))?;
-        if let GroupWrite::Integers(requests, report) = &mut write
+        if let GroupWrite::Trials(requests, report) = &mut write
             && let Some(decision) = requests[i].decision
         {
             // Older writers only record the filter length in its header.
@@ -92,7 +92,7 @@ fn write_chunk(
     column: &mut ColumnChunk,
     change: Change,
     rows: i64,
-    trials: Option<&mut pages::IntegerPages>,
+    trials: Option<&mut pages::TrialPages>,
 ) -> Result<Option<OffsetIndex>> {
     let mut index = check_chunk(input, column, rows)?;
     let meta = column.meta_data.as_mut().unwrap();

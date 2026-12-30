@@ -32,7 +32,7 @@ pub use integers::{
     IntegerBudget, IntegerChoice, IntegerEstimate, IntegerTrial, optimize_integers,
     optimize_integers_with_budget,
 };
-pub(super) use integers::{IntegerSelection, Request};
+pub(super) use integers::{Request, TrialSelection};
 pub(super) use rewrite::Selection;
 pub use rewrite::{Chunk, Rewrite, rewrite_byte_stream_split};
 
@@ -43,7 +43,7 @@ use polars_parquet_format::FieldRepetitionType;
 
 use super::format::{ColumnChunk, ColumnMetaData, RowGroup};
 use super::input::Input;
-use super::{Compression, layout};
+use super::{Compression, layout, writer};
 
 pub use super::format::{LogicalType, SchemaElement, Statistics};
 pub use polars_parquet_format::{CompressionCodec, ConvertedType, Encoding, TimeUnit, Type};
@@ -54,17 +54,21 @@ pub enum Mode {
     /// Retain page boundaries and encodings. No trials.
     #[default]
     Fast,
-    /// By default allow two trials (delta, dictionary) for chunks up to
+    /// By default allow two trials for chunks up to
     /// 1,048,576 values and 16 MiB of uncompressed pages.
     Balanced,
-    /// By default allow all three trials (delta, dictionary, plain) for
-    /// chunks up to 16,777,216 values and 256 MiB of uncompressed pages.
+    /// By default allow all encodings (three for integers, four for
+    /// byte arrays) for chunks up to 16,777,216 values and 256 MiB of
+    /// uncompressed pages.
     Smallest,
 }
 
 /// Maximum work admitted for trials on **one** column chunk. The counts
 /// exclude the baseline and validation. Bytes refer to the uncompressed
-/// encoded source pages including headers. This is separate from process memory.
+/// encoded source pages including headers. For BYTE_ARRAY, the same limit
+/// also applies to the total length of decoded values, counting duplicates.
+/// BYTE_ARRAY trials cap both limits at the Smallest defaults even
+/// with custom settings. This is separate from process memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrialLimits {
     pub max_trials: usize,
@@ -82,6 +86,11 @@ pub struct Options {
     pub limits: Option<TrialLimits>,
 }
 
+// Offsets into the byte arena are u32. Bound both the number of offsets
+// and the materialized bytes even when a caller passes unlimited trials.
+const SMALLEST_VALUES: u64 = 1 << 24;
+const SMALLEST_BYTES: u64 = 256 << 20;
+
 impl Options {
     fn trial_limits(self) -> Result<Option<TrialLimits>> {
         let defaults = match self.mode {
@@ -95,9 +104,9 @@ impl Options {
                 max_uncompressed_bytes: 16 << 20,
             },
             Mode::Smallest => TrialLimits {
-                max_trials: 3,
-                max_values: 1 << 24,
-                max_uncompressed_bytes: 256 << 20,
+                max_trials: 4,
+                max_values: SMALLEST_VALUES,
+                max_uncompressed_bytes: SMALLEST_BYTES,
             },
         };
         let limits = self.limits.unwrap_or(defaults);
@@ -129,7 +138,9 @@ pub enum SkipReason {
     UnsupportedType,
     ValueLimit,
     ByteLimit,
-    /// Too many data pages to retain for integer trials.
+    /// Legacy prefixes or writer-specific size statistics require the baseline.
+    IncompatibleWriter,
+    /// Too many data pages to retain for trials.
     PageLimit,
     /// Trial output would exceed the byte budget. Discard any partial winner.
     TrialByteLimit,
@@ -281,7 +292,7 @@ fn plan_column(
     )?;
     let meta = column.meta_data.unwrap();
     check_statistics(&meta, field)?;
-    let decision = decide(&meta, field, limits);
+    let decision = decide(&meta, field, limits, Some(input.writer()));
     Ok(ColumnPlan {
         path: meta.path_in_schema,
         source_codec: meta.codec,
@@ -344,7 +355,12 @@ fn check_statistics(meta: &ColumnMetaData, field: &SchemaElement) -> Result<()> 
     Ok(())
 }
 
-fn decide(meta: &ColumnMetaData, field: &SchemaElement, limits: Option<TrialLimits>) -> Decision {
+fn decide(
+    meta: &ColumnMetaData,
+    field: &SchemaElement,
+    limits: Option<TrialLimits>,
+    byte_writer: Option<&writer::Writer>,
+) -> Decision {
     use Decision::BaselineOnly;
     let Some(limits) = limits else {
         return BaselineOnly(SkipReason::Fast);
@@ -360,24 +376,63 @@ fn decide(meta: &ColumnMetaData, field: &SchemaElement, limits: Option<TrialLimi
     {
         return BaselineOnly(SkipReason::NestedOrRepeated);
     }
-    if !integer_or_time(field) {
-        return BaselineOnly(SkipReason::UnsupportedType);
-    }
+    let trials = match trial_encodings(meta, field, byte_writer) {
+        Ok(encodings) => encodings,
+        Err(reason) => return BaselineOnly(reason),
+    };
     if meta.statistics.as_ref().and_then(|s| s.null_count) == Some(meta.num_values) {
         return BaselineOnly(SkipReason::AllNull);
     }
-    if meta.num_values as u64 > limits.max_values {
+    let binary = meta.type_ == Type::BYTE_ARRAY;
+    if meta.num_values as u64 > limits.max_values
+        || binary && meta.num_values as u64 > SMALLEST_VALUES
+    {
         return BaselineOnly(SkipReason::ValueLimit);
     }
-    if meta.total_uncompressed_size as u64 > limits.max_uncompressed_bytes {
+    if meta.total_uncompressed_size as u64 > limits.max_uncompressed_bytes
+        || binary && meta.total_uncompressed_size as u64 > SMALLEST_BYTES
+    {
         return BaselineOnly(SkipReason::ByteLimit);
     }
-    const TRIALS: &[Encoding] = &[
-        Encoding::DELTA_BINARY_PACKED,
-        Encoding::RLE_DICTIONARY,
-        Encoding::PLAIN,
-    ];
-    Decision::Compare(&TRIALS[..limits.max_trials.min(TRIALS.len())])
+    Decision::Compare(&trials[..limits.max_trials.min(trials.len())])
+}
+
+fn trial_encodings(
+    meta: &ColumnMetaData,
+    field: &SchemaElement,
+    byte_writer: Option<&writer::Writer>,
+) -> Result<&'static [Encoding], SkipReason> {
+    let trials: &'static [Encoding] = if integer_or_time(field) {
+        &[
+            Encoding::DELTA_BINARY_PACKED,
+            Encoding::RLE_DICTIONARY,
+            Encoding::PLAIN,
+        ]
+    } else if let Some(writer) = byte_writer
+        && field.type_ == Some(Type::BYTE_ARRAY)
+        && matches!(field.converted_type, None | Some(ConvertedType::UTF8))
+        && matches!(field.logical_type, None | Some(LogicalType::String(_)))
+    {
+        if writer.modern_java {
+            &[
+                Encoding::DELTA_BYTE_ARRAY,
+                Encoding::RLE_DICTIONARY,
+                Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                Encoding::PLAIN,
+            ]
+        } else if writer::uses_delta_bytes(meta) {
+            return Err(SkipReason::IncompatibleWriter);
+        } else {
+            &[
+                Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                Encoding::RLE_DICTIONARY,
+                Encoding::PLAIN,
+            ]
+        }
+    } else {
+        return Err(SkipReason::UnsupportedType);
+    };
+    Ok(trials)
 }
 
 fn integer_or_time(field: &SchemaElement) -> bool {

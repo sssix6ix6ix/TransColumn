@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 use super::format::{FileMetaData, RowGroup, ThriftValue};
 use super::input::Input;
 use super::writer::Writer;
-use super::{layout, metadata, optimization::IntegerSelection, transform::GroupWrite};
+use super::{layout, metadata, optimization::TrialSelection, transform::GroupWrite};
 
 pub(super) struct Part {
     file: NamedTempFile,
@@ -55,12 +55,12 @@ impl Part {
         Ok(!self.footer.row_groups.is_empty() && target_bytes.is_some_and(|limit| total > limit))
     }
 
-    pub(super) fn allows_dictionary(&self, input: &Input) -> bool {
+    pub(super) fn output_writer(&self, input: &Input) -> Writer {
         // The first group determines created_by, even after empty inputs.
         if self.footer.row_groups.is_empty() {
-            !input.writer().short_dictionary
+            *input.writer()
         } else {
-            !Writer::parse(self.footer.created_by.as_deref()).short_dictionary
+            Writer::parse(self.footer.created_by.as_deref())
         }
     }
 
@@ -73,22 +73,21 @@ impl Part {
         input: &mut Input,
         group: RowGroup,
         row_group: usize,
-        selection: &mut IntegerSelection,
+        selection: &mut TrialSelection,
         limit: u64,
     ) -> Result<Option<Self>> {
         if self.footer.row_groups.is_empty() {
-            let write =
-                selection.prepare(input, &group, row_group, self.allows_dictionary(input))?;
+            let write = selection.prepare(input, &group, row_group, self.output_writer(input))?;
             self.append(input, group, write)?;
             return Ok(None);
         }
         let mut next = Self::new(parent, input)?;
-        let write = selection.prepare(input, &group, row_group, next.allows_dictionary(input))?;
+        let write = selection.prepare(input, &group, row_group, next.output_writer(input))?;
         next.append(input, group, write)?;
         let group = &next.footer.row_groups[0];
         let incompatible = self.footer.created_by != next.footer.created_by
             && (!input.writer().compatible_with(&self.footer, group)
-                || (!self.allows_dictionary(input)
+                || (self.output_writer(input).short_dictionary
                     && group.columns.iter().any(|c| {
                         c.meta_data
                             .as_ref()
@@ -137,7 +136,7 @@ impl Part {
         // input had any page index, avoid charging for entirely new indexes.
         self.keep_indexes |= match write {
             GroupWrite::Packed { keep_indexes } => keep_indexes,
-            GroupWrite::Integers(..) => group
+            GroupWrite::Trials(..) => group
                 .columns
                 .iter()
                 .any(|c| c.offset_index_offset.is_some() || c.column_index_offset.is_some()),
@@ -167,7 +166,7 @@ impl Part {
 
     pub(super) fn finish(
         mut self,
-        selection: Option<&mut IntegerSelection>,
+        selection: Option<&mut TrialSelection>,
     ) -> Result<tempfile::TempPath> {
         if self.footer.num_rows != self.source_rows {
             metadata::check_no_virtual_index(self.footer.key_value_metadata.as_deref())?;

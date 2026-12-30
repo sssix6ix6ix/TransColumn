@@ -1,7 +1,7 @@
 mod compression;
 mod integers;
 mod split;
-pub(super) use integers::{IntegerPages, choose, chunk_bytes};
+pub(super) use integers::{TrialPages, choose, chunk_bytes};
 
 pub use compression::Compression;
 use compression::decode;
@@ -285,14 +285,8 @@ impl Change {
 }
 
 pub(super) enum Action<'a> {
-    Write(
-        BufWriter<&'a mut File>,
-        Change,
-        Option<&'a mut IntegerPages>,
-    ),
-    Inspect {
-        verify: bool,
-    },
+    Write(BufWriter<&'a mut File>, Change, Option<&'a mut TrialPages>),
+    Inspect { verify: bool },
 }
 
 impl Action<'_> {

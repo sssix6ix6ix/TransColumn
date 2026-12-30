@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 
-use super::{Chunk, IntegerBudget, IntegerChoice, IntegerSelection, Mode, Options, SkipReason};
+use super::{Chunk, IntegerBudget, IntegerChoice, Mode, Options, SkipReason, TrialSelection};
 use crate::parquet::{compact_inputs, transform};
 
 /// The input and output layout. Only Convert accepts an explicit codec.
@@ -47,7 +47,7 @@ pub struct Report {
     pub choices: BTreeMap<Chunk, IntegerChoice>,
 }
 
-/// Optimize selected integer and time chunks (all for `None`). Stage Fast
+/// Optimize flat integer, time, string and binary chunks (all for `None`). Stage Fast
 /// with the same inputs, requested codec and split target. Balanced and
 /// Smallest also stage a complete candidate using the same per-chunk limits
 /// as [super::optimize_integers_with_budget]. Only strict savings win.
@@ -86,6 +86,7 @@ pub fn optimize(
                 options,
                 selected,
                 budget,
+                true,
             )
         }
         Operation::Convert | Operation::Merge => {
@@ -93,7 +94,15 @@ pub fn optimize(
                 operation == Operation::Merge || inputs.len() == 1,
                 "convert requires one input file"
             );
-            run(inputs, output.as_ref(), None, options, selected, budget)
+            run(
+                inputs,
+                output.as_ref(),
+                None,
+                options,
+                selected,
+                budget,
+                true,
+            )
         }
     }
 }
@@ -105,8 +114,9 @@ pub(super) fn run(
     options: Options,
     selected: Option<&[Chunk]>,
     budget: IntegerBudget,
+    include_bytes: bool,
 ) -> Result<Report> {
-    let requested = IntegerSelection::new(options, selected, budget)?;
+    let requested = TrialSelection::new(options, selected, budget, include_bytes)?;
     let (mut fast, mut trials) = if options.mode == Mode::Fast {
         (requested, None)
     } else {
@@ -115,14 +125,14 @@ pub(super) fn run(
             ..Options::default()
         };
         (
-            IntegerSelection::new(fast, selected, IntegerBudget::default())?,
+            TrialSelection::new(fast, selected, IntegerBudget::default(), include_bytes)?,
             Some(requested),
         )
     };
     let (baseline, candidate) = transform::stage(
         inputs,
         output,
-        transform::Operation::Integers(&mut fast),
+        transform::Operation::Optimize(&mut fast),
         target,
         trials.as_mut(),
     )?;
