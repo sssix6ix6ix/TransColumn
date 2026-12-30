@@ -7,7 +7,7 @@ use tempfile::NamedTempFile;
 
 use super::format::{FileMetaData, RowGroup, ThriftValue};
 use super::input::Input;
-use super::{layout, metadata, transform::GroupWrite};
+use super::{layout, metadata, optimization::IntegerSelection, transform::GroupWrite};
 
 pub(super) struct Part {
     file: NamedTempFile,
@@ -92,7 +92,10 @@ impl Part {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<tempfile::TempPath> {
+    pub(super) fn finish(
+        mut self,
+        selection: Option<&mut IntegerSelection>,
+    ) -> Result<tempfile::TempPath> {
         if self.footer.num_rows != self.source_rows {
             metadata::check_no_virtual_index(self.footer.key_value_metadata.as_deref())?;
         }
@@ -108,6 +111,9 @@ impl Part {
             groups,
             self.keep_indexes,
         )?;
+        if let Some(selection) = selection {
+            selection.record_sizes(groups)?;
+        }
         let mut footer = Vec::new();
         self.footer
             .write(&mut TCompactOutputProtocol::new(&mut footer))?;

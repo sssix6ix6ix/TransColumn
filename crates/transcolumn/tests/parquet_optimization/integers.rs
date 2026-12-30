@@ -17,7 +17,8 @@ use parquet::{
 use transcolumn::{
     Compression, merge,
     parquet_optimization::{
-        Encoding, Mode, Options, SkipReason, TrialLimits, optimize_integers, plan,
+        Encoding, IntegerBudget, Mode, Options, SkipReason, TrialLimits, optimize_integers,
+        optimize_integers_with_budget, plan,
     },
 };
 
@@ -152,6 +153,29 @@ fn per_group_choices_preserve_pages_indexes_filters_and_annotations() -> Result<
             let new = &after.row_groups[key.row_group].columns[key.column];
             let left = old.meta_data.as_ref().unwrap();
             let right = new.meta_data.as_ref().unwrap();
+            let mut metadata = Vec::new();
+            new.write_to_out_protocol(
+                &mut polars_parquet_format::thrift::protocol::TCompactOutputProtocol::new(
+                    &mut metadata,
+                ),
+            )?;
+            assert_eq!(
+                choice.written_bytes,
+                chunk(&dst, new).len() as u64
+                    + new.offset_index_length.unwrap() as u64
+                    + new.column_index_length.unwrap() as u64
+                    + right.bloom_filter_length.unwrap() as u64
+                    + metadata.len() as u64,
+            );
+            assert_eq!(choice.sampled_values, 0);
+            assert_eq!(
+                choice.trial_bytes,
+                choice
+                    .trials
+                    .iter()
+                    .filter_map(|t| t.page_bytes)
+                    .sum::<u64>()
+            );
             assert_eq!(left.statistics, right.statistics);
             assert_eq!(left.size_statistics, right.size_statistics);
             assert_eq!(
@@ -199,6 +223,234 @@ fn per_group_choices_preserve_pages_indexes_filters_and_annotations() -> Result<
         assert!(second.values().all(|v| v.encoding.is_none()));
         assert_eq!(fs::read(&again)?, dst);
     }
+    Ok(())
+}
+
+fn write_groups(
+    input: &Path,
+    props: WriterProperties,
+    groups: impl IntoIterator<Item = Vec<i64>>,
+) -> Result<()> {
+    let schema = parse_message_type("message test { REQUIRED INT64 x; }")?;
+    let mut writer = SerializedFileWriter::new(File::create(input)?, schema.into(), props.into())?;
+    for values in groups {
+        let mut group = writer.next_row_group()?;
+        let mut column = group.next_column()?.unwrap();
+        column
+            .typed::<Int64Type>()
+            .write_batch(&values, None, None)?;
+        column.close()?;
+        group.close()?;
+    }
+    writer.close()?;
+    Ok(())
+}
+
+#[test]
+fn balanced_samples_each_group_and_checks_its_predictions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [input, a, b, c] = ["source", "a", "b", "c"].map(|n| dir.path().join(n));
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+        .build();
+    write_groups(
+        &input,
+        props,
+        [
+            vec![i64::MIN],
+            (0..16_384)
+                .map(|i| if i % 1000 < 50 { hash(i) } else { i as i64 })
+                .collect(),
+            [i64::MIN, 12, i64::MAX].repeat(4096),
+            (0..8192).map(hash).collect(),
+            vec![7; 8192],
+        ],
+    )?;
+    let run = |path: &Path, seed| {
+        optimize_integers_with_budget(
+            &[&input],
+            path,
+            options(Mode::Balanced),
+            None,
+            IntegerBudget {
+                seed,
+                ..Default::default()
+            },
+        )
+    };
+    let report = run(&a, 123)?;
+    assert_eq!(report, run(&b, 123)?);
+    assert_eq!(fs::read(&a)?, fs::read(&b)?);
+    let other = run(&c, 987)?;
+    assert_ne!(
+        report[&select(1, 0)].estimates,
+        other[&select(1, 0)].estimates
+    );
+    assert_eq!(rows(&input)?, rows(&a)?);
+    // The sample misses fixed overhead. The actual comparison must still
+    // reject every candidate for the single-value group.
+    let tiny = &report[&select(0, 0)];
+    assert_eq!(tiny.sampled_values, 1);
+    assert!(!tiny.trials.is_empty());
+    assert_eq!(tiny.encoding, None);
+    assert_eq!(tiny.bytes, tiny.baseline_bytes);
+    assert_eq!(
+        report[&select(1, 0)].encoding,
+        Some(Encoding::DELTA_BINARY_PACKED)
+    );
+    assert_eq!(
+        report[&select(2, 0)].encoding,
+        Some(Encoding::RLE_DICTIONARY)
+    );
+    let noise = &report[&select(3, 0)];
+    assert_eq!(noise.skip_reason, Some(SkipReason::NoPredictedGain));
+    assert!(noise.trials.is_empty());
+    let constant = &report[&select(4, 0)];
+    assert_eq!(constant.estimates.len(), 2);
+    assert_eq!(constant.trials.len(), 1);
+    assert!(constant.estimates[1].estimated_payload_bytes < constant.baseline_bytes);
+    assert!(constant.estimates[1].estimated_payload_bytes > constant.trials[0].page_bytes.unwrap());
+    for (key, choice) in report {
+        assert!(choice.decoded && choice.trials.len() <= 2);
+        assert_eq!(
+            choice.sampled_values,
+            if key.row_group == 0 { 1 } else { 4096 }
+        );
+        assert_eq!(
+            choice.trial_bytes,
+            choice
+                .trials
+                .iter()
+                .filter_map(|t| t.page_bytes)
+                .sum::<u64>()
+                + choice.estimates.iter().map(|e| e.sample_bytes).sum::<u64>()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn byte_budget_is_inclusive_and_discards_partial_winners() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [input, fast, full] = ["source", "fast", "full"].map(|n| dir.path().join(n));
+    fixture(&input, WriterVersion::PARQUET_1_0, Source::PLAIN)?;
+    let target = Some(Compression::Snappy);
+    let settings = Options {
+        compression: target,
+        ..options(Mode::Smallest)
+    };
+    let selected = [select(0, 0)];
+    let key = selected[0];
+    optimize_integers(
+        &[&input],
+        &fast,
+        Options {
+            compression: target,
+            ..Options::default()
+        },
+        None,
+    )?;
+    let report = optimize_integers(&[&input], &full, settings, Some(&selected))?;
+    let choice = &report[&key];
+    assert!(choice.trials[0].bytes.unwrap() < choice.baseline_bytes);
+    for (i, limit) in [
+        0,
+        choice.trials[0].page_bytes.unwrap(),
+        choice.trial_bytes - 1,
+        choice.trial_bytes,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = dir.path().join(i.to_string());
+        let budget = IntegerBudget {
+            max_trial_bytes: Some(limit),
+            ..Default::default()
+        };
+        let actual =
+            optimize_integers_with_budget(&[&input], &output, settings, Some(&selected), budget)?;
+        let actual = &actual[&key];
+        assert!(actual.trial_bytes <= limit);
+        if limit == choice.trial_bytes {
+            assert_eq!(actual, choice);
+            assert_eq!(fs::read(&output)?, fs::read(&full)?);
+        } else {
+            assert_eq!(actual.skip_reason, Some(SkipReason::TrialByteLimit));
+            assert_eq!(actual.decoded, limit > 0);
+            assert_eq!(actual.encoding, None);
+            assert_eq!(actual.bytes, actual.baseline_bytes);
+            assert_eq!(fs::read(&output)?, fs::read(&fast)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exhausted_budget_does_not_suppress_validation_or_enable_fast_trials() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [input, output] = ["source", "out"].map(|n| dir.path().join(n));
+    super::fixture(
+        &input,
+        Codec::GZIP(Default::default()),
+        WriterVersion::PARQUET_1_0,
+        &[&[1, 1]],
+    )?;
+    let reader = SerializedFileReader::new(File::open(&input)?)?;
+    let (start, len) = reader.metadata().row_group(0).column(4).byte_range();
+    let mut bytes = fs::read(&input)?;
+    bytes[(start + len - 8) as usize] ^= 1;
+    fs::write(&input, &bytes)?;
+    for mode in [Mode::Fast, Mode::Balanced, Mode::Smallest] {
+        let budget = IntegerBudget {
+            max_trial_bytes: Some(0),
+            ..Default::default()
+        };
+        let error = optimize_integers_with_budget(&[&input], &output, options(mode), None, budget)
+            .unwrap_err();
+        let reason = if mode == Mode::Fast {
+            "fast mode"
+        } else {
+            "GZIP"
+        };
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert_eq!(fs::read(&input)?, bytes);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn balanced_charges_the_full_dictionary_and_limits_tiny_pages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [input, output] = ["source", "out"].map(|n| dir.path().join(n));
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(1)
+        .set_write_batch_size(1)
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Chunk)
+        .build();
+    let groups = [8192, 8193].map(|n| (0..n).map(|i| if i < 2048 { i } else { 0 }).collect());
+    write_groups(&input, props, groups)?;
+    let src = fs::read(&input)?;
+    let (start, mut meta) = footer(&src)?;
+    let first = meta.row_groups[0].columns[0].meta_data.as_mut().unwrap();
+    first.statistics.as_mut().unwrap().distinct_count = Some(2048);
+    save(&input, src[..start].to_vec(), &meta)?;
+    let report = optimize_integers(&[&input], &output, options(Mode::Balanced), None)?;
+    // Only a quarter of the sample is distinct. The footer records 2048
+    // entries, so the dictionary alone needs 16 KiB before adding IDs.
+    let first = &report[&select(0, 0)];
+    let dict = first
+        .estimates
+        .iter()
+        .find(|e| e.encoding == Encoding::RLE_DICTIONARY)
+        .unwrap();
+    assert!(dict.sample_bytes < 16 << 10 && dict.estimated_payload_bytes > 16 << 10);
+    let last = &report[&select(1, 0)];
+    assert_eq!(last.skip_reason, Some(SkipReason::PageLimit));
+    assert!(last.decoded && last.trials.is_empty() && last.trial_bytes == 0);
+    assert_eq!(rows(&input)?, rows(&output)?);
     Ok(())
 }
 

@@ -58,6 +58,11 @@ pub(super) fn write_group(
         if let GroupWrite::Integers(requests, report) = &mut write
             && let Some(decision) = requests[i].decision
         {
+            // Older writers only record the filter length in its header.
+            let meta = column.meta_data.as_mut().unwrap();
+            if meta.bloom_filter_offset.is_some() && meta.bloom_filter_length.is_none() {
+                bloom_filter::process(input, None, meta)?;
+            }
             let choice = pages::choose(out, column, &mut index, decision, pages)
                 .with_context(|| format!("column {i}"))?;
             report.insert(requests[i].key, choice);

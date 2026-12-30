@@ -9,9 +9,30 @@ use crate::parquet::{
     format::RowGroup,
     input::Input,
     layout,
-    pages::Change,
+    pages::{Change, chunk_bytes},
     transform::{GroupWrite, Operation, transform},
 };
+
+/// Additional per-chunk limits for [optimize_integers_with_budget].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IntegerBudget {
+    /// Seed for Balanced's stratified sample. The default is zero.
+    pub seed: u64,
+    /// Maximum compressed bytes accepted across samples and whole-chunk
+    /// trials, excluding the baseline. Defaults to 32 MiB for Balanced and
+    /// 1,536 MiB for Smallest. Zero disables decoding and trials, keeping
+    /// page validation. Fast rejects explicit budget settings.
+    pub max_trial_bytes: Option<u64>,
+}
+
+/// Balanced's projection from compressed non-null values. This excludes
+/// levels, page headers and indexes and is only used to shortlist trials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegerEstimate {
+    pub encoding: Encoding,
+    pub sample_bytes: u64,
+    pub estimated_payload_bytes: u64,
+}
 
 /// One trial on the whole chunk, after compression. A dictionary larger
 /// than 1 MiB of PLAIN entries or incompatible with a legacy parquet-mr
@@ -21,6 +42,9 @@ pub struct IntegerTrial {
     pub encoding: Encoding,
     pub block_size: Option<usize>,
     pub mini_blocks: Option<usize>,
+    /// Measured compressed pages including headers and any dictionary.
+    pub page_bytes: Option<u64>,
+    /// Local cost including indexes, Bloom filter and column metadata.
     pub bytes: Option<u64>,
 }
 
@@ -38,6 +62,17 @@ pub struct IntegerChoice {
     pub mini_blocks: Option<usize>,
     pub baseline_bytes: u64,
     pub bytes: u64,
+    /// Actual local cost after final relocation and index retention.
+    /// Excludes shared row-group and file metadata.
+    pub written_bytes: u64,
+    /// Whether the chunk's integer values were decoded for trials.
+    pub decoded: bool,
+    pub sampled_values: usize,
+    pub estimates: Vec<IntegerEstimate>,
+    /// Compressed samples and complete trial pages accepted into memory,
+    /// including discarded trials and excluding baseline and final writes.
+    /// One more sample or page can be compressed and rejected at the limit.
+    pub trial_bytes: u64,
     pub skip_reason: Option<SkipReason>,
     pub trials: Vec<IntegerTrial>,
 }
@@ -49,8 +84,9 @@ pub struct IntegerChoice {
 ///
 /// Each admitted chunk is decoded once. Trials reuse page boundaries,
 /// definition levels and statistics. The work limits from [super::plan]
-/// count distinct encodings. Balanced tries 128 deltas per block in four
-/// mini-blocks. Smallest also tries 256 and 1024 deltas in four mini-blocks
+/// count distinct encodings. Balanced samples up to 4,096 non-null values
+/// and tries promising encodings with 128 deltas in four mini-blocks.
+/// Smallest also tries 256 and 1024 deltas in four mini-blocks
 /// and 128 deltas in one mini-block.
 /// Chunks outside the limits keep their baseline. Fast never decodes values.
 /// A read, validation or write failure aborts the operation. The destination
@@ -61,6 +97,24 @@ pub fn optimize_integers(
     options: Options,
     selected: Option<&[Chunk]>,
 ) -> Result<BTreeMap<Chunk, IntegerChoice>> {
+    optimize_integers_with_budget(inputs, output, options, selected, IntegerBudget::default())
+}
+
+/// Like [optimize_integers], with an explicit sampling seed and byte budget.
+/// Only the current chunk's decoded values, current trial and best candidate
+/// are retained. If a limit is reached the entire chunk keeps its baseline,
+/// including the requested compression. Errors always abort the operation.
+pub fn optimize_integers_with_budget(
+    inputs: &[impl AsRef<Path>],
+    output: impl AsRef<Path>,
+    options: Options,
+    selected: Option<&[Chunk]>,
+    budget: IntegerBudget,
+) -> Result<BTreeMap<Chunk, IntegerChoice>> {
+    ensure!(
+        options.mode != Mode::Fast || budget == IntegerBudget::default(),
+        "fast mode does not run trials"
+    );
     let pending = selected.map(|chunks| chunks.iter().copied().collect::<BTreeSet<_>>());
     ensure!(
         pending.as_ref().map(BTreeSet::len) == selected.map(<[Chunk]>::len),
@@ -68,6 +122,7 @@ pub fn optimize_integers(
     );
     let mut selection = IntegerSelection {
         options,
+        budget,
         limits: options.trial_limits()?,
         pending,
         allow_dictionary: true,
@@ -79,6 +134,7 @@ pub fn optimize_integers(
 
 pub(in crate::parquet) struct IntegerSelection {
     options: Options,
+    budget: IntegerBudget,
     limits: Option<TrialLimits>,
     pending: Option<BTreeSet<Chunk>>,
     allow_dictionary: bool,
@@ -91,6 +147,7 @@ pub(in crate::parquet) struct Request {
     pub change: Change,
     pub optional: bool,
     pub smallest: bool,
+    pub budget: IntegerBudget,
     pub allow_dictionary: bool,
 }
 
@@ -122,10 +179,16 @@ impl IntegerSelection {
             };
             requests.push(Request {
                 key,
-                decision: selected.then(|| super::decide(meta, field, self.limits)),
+                decision: selected.then(|| match super::decide(meta, field, self.limits) {
+                    Decision::Compare(_) if self.budget.max_trial_bytes == Some(0) => {
+                        Decision::BaselineOnly(SkipReason::TrialByteLimit)
+                    }
+                    decision => decision,
+                }),
                 change,
                 optional: field.repetition_type == Some(FieldRepetitionType::OPTIONAL),
                 smallest: self.options.mode == Mode::Smallest,
+                budget: self.budget,
                 allow_dictionary: self.allow_dictionary,
             });
         }
@@ -135,6 +198,13 @@ impl IntegerSelection {
     pub(in crate::parquet) fn check_complete(&self) -> Result<()> {
         if let Some(key) = self.pending.as_ref().and_then(BTreeSet::first) {
             anyhow::bail!("chunk out of range: {key:?}");
+        }
+        Ok(())
+    }
+
+    pub(in crate::parquet) fn record_sizes(&mut self, groups: &[RowGroup]) -> Result<()> {
+        for (key, choice) in &mut self.report {
+            choice.written_bytes = chunk_bytes(&groups[key.row_group].columns[key.column])?;
         }
         Ok(())
     }
