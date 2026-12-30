@@ -1,5 +1,9 @@
 #![cfg(feature = "pg-copy-arrow")]
 
+#[cfg(feature = "ipc")]
+#[path = "pg_copy_arrow/routing.rs"]
+mod routing;
+
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -9,7 +13,9 @@ use arrow_array::{
     types::{Decimal128Type, Int32Type, Int64Type, TimestampMicrosecondType, UInt8Type},
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit, extension::Uuid};
-use transcolumn::pg_copy::{CHUNK_SIZE, inet_field, macaddr_field, read_binary_copy_batches};
+use transcolumn::pg_copy::{
+    CHUNK_SIZE, binary_copy_reader, inet_field, macaddr_field, read_binary_copy_batches,
+};
 
 // PostgreSQL 16.2 output of fixtures/pg_copy_fixed.sql.
 const SAMPLE: &[u8] = include_bytes!("fixtures/pg_copy_fixed.bin");
@@ -587,4 +593,68 @@ fn drops_unfinished_batch_on_truncation_and_propagates_callback_errors() {
     assert_eq!(rows, 6);
     let err = read_binary_copy_batches(SAMPLE, schema(), 3, |_| bail!("stop")).unwrap_err();
     assert_eq!(err.root_cause().to_string(), "stop");
+}
+
+#[test]
+fn pull_reader_is_lazy_and_stops_after_the_first_error() -> Result<()> {
+    use arrow_array::RecordBatchReader;
+    use std::{
+        cell::Cell,
+        io::{self, Read},
+    };
+
+    struct Input<'a>(&'a Cell<usize>);
+    impl Read for Input<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            // Supply exactly the first row. A second request must only happen
+            // if the consumer asks for another batch.
+            let n = HEADER.len() + 2 + 4 * 4 + 4 + 8 + 1 + 16;
+            self.0.set(self.0.get() + 1);
+            match self.0.get() {
+                1 => (&SAMPLE[..n]).read(bytes),
+                2 => Err(io::Error::other("read failed")),
+                _ => panic!("retried failed read"),
+            }
+        }
+    }
+
+    let calls = Cell::new(0);
+    let mut reader = binary_copy_reader(Input(&calls), schema(), 1)?;
+    assert_eq!(reader.schema(), schema());
+    assert_eq!(calls.get(), 0);
+    assert_eq!(reader.next().unwrap()?, batches(10)?[0].slice(0, 1));
+    assert_eq!(calls.get(), 1);
+    assert!(reader.next().unwrap().is_err());
+    assert!(reader.next().is_none());
+    assert_eq!(calls.get(), 2);
+    Ok(())
+}
+
+#[test]
+fn pull_reader_limits_payload_and_reports_the_declared_column() -> Result<()> {
+    let mut input = HEADER.to_vec();
+    append_row(&mut input, &[&vec![0; 8 << 20]]);
+    append_row(&mut input, &[b""]);
+    input.extend((-1i16).to_be_bytes());
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "blob",
+        DataType::Binary,
+        false,
+    )]));
+    let mut reader = binary_copy_reader(input.as_slice(), schema, usize::MAX)?;
+    assert_eq!(reader.next().unwrap()?.num_rows(), 1);
+    assert_eq!(reader.next().unwrap()?.num_rows(), 1);
+    assert!(reader.next().is_none());
+
+    let wrong = Arc::new(Schema::new(vec![
+        Field::new("i", DataType::Int32, true),
+        Field::new("bad", DataType::Int32, true),
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("id", DataType::Binary, true),
+    ]));
+    let mut reader = binary_copy_reader(SAMPLE, wrong, 1)?;
+    let error = reader.next().unwrap().unwrap_err();
+    assert!(error.to_string().contains("row 1, column 2"), "{error}");
+    assert!(reader.next().is_none());
+    Ok(())
 }

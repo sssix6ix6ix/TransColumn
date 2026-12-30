@@ -28,6 +28,8 @@ pub struct Adapter {
 pub enum Writer {
     Parquet,
     IpcFile,
+    #[cfg(feature = "vortex")]
+    Vortex,
     Adapter {
         check_schema: fn(&Schema) -> Result<()>,
         write: fn(Box<dyn RecordBatchReader>, &mut File) -> Result<()>,
@@ -35,8 +37,8 @@ pub enum Writer {
 }
 
 impl Format {
-    /// Independent batch reader. Pair-specific operations are listed by
-    /// [`Format::to`] even if there is no general reader or writer.
+    /// Reader for a self-describing file. Use [`Format::to`] with [`super::Options`]
+    /// for inputs requiring an external schema, such as PostgreSQL COPY.
     pub fn reader(self) -> Option<Reader> {
         match self {
             Self::IpcFile => Some(|path| Ok(Box::new(ipc::open_ipc(path)?))),
@@ -50,6 +52,8 @@ impl Format {
         match self {
             Self::IpcFile => Some(Writer::IpcFile),
             Self::Parquet => Some(Writer::Parquet),
+            #[cfg(feature = "vortex")]
+            Self::Vortex => Some(Writer::Vortex),
             Self::Adapter(adapter) => adapter.writer,
             _ => None,
         }
@@ -86,6 +90,24 @@ impl Writer {
                     })
                 })
             }
+            #[cfg(feature = "vortex")]
+            Self::Vortex => {
+                Target::Vortex.check_schema(&schema)?;
+                let encoded = schema.fields().iter().any(|field| {
+                    matches!(
+                        field.data_type(),
+                        DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+                    )
+                });
+                let route = if encoded {
+                    Route::VortexEncodings
+                } else {
+                    Route::Arrow
+                };
+                Plan::new(route, move |out| {
+                    crate::ipc_vortex::write_vortex(reader, out)
+                })
+            }
             Self::Adapter {
                 check_schema,
                 write,
@@ -100,25 +122,4 @@ impl Writer {
             }
         })
     }
-}
-
-#[cfg(feature = "vortex")]
-pub(super) fn ipc_to_vortex(input: &Path) -> Result<Plan> {
-    let reader = ipc::open_ipc(input)?;
-    let schema = reader.schema();
-    Target::Vortex.check_schema(&schema)?;
-    let encoded = schema.fields().iter().any(|field| {
-        matches!(
-            field.data_type(),
-            DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-        )
-    });
-    let route = if encoded {
-        Route::VortexEncodings
-    } else {
-        Route::Arrow
-    };
-    Ok(Plan::new(route, move |output| {
-        crate::ipc_vortex::write_vortex(reader, output)
-    }))
 }

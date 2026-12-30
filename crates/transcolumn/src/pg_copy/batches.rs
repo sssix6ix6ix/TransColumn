@@ -1,13 +1,13 @@
-use super::{CopyEvent, network, read_binary_copy};
+use super::{CopyEvent, CopyRows, network};
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{
-    ArrayRef, RecordBatch, RecordBatchOptions, StringArray,
+    ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader, StringArray,
     builder::{
         ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal128Builder, FixedSizeBinaryBuilder,
         Int32Builder, Int64Builder, StructBuilder, TimestampMicrosecondBuilder,
     },
 };
-use arrow_schema::{DataType, Field, SchemaRef, TimeUnit, extension::Uuid};
+use arrow_schema::{ArrowError, DataType, Field, SchemaRef, TimeUnit, extension::Uuid};
 use std::{
     io::{Read, Write},
     sync::Arc,
@@ -26,7 +26,7 @@ use std::{
 /// Each variable-width column must fit within i32::MAX bytes of values per batch.
 /// The schema, including nullability, is preserved. Legacy rows with OIDs are rejected.
 ///
-/// Returns the total row count. No empty batches are emitted. As with [`read_binary_copy`],
+/// Returns the total row count. No empty batches are emitted. As with [`super::read_binary_copy`],
 /// a later error may follow successful callbacks. Publish output only after success.
 pub fn read_binary_copy_batches(
     input: impl Read,
@@ -44,49 +44,114 @@ pub(super) fn read_batches(
     target_bytes: usize,
     mut emit: impl FnMut(RecordBatch) -> Result<()>,
 ) -> Result<u64> {
-    ensure!(batch_size > 0, "COPY batch size must be positive");
-    let mut columns = schema
-        .fields()
-        .iter()
-        .map(|field| Column::new(field).with_context(|| format!("COPY column {}", field.name())))
-        .collect::<Result<Vec<_>>>()?;
-    let mut rows = 0;
-    let mut bytes = 0usize;
-    let total = read_binary_copy(input, schema.fields(), |event| {
-        match event {
-            CopyEvent::Field {
-                index,
-                column,
-                data,
-                remaining,
-            } => {
-                ensure!(
-                    data.is_some() || column.is_nullable(),
-                    "NULL in non-nullable column"
-                );
-                columns[index].append(data, remaining)?;
-                // Account for payload chunks and one length word per field, including NULL.
-                bytes = bytes.saturating_add(data.map_or(0, <[u8]>::len));
-                if remaining == 0 {
-                    bytes = bytes.saturating_add(4);
+    let mut batches = CopyBatches::new(input, schema, batch_size, target_bytes)?;
+    while let Some(batch) = batches.next_batch()? {
+        emit(batch)?;
+    }
+    Ok(batches.rows.count)
+}
+
+// Finish a batch at a row boundary, even when a single row exceeds the target.
+pub(super) const BATCH_BYTES: usize = 8 << 20;
+
+/// Expose [`read_binary_copy_batches`] as a pull-based Arrow source.
+///
+/// The external schema and batch size are checked without reading the input.
+/// Each call to `next` reads at most `batch_size` rows, also ending a batch
+/// after the row that reaches 8 MiB of field lengths and payloads. Consume
+/// the reader to completion to check the trailer and EOF. Errors are terminal.
+pub fn binary_copy_reader(
+    input: impl Read,
+    schema: SchemaRef,
+    batch_size: usize,
+) -> Result<impl RecordBatchReader> {
+    let mut batches = CopyBatches::new(input, schema.clone(), batch_size, BATCH_BYTES)?;
+    let stream = std::iter::from_fn(move || {
+        batches.next_batch().transpose().map(|result| {
+            result.map_err(|err| ArrowError::ExternalError(err.into_boxed_dyn_error()))
+        })
+    });
+    Ok(RecordBatchIterator::new(stream, schema))
+}
+
+struct CopyBatches<R> {
+    rows: CopyRows<R>,
+    schema: SchemaRef,
+    columns: Vec<Column>,
+    batch_size: usize,
+    target_bytes: usize,
+    done: bool,
+}
+
+impl<R: Read> CopyBatches<R> {
+    fn new(input: R, schema: SchemaRef, batch_size: usize, target_bytes: usize) -> Result<Self> {
+        ensure!(batch_size > 0, "COPY batch size must be positive");
+        let rows = CopyRows::new(input, schema.fields().len())?;
+        let columns = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                Column::new(field)
+                    .with_context(|| format!("COPY column {} ({})", index + 1, field.name()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            rows,
+            schema,
+            columns,
+            batch_size,
+            target_bytes,
+            done: false,
+        })
+    }
+
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        // Only resume after a full, successfully decoded batch. A short batch
+        // means we already consumed the trailer. Never retry after an error.
+        self.done = true;
+        let mut rows = 0;
+        let mut bytes = 0usize;
+        while self.rows.read_row(self.schema.fields(), |event| {
+            match event {
+                CopyEvent::Field {
+                    index,
+                    column,
+                    data,
+                    remaining,
+                } => {
+                    ensure!(
+                        data.is_some() || column.is_nullable(),
+                        "NULL in non-nullable column"
+                    );
+                    self.columns[index].append(data, remaining)?;
+                    // Account for payload chunks and one length word per field, including NULL.
+                    bytes = bytes.saturating_add(data.map_or(0, <[u8]>::len));
+                    if remaining == 0 {
+                        bytes = bytes.saturating_add(4);
+                    }
+                }
+                CopyEvent::RowEnd { oid } => {
+                    ensure!(oid.is_none(), "COPY batches do not support legacy OIDs");
                 }
             }
-            CopyEvent::RowEnd { oid } => {
-                ensure!(oid.is_none(), "COPY batches do not support legacy OIDs");
-                rows += 1;
-                if rows == batch_size || bytes >= target_bytes {
-                    emit(finish_batch(&schema, &mut columns, rows)?)?;
-                    rows = 0;
-                    bytes = 0;
-                }
+            Ok(())
+        })? {
+            rows += 1;
+            if rows == self.batch_size || bytes >= self.target_bytes {
+                let batch = finish_batch(&self.schema, &mut self.columns, rows)?;
+                self.done = false;
+                return Ok(Some(batch));
             }
         }
-        Ok(())
-    })?;
-    if rows != 0 {
-        emit(finish_batch(&schema, &mut columns, rows)?)?;
+        if rows == 0 {
+            return Ok(None);
+        }
+        Ok(Some(finish_batch(&self.schema, &mut self.columns, rows)?))
     }
-    Ok(total)
 }
 
 fn finish_batch(schema: &SchemaRef, columns: &mut [Column], rows: usize) -> Result<RecordBatch> {
