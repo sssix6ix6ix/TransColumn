@@ -76,6 +76,12 @@ fn empty_stream_and_empty_batches_each_produce_one_header_and_trailer() -> Resul
     Ok(())
 }
 
+fn assert_rejected(dir: &tempfile::TempDir, result: Result<()>, expected: &str) {
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains(expected), "{error:#}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "{error:#}");
+}
+
 #[test]
 fn invalid_copy_schemas_fail_before_reading() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -84,8 +90,7 @@ fn invalid_copy_schemas_fail_before_reading() -> Result<()> {
     let invalid = |fields, columns: &[(&str, CopyType)], expected: &str| {
         let batches = std::iter::from_fn(|| panic!("read before validation"));
         let source = RecordBatchIterator::new(batches, Arc::new(Schema::new(fields)));
-        let error = write_binary_copy(source, &output, columns).unwrap_err();
-        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_rejected(&dir, write_binary_copy(source, &output, columns), expected);
     };
     let columns = [("x", CopyType::Integer), ("y", CopyType::Integer)];
     invalid(vec![int("y"), int("x")], &columns, "column 1");
@@ -109,7 +114,6 @@ fn invalid_copy_schemas_fail_before_reading() -> Result<()> {
         &vec![columns[0]; i16::MAX as usize + 1],
         "too many",
     );
-    assert_eq!(fs::read_dir(dir.path())?.count(), 0);
     Ok(())
 }
 
@@ -130,9 +134,8 @@ fn late_read_schema_and_text_failures_discard_the_entire_file() -> Result<()> {
         (Ok(text("city", "bad\0text")?), "NUL"),
     ] {
         let reader = RecordBatchIterator::new([Ok(first.clone()), last], first.schema());
-        let error = write_binary_copy(reader, &output, &[("city", CopyType::Text)]).unwrap_err();
-        assert!(format!("{error:#}").contains(reason), "{error:#}");
-        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        let result = write_binary_copy(reader, &output, &[("city", CopyType::Text)]);
+        assert_rejected(&dir, result, reason);
     }
     Ok(())
 }
