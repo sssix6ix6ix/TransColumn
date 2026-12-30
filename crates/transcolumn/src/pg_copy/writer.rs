@@ -1,4 +1,4 @@
-use super::batches::read_batches;
+use super::batches::{BATCH_BYTES, read_batches};
 use crate::ipc::staged;
 use anyhow::{Context, Result, ensure};
 use arrow_schema::{DataType, SchemaRef};
@@ -7,9 +7,6 @@ use parquet::{
     file::properties::{EnabledStatistics, WriterProperties},
 };
 use std::{collections::HashSet, io::Read, path::Path};
-
-// Finish a batch at a row boundary, even when a single row exceeds the target.
-const BATCH_BYTES: usize = 8 << 20;
 
 /// Stream one PostgreSQL binary COPY export into a new Parquet file.
 ///

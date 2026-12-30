@@ -74,17 +74,22 @@ impl Format {
             #[cfg(feature = "vortex")]
             (Vortex, Parquet) => (Operation::ReadVortex, Route::Arrow),
             #[cfg(all(feature = "ipc", feature = "vortex"))]
-            (IpcFile, Vortex) => (Operation::IpcToVortex, Route::VortexEncodings),
-            #[cfg(all(feature = "ipc", feature = "vortex"))]
             (Vortex, IpcFile) => (Operation::VortexToIpc, Route::VortexEncodings),
-            #[cfg(feature = "pg-copy-parquet")]
-            (PostgresCopy, Parquet) => (Operation::Copy, Route::Arrow),
+            #[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
+            (PostgresCopy, _)
+                if let Some(writer) = target.writer()
+                    && (!matches!(writer, Writer::Parquet)
+                        || cfg!(feature = "pg-copy-parquet")) =>
+            {
+                (Operation::Copy(writer), Route::Arrow)
+            }
             #[cfg(feature = "ipc")]
             _ if let (Some(open), Some(writer)) = (self.reader(), target.writer()) => {
-                let preferred = if matches!(writer, Writer::Parquet) {
-                    Route::Utf8Buffers
-                } else {
-                    Route::Arrow
+                let preferred = match writer {
+                    Writer::Parquet => Route::Utf8Buffers,
+                    #[cfg(feature = "vortex")]
+                    Writer::Vortex => Route::VortexEncodings,
+                    _ => Route::Arrow,
                 };
                 (
                     Operation::Batches {
@@ -111,7 +116,7 @@ impl Format {
 pub struct Options {
     pub compression: Option<Compression>,
     /// External schema in wire order and maximum rows per batch.
-    #[cfg(feature = "pg-copy-parquet")]
+    #[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
     pub copy: Option<(arrow_schema::SchemaRef, usize)>,
 }
 
@@ -163,11 +168,9 @@ enum Operation {
     #[cfg(feature = "vortex")]
     ReadVortex,
     #[cfg(all(feature = "ipc", feature = "vortex"))]
-    IpcToVortex,
-    #[cfg(all(feature = "ipc", feature = "vortex"))]
     VortexToIpc,
-    #[cfg(feature = "pg-copy-parquet")]
-    Copy,
+    #[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
+    Copy(Writer),
     #[cfg(feature = "ipc")]
     Batches {
         open: Reader,
@@ -199,11 +202,11 @@ impl Conversion {
     }
 
     pub fn requires_copy_schema(self) -> bool {
-        #[cfg(feature = "pg-copy-parquet")]
+        #[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
         {
-            matches!(self.operation, Operation::Copy)
+            matches!(self.operation, Operation::Copy(_))
         }
-        #[cfg(not(feature = "pg-copy-parquet"))]
+        #[cfg(not(all(feature = "pg-copy-arrow", feature = "ipc")))]
         {
             false
         }
@@ -218,7 +221,7 @@ impl Conversion {
             self.accepts_compression() || options.compression.is_none(),
             "compression is not supported for this conversion"
         );
-        #[cfg(feature = "pg-copy-parquet")]
+        #[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
         ensure!(
             self.requires_copy_schema() || options.copy.is_none(),
             "COPY parameters require a PostgreSQL binary COPY input"
@@ -254,19 +257,28 @@ impl Conversion {
                 )
             }),
             #[cfg(all(feature = "ipc", feature = "vortex"))]
-            Operation::IpcToVortex => batches::ipc_to_vortex(&input)?,
-            #[cfg(all(feature = "ipc", feature = "vortex"))]
             Operation::VortexToIpc => Plan::new(route, move |out| crate::vortex_to_ipc(input, out)),
-            #[cfg(feature = "pg-copy-parquet")]
-            Operation::Copy => {
+            #[cfg(all(feature = "pg-copy-arrow", feature = "ipc"))]
+            Operation::Copy(writer) => {
                 use anyhow::Context;
                 let (schema, rows) = options
                     .copy
                     .context("COPY requires a schema and batch size")?;
                 ensure!(rows > 0, "COPY batch size must be positive");
-                Plan::new(route, move |out| {
-                    crate::pg_copy::copy_to_parquet(std::fs::File::open(input)?, out, schema, rows)
-                })
+                #[cfg(feature = "pg-copy-parquet")]
+                if matches!(writer, Writer::Parquet) {
+                    return Ok(Plan::new(route, move |out| {
+                        crate::pg_copy::copy_to_parquet(
+                            std::fs::File::open(input)?,
+                            out,
+                            schema,
+                            rows,
+                        )
+                    }));
+                }
+                let reader =
+                    crate::pg_copy::binary_copy_reader(std::fs::File::open(input)?, schema, rows)?;
+                writer.plan(Box::new(reader), false)?
             }
             #[cfg(feature = "ipc")]
             Operation::Batches {

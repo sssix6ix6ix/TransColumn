@@ -7,7 +7,7 @@ use std::io::{self, BufReader, Read};
 #[cfg(feature = "pg-copy-arrow")]
 mod batches;
 #[cfg(feature = "pg-copy-arrow")]
-pub use batches::read_binary_copy_batches;
+pub use batches::{binary_copy_reader, read_binary_copy_batches};
 
 #[cfg(feature = "pg-copy-arrow")]
 mod network;
@@ -54,37 +54,74 @@ pub fn read_binary_copy<T>(
     schema: &[T],
     mut emit: impl FnMut(CopyEvent<'_, T>) -> Result<()>,
 ) -> Result<u64> {
-    let width = i16::try_from(schema.len()).context("too many columns for binary COPY")?;
-    let mut input = BufReader::with_capacity(CHUNK_SIZE, input);
-    let mut scratch = [0; CHUNK_SIZE];
-    let with_oids = read_header(&mut input, &mut scratch)?;
-    let mut rows = 0u64;
-    loop {
-        let fields = i16::from_be_bytes(
-            read_word(&mut input).context("reading COPY field count or trailer")?,
-        );
+    let mut rows = CopyRows::new(input, schema.len())?;
+    while rows.read_row(schema, &mut emit)? {}
+    Ok(rows.count)
+}
+
+// Keep the framing state between calls so a batch reader can stop exactly
+// at a row boundary, without a producer thread or a queue of decoded batches.
+struct CopyRows<R> {
+    input: BufReader<R>,
+    scratch: Box<[u8; CHUNK_SIZE]>,
+    width: i16,
+    count: u64,
+    with_oids: bool,
+}
+
+impl<R: Read> CopyRows<R> {
+    fn new(input: R, columns: usize) -> Result<Self> {
+        let width = i16::try_from(columns).context("too many columns for binary COPY")?;
+        Ok(Self {
+            input: BufReader::with_capacity(CHUNK_SIZE, input),
+            scratch: Box::new([0; CHUNK_SIZE]),
+            width,
+            count: 0,
+            with_oids: false,
+        })
+    }
+
+    // Return false only after validating both the trailer and EOF.
+    fn read_row<T>(
+        &mut self,
+        schema: &[T],
+        mut emit: impl FnMut(CopyEvent<'_, T>) -> Result<()>,
+    ) -> Result<bool> {
+        let input = &mut self.input;
+        let scratch = self.scratch.as_mut_slice();
+        if self.count == 0 {
+            self.with_oids = read_header(input, scratch)?;
+        }
+        let fields =
+            i16::from_be_bytes(read_word(input).context("reading COPY field count or trailer")?);
         if fields == -1 {
             ensure!(
                 input.bytes().next().transpose()?.is_none(),
                 "data after COPY trailer"
             );
-            return Ok(rows);
+            return Ok(false);
         }
-        rows = rows.checked_add(1).context("COPY row count overflow")?;
+        self.count = self
+            .count
+            .checked_add(1)
+            .context("COPY row count overflow")?;
+        let row = self.count;
         ensure!(
-            fields == width,
-            "COPY row {rows}: expected {width} fields, got {fields}"
+            fields == self.width,
+            "COPY row {row}: expected {} fields, got {fields}",
+            self.width
         );
-        let oid = if with_oids {
-            Some(read_oid(&mut input).with_context(|| format!("COPY row {rows} OID"))?)
+        let oid = if self.with_oids {
+            Some(read_oid(input).with_context(|| format!("COPY row {row} OID"))?)
         } else {
             None
         };
         for (index, column) in schema.iter().enumerate() {
-            read_field(&mut input, &mut scratch, index, column, &mut emit)
-                .with_context(|| format!("COPY row {rows}, column {}", index + 1))?;
+            read_field(input, scratch, index, column, &mut emit)
+                .with_context(|| format!("COPY row {row}, column {}", index + 1))?;
         }
         emit(CopyEvent::RowEnd { oid })?;
+        Ok(true)
     }
 }
 

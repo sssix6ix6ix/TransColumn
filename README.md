@@ -10,7 +10,7 @@
 |---|---|---|---|
 | **Parquet** | `convert`, `merge`, `compact` | `parquet-to-ipc` | [Эксперимент `run_end` в PR #2](https://github.com/sssix6ix6ix/TransColumn/pull/2) |
 | **Arrow IPC** | `ipc-to-parquet` | — | [`ipc-to-vortex`](#arrow-ipc--vortex) |
-| **PostgreSQL Binary COPY** | [`pg-copy-to-parquet`](#postgresql-binary-copy--parquet) | — | — |
+| **PostgreSQL Binary COPY** | [`pg-copy-to-parquet`](#postgresql-binary-copy--parquet) | [Библиотека Rust](#binary-copy-в-ipc-и-vortex) | [Библиотека Rust, плоские типы](#binary-copy-в-ipc-и-vortex) |
 | **ORC Direct и Dictionary** | `orc-to-parquet` | — | — |
 | **Vortex** | `convert` через Arrow в v0.2 | [`vortex-to-ipc`](#arrow-ipc--vortex) | — |
 
@@ -140,7 +140,7 @@ plan.execute("output.parquet")?;
 
 Для потока пакетов `plan` открывает читателя и сверяет схему с возможностями писателя. Например, запись Parquet из IPC использует путь `Utf8Buffers` при наличии полей `Utf8`, иначе выбирает `Arrow`. При записи каждой колонки писатель отдельно проверяет пригодность буфера к переносу. С возможностью `ipc` можно подключить свой читатель или писатель через `Format::Adapter`. В [тесте](crates/transcolumn/tests/arrow_stream/routing.rs) один читатель открывает запись и в Parquet, и в файл IPC.
 
-Специализированные операции проверяют вход при выполнении. Для Parquet → Parquet без явного кодека сохраняется сжатие каждого фрагмента. Параметр `Options::compression` доступен для Parquet → Parquet и Vortex → Parquet. Для PostgreSQL Binary COPY → Parquet в `Options::copy` нужны схема в порядке полей и максимальное число строк в пакете. Для Parquet → Vortex метод `execute` возвращает решения по группам и колонкам штатного планировщика, для других направлений — пустой список. Ошибки чтения, записи и проверки формата завершают операцию без повторной попытки через Arrow.
+Специализированные операции проверяют вход при выполнении. Для Parquet → Parquet без явного кодека сохраняется сжатие каждого фрагмента. Параметр `Options::compression` доступен для Parquet → Parquet и Vortex → Parquet. Для всех направлений из PostgreSQL Binary COPY в `Options::copy` нужны схема в порядке полей и максимальное число строк в пакете. Для Parquet → Vortex метод `execute` возвращает решения по группам и колонкам штатного планировщика, для других направлений — пустой список. Ошибки чтения, записи и проверки формата завершают операцию без повторной попытки через Arrow.
 
 #### Проверка схемы перед записью
 
@@ -376,6 +376,30 @@ PGCLIENTENCODING=UTF8 psql -Xq -v ON_ERROR_STOP=1 \
   | cmp - crates/transcolumn/tests/fixtures/pg_copy.bin
 cargo test --locked -p transcolumn --test pg_copy
 ```
+
+#### Binary COPY в IPC и Vortex
+
+Функция `transcolumn::pg_copy::binary_copy_reader(input, schema, batch_size)` с возможностью `pg-copy-arrow` принимает источник `Read` и возвращает `RecordBatchReader`. Внешняя схема проверяется до первого чтения. Типы задаёт вызывающий код в порядке полей запроса. В сообщениях об ошибках номера колонок начинаются с единицы. Читатель собирает по одному пакету по запросу приёмника. Пакет завершается при достижении предела строк или после строки, на которой размер полей с учётом длин достиг 8 МиБ. Одна строка может быть больше этого порога. Чтобы проверить маркер конца и отсутствие лишних байтов, приёмник должен дочитать поток до конца и передать ошибку вызывающему коду.
+
+С возможностями `pg-copy-arrow` и `ipc` метод `Format::PostgresCopy.to` подключает этот источник к файлу IPC или к своему писателю через `Format::Adapter`. Для записи в `Format::Vortex` дополнительно включите `vortex`. Промежуточный Parquet не создаётся. В примере используется [выгрузка PostgreSQL 16.2](crates/transcolumn/tests/fixtures/pg_copy.bin).
+
+```rust
+use std::sync::Arc;
+use arrow_schema::{DataType, Field, Schema};
+use transcolumn::routing::{Format, Options};
+
+let schema = Arc::new(Schema::new(vec![
+    Field::new("id", DataType::Int32, true),
+    Field::new("city", DataType::Utf8, true),
+    Field::new("payload", DataType::Binary, true),
+]));
+let options = Options { copy: Some((schema, 8192)), ..Default::default() };
+Format::PostgresCopy.to(Format::IpcFile)?
+    .plan("crates/transcolumn/tests/fixtures/pg_copy.bin", options)?
+    .execute("cities.arrow")?;
+```
+
+IPC сохраняет все типы из таблицы ниже, включая UUID с расширением `arrow.uuid`. Для Vortex укажите `Format::Vortex` и путь нового файла. Из типов COPY его писатель принимает `INTEGER`, `BIGINT`, `BOOLEAN`, `TEXT` и `BYTEA`. Другие типы, включая UUID, вызывают ошибку при планировании. Для пустой выгрузки оба писателя сохраняют схему. Ошибка чтения или записи отменяет публикацию файла. [Тесты маршрутов](crates/transcolumn/tests/pg_copy_arrow/routing.rs) запускаются командой `cargo test --locked -p transcolumn --all-features --test pg_copy_arrow`.
 
 #### Пакеты Arrow из Binary COPY
 

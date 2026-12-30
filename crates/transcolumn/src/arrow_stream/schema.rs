@@ -61,15 +61,17 @@ impl Target {
         nested: bool,
     ) -> Result<()> {
         let mut names = HashSet::new();
-        for field in fields {
+        for (index, field) in fields.into_iter().enumerate() {
+            let position = index + 1;
             let name = field.name();
             let ty = field.data_type();
             ensure!(
                 names.insert(name),
-                "duplicate column {name:?} ({ty}) for {self}"
+                "duplicate column {name:?} ({ty}) for {self} at column {position}"
             );
-            self.check_field(field, nested)
-                .map_err(|e| anyhow!("field {name:?} ({ty}) for {self}: {e}"))?;
+            self.check_field(field, nested).map_err(|e| {
+                anyhow!("field {name:?} ({ty}) for {self} at column {position}: {e}")
+            })?;
         }
         Ok(())
     }

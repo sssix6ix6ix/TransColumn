@@ -64,13 +64,14 @@ pub(crate) fn write_vortex(reader: impl RecordBatchReader, output: &Path) -> Res
         .with_metadata_segment(IPC_SCHEMA, message.ipc_message);
     staged(output, |out| {
         let mut writer = options.blocking(&runtime).writer(out, dtype);
+        let mut dictionaries = Default::default();
         let mut rows = 0u64;
         for (i, batch) in reader.enumerate() {
-            let batch = batch.with_context(|| format!("reading IPC batch {i}"))?;
+            let batch = batch.with_context(|| format!("reading Arrow batch {i}"))?;
+            Target::Vortex.check_batch(&schema, &batch, &mut dictionaries)?;
             if batch.num_rows() == 0 {
                 continue;
             }
-            Target::Vortex.check_values(&batch)?;
             rows = rows
                 .checked_add(batch.num_rows() as u64)
                 .context("row count overflow")?;
