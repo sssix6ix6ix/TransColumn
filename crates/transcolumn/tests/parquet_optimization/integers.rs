@@ -1,0 +1,382 @@
+use std::{
+    fs::{self, File},
+    path::Path,
+};
+
+use anyhow::Result;
+use parquet::{
+    basic::{Compression as Codec, Encoding as Source},
+    data_type::{Int32Type, Int64Type},
+    file::{
+        properties::{WriterProperties, WriterVersion},
+        reader::{FileReader, SerializedFileReader},
+        writer::SerializedFileWriter,
+    },
+    schema::parser::parse_message_type,
+};
+use transcolumn::{
+    Compression, merge,
+    parquet_optimization::{
+        Encoding, Mode, Options, SkipReason, TrialLimits, optimize_integers, plan,
+    },
+};
+
+use super::{
+    options,
+    rewrite::{area, chunk, footer, locations, rows, save, select},
+};
+
+const N: usize = 4103;
+
+fn hash(i: usize) -> i64 {
+    // SplitMix64 with a nonzero initial state.
+    let mut n = (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+    n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb);
+    (n ^ (n >> 31)) as i64
+}
+
+fn fixture(path: &Path, version: WriterVersion, encoding: Source) -> Result<()> {
+    let schema = parse_message_type(
+        "message test {
+          REQUIRED INT64 arbitrary = 10;
+          OPTIONAL INT32 small = 3;
+          OPTIONAL INT64 moment (TIMESTAMP(MICROS,true)) = 5;
+        }",
+    )?;
+    let props = WriterProperties::builder()
+        .set_writer_version(version)
+        .set_compression(Codec::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_encoding(encoding)
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_max_ndv(32)
+        .set_write_page_header_statistics(true)
+        .set_data_page_row_count_limit(1024)
+        .set_write_batch_size(1024)
+        .build();
+    let mut writer = SerializedFileWriter::new(File::create(path)?, schema.into(), props.into())?;
+    for g in 0..3 {
+        let mut group = writer.next_row_group()?;
+        let mut col = group.next_column()?.unwrap();
+        let values: Vec<_> = (0..N)
+            .map(|i| match g {
+                0 => i64::MAX.wrapping_sub(91).wrapping_add(i as i64),
+                1 => [i64::MIN, 4, i64::MAX][i % 3],
+                _ => hash(i),
+            })
+            .collect();
+        col.typed::<Int64Type>().write_batch(&values, None, None)?;
+        col.close()?;
+        let mut col = group.next_column()?.unwrap();
+        let levels: Vec<_> = (0..N)
+            .map(|i| i16::from(g != 2 && i >= 1024 && i % 13 != 0))
+            .collect();
+        let values: Vec<_> = (0..N)
+            .filter(|&i| levels[i] != 0)
+            .map(|i| {
+                if g == 0 {
+                    (i32::MIN + 1500).wrapping_sub(i as i32)
+                } else {
+                    [i32::MAX, 12, i32::MIN, -123][i % 4]
+                }
+            })
+            .collect();
+        col.typed::<Int32Type>()
+            .write_batch(&values, Some(&levels), None)?;
+        col.close()?;
+        let mut col = group.next_column()?.unwrap();
+        let times: Vec<_> = (0..N)
+            .map(|i| match g {
+                0 => -(i as i64),
+                1 => 1234,
+                _ => {
+                    if i % 131 == 0 {
+                        1_000_000_000
+                    } else {
+                        i as i64
+                    }
+                }
+            })
+            .collect();
+        col.typed::<Int64Type>()
+            .write_batch(&times, Some(&vec![1; N]), None)?;
+        col.close()?;
+        group.close()?;
+    }
+    writer.close()?;
+    Ok(())
+}
+
+#[test]
+fn per_group_choices_preserve_pages_indexes_filters_and_annotations() -> Result<()> {
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let dir = tempfile::tempdir()?;
+        let [input, output, again] = ["source", "out", "again"].map(|n| dir.path().join(n));
+        fixture(&input, version, Source::PLAIN)?;
+        let src = fs::read(&input)?;
+        let settings = options(Mode::Smallest);
+        let report = optimize_integers(&[&input], &output, settings, None)?;
+        let first = &report[&select(0, 0)];
+        assert_eq!(first.encoding, Some(Encoding::DELTA_BINARY_PACKED));
+        assert_eq!(first.trials.len(), 6);
+        assert_eq!(
+            first
+                .trials
+                .iter()
+                .filter_map(|t| t.block_size.zip(t.mini_blocks))
+                .collect::<Vec<_>>(),
+            [(128, 4), (256, 4), (128, 1), (1024, 4)]
+        );
+        assert_eq!(
+            report[&select(1, 0)].encoding,
+            Some(Encoding::RLE_DICTIONARY)
+        );
+        assert_eq!(report[&select(2, 0)].encoding, None);
+        assert_eq!(
+            report[&select(0, 1)].encoding,
+            Some(Encoding::DELTA_BINARY_PACKED)
+        );
+        assert_eq!(report[&select(2, 1)].skip_reason, Some(SkipReason::AllNull));
+        assert!(report[&select(1, 2)].encoding.is_some());
+        let dst = fs::read(&output)?;
+        assert_eq!(fs::read(&input)?, src);
+        assert_eq!(rows(&output)?, rows(&input)?);
+        let (_, before) = footer(&src)?;
+        let (_, after) = footer(&dst)?;
+        assert_eq!(before.schema, after.schema);
+        assert_eq!(before.column_orders, after.column_orders);
+        assert_eq!(before.created_by, after.created_by);
+        for (key, choice) in &report {
+            let old = &before.row_groups[key.row_group].columns[key.column];
+            let new = &after.row_groups[key.row_group].columns[key.column];
+            let left = old.meta_data.as_ref().unwrap();
+            let right = new.meta_data.as_ref().unwrap();
+            assert_eq!(left.statistics, right.statistics);
+            assert_eq!(left.size_statistics, right.size_statistics);
+            assert_eq!(
+                area(&src, old.column_index_offset, old.column_index_length),
+                area(&dst, new.column_index_offset, new.column_index_length)
+            );
+            assert_eq!(
+                area(&src, left.bloom_filter_offset, left.bloom_filter_length),
+                area(&dst, right.bloom_filter_offset, right.bloom_filter_length)
+            );
+            assert_eq!(
+                locations(&src, old)?
+                    .page_locations
+                    .iter()
+                    .map(|p| p.first_row_index)
+                    .collect::<Vec<_>>(),
+                locations(&dst, new)?
+                    .page_locations
+                    .iter()
+                    .map(|p| p.first_row_index)
+                    .collect::<Vec<_>>()
+            );
+            let best = choice
+                .trials
+                .iter()
+                .filter_map(|t| t.bytes)
+                .fold(choice.baseline_bytes, u64::min);
+            assert_eq!(choice.bytes, best);
+            assert!(choice.bytes > right.total_compressed_size as u64);
+            if let Some(encoding) = choice.encoding {
+                assert!(choice.bytes < choice.baseline_bytes);
+                assert!(right.encodings.contains(&encoding));
+                assert_eq!(
+                    right.dictionary_page_offset.is_some(),
+                    encoding == Encoding::RLE_DICTIONARY
+                );
+            } else {
+                assert_eq!(chunk(&src, old), chunk(&dst, new));
+            }
+        }
+        // A second pass must accept all three output encodings, including
+        // dictionary literals with a partial final group and all-NULL pages.
+        plan(&output, settings)?;
+        let second = optimize_integers(&[&output], &again, settings, None)?;
+        assert!(second.values().all(|v| v.encoding.is_none()));
+        assert_eq!(fs::read(&again)?, dst);
+    }
+    Ok(())
+}
+
+#[test]
+fn dictionary_overflow_does_not_prevent_a_plain_win() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [input, output] = ["source", "out"].map(|n| dir.path().join(n));
+    let schema = parse_message_type("message test { REQUIRED INT64 x; }")?;
+    let props = WriterProperties::builder()
+        .set_dictionary_page_size_limit(2 << 20)
+        .set_dictionary_enabled(true)
+        .set_compression(Codec::SNAPPY)
+        .build();
+    let mut writer = SerializedFileWriter::new(File::create(&input)?, schema.into(), props.into())?;
+    let mut group = writer.next_row_group()?;
+    let mut col = group.next_column()?.unwrap();
+    let values: Vec<_> = (0..131_073).map(hash).collect();
+    col.typed::<Int64Type>().write_batch(&values, None, None)?;
+    col.close()?;
+    group.close()?;
+    writer.close()?;
+    let report = optimize_integers(&[input], &output, options(Mode::Smallest), None)?;
+    let choice = &report[&select(0, 0)];
+    assert_eq!(choice.encoding, Some(Encoding::PLAIN));
+    assert!(
+        choice
+            .trials
+            .iter()
+            .any(|t| t.encoding == Encoding::RLE_DICTIONARY && t.bytes.is_none())
+    );
+    let reader = SerializedFileReader::new(File::open(output)?)?;
+    let group = reader.get_row_group(0)?;
+    assert!(
+        group
+            .metadata()
+            .column(0)
+            .dictionary_page_offset()
+            .is_none()
+    );
+    let parquet::column::reader::ColumnReader::Int64ColumnReader(mut column) =
+        group.get_column_reader(0)?
+    else {
+        panic!()
+    };
+    let mut actual = Vec::new();
+    column.read_records(values.len(), None, None, &mut actual)?;
+    assert_eq!(actual, values);
+    Ok(())
+}
+
+#[test]
+fn selective_recompression_and_fast_mode_keep_their_contracts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [a, b, output, fast, merged] =
+        ["a", "b", "out", "fast", "merge"].map(|n| dir.path().join(n));
+    fixture(&a, WriterVersion::PARQUET_2_0, Source::DELTA_BINARY_PACKED)?;
+    fixture(&b, WriterVersion::PARQUET_1_0, Source::BYTE_STREAM_SPLIT)?;
+    let inputs = [&a, &b];
+    merge(&inputs, &merged)?;
+    optimize_integers(&inputs, &fast, Options::default(), None)?;
+    assert_eq!(fs::read(fast)?, fs::read(&merged)?);
+    let selected = [select(0, 0), select(1, 0), select(3, 1)];
+    let options = Options {
+        compression: Some(Compression::Zstd),
+        limits: Some(TrialLimits {
+            max_trials: 1,
+            max_values: N as u64,
+            max_uncompressed_bytes: 1 << 20,
+        }),
+        ..options(Mode::Balanced)
+    };
+    let report = optimize_integers(&inputs, &output, options, Some(&selected))?;
+    assert_eq!(report.len(), 3);
+    assert!(report.values().all(|c| c.trials.len() == 1));
+    assert_eq!(
+        report[&select(3, 1)].encoding,
+        Some(Encoding::DELTA_BINARY_PACKED)
+    );
+    assert_eq!(rows(&merged)?, rows(&output)?);
+    let reader = SerializedFileReader::new(File::open(output)?)?;
+    for group in reader.metadata().row_groups() {
+        assert!(
+            group
+                .columns()
+                .iter()
+                .all(|c| matches!(c.compression(), Codec::ZSTD(_)))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_selections_or_corruption_leave_no_partial_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [input, output] = ["source", "out"].map(|n| dir.path().join(n));
+    fixture(&input, WriterVersion::PARQUET_2_0, Source::PLAIN)?;
+    let src = fs::read(&input)?;
+    let settings = options(Mode::Smallest);
+    for keys in [
+        vec![select(0, 0); 2],
+        vec![select(3, 0)],
+        vec![select(2, 3)],
+    ] {
+        assert!(optimize_integers(&[&input], &output, settings, Some(&keys)).is_err());
+    }
+    assert!(optimize_integers(&[&input], &input, settings, None).is_err());
+    assert_eq!(fs::read(&input)?, src);
+    let (start, mut meta) = footer(&src)?;
+    let last = meta.row_groups[2].columns[2].meta_data.as_mut().unwrap();
+    last.statistics.as_mut().unwrap().null_count = Some(1);
+    save(&input, src[..start].to_vec(), &meta)?;
+    let error = optimize_integers(&[&input], &output, settings, None).unwrap_err();
+    assert!(format!("{error:#}").contains("null count"), "{error:#}");
+    let remaining = fs::read_dir(dir.path())?
+        .map(|e| e.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(remaining, [input]);
+    Ok(())
+}
+
+#[test]
+fn unreadable_value_streams_cannot_win_by_falling_back_to_copy() -> Result<()> {
+    use polars_parquet_format::{PageHeader, thrift::protocol::TCompactInputProtocol};
+
+    let dir = tempfile::tempdir()?;
+    let [input, encoded, output] = ["source", "encoded", "out"].map(|n| dir.path().join(n));
+    fixture(&input, WriterVersion::PARQUET_2_0, Source::PLAIN)?;
+    let settings = options(Mode::Smallest);
+    optimize_integers(&[&input], &encoded, settings, None)?;
+    let bytes = fs::read(&encoded)?;
+    let (_, meta) = footer(&bytes)?;
+    for (group, replacement, reason) in [(0, 0, "delta block"), (1, 33, "dictionary width")] {
+        let col = meta.row_groups[group].columns[0]
+            .meta_data
+            .as_ref()
+            .unwrap();
+        let mut page = &bytes[col.data_page_offset as usize..];
+        let header =
+            PageHeader::read_from_in_protocol(&mut TCompactInputProtocol::new(&mut page, 1 << 20))?;
+        assert!(header.crc.is_none());
+        let mut corrupt = bytes.clone();
+        corrupt[bytes.len() - page.len()] = replacement;
+        fs::write(&encoded, &corrupt)?;
+        let error = optimize_integers(&[&encoded], &output, settings, None).unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert!(!output.exists());
+        assert_eq!(fs::read(&encoded)?, corrupt);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_writer_tag_forbids_new_dictionaries_even_in_later_inputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [a, b, output] = ["a", "b", "out"].map(|n| dir.path().join(n));
+    fixture(&b, WriterVersion::PARQUET_1_0, Source::PLAIN)?;
+    let src = fs::read(&b)?;
+    let (start, mut footer) = footer(&src)?;
+    footer.created_by = Some("parquet-mr version 1.2.8".into());
+    let empty = footer.row_groups[2].columns[1].meta_data.as_mut().unwrap();
+    empty.statistics = None;
+    save(&a, src[..start].to_vec(), &footer)?;
+    let settings = options(Mode::Smallest);
+    let choices = optimize_integers(&[&a, &b], &output, settings, None)?;
+    assert_eq!(
+        choices[&select(2, 1)].skip_reason,
+        Some(SkipReason::AllNull)
+    );
+    for choice in choices.values() {
+        assert!(
+            choice
+                .trials
+                .iter()
+                .all(|t| t.encoding != Encoding::RLE_DICTIONARY || t.bytes.is_none())
+        );
+    }
+    plan(&output, settings)?;
+    assert_eq!(rows(&output)?, [rows(&a)?, rows(&b)?].concat());
+    Ok(())
+}

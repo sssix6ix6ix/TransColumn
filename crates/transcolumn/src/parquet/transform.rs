@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -5,25 +6,35 @@ use anyhow::{Context, Result, ensure};
 use super::Compression;
 use super::format::RowGroup;
 use super::input::Input;
-use super::optimization::{Selection, check_ranges};
+use super::optimization::{
+    Chunk, IntegerChoice, IntegerSelection, Request, Selection, check_ranges,
+};
 use super::pages::Change;
 use super::part::Part;
 
-pub(super) enum GroupWrite {
+pub(super) enum GroupWrite<'a> {
+    Integers(Vec<Request>, &'a mut BTreeMap<Chunk, IntegerChoice>),
     Standard(Option<Compression>),
     Selective(Vec<Change>),
 }
 
 pub(super) enum Operation<'a> {
     Rewrite(&'a mut Selection),
+    Integers(&'a mut IntegerSelection),
     Convert(Compression),
     Merge,
     Compact { target_bytes: u64 },
 }
 
 impl Operation<'_> {
-    fn prepare(&mut self, input: &Input, group: &RowGroup, row_group: usize) -> Result<GroupWrite> {
+    fn prepare(
+        &mut self,
+        input: &Input,
+        group: &RowGroup,
+        row_group: usize,
+    ) -> Result<GroupWrite<'_>> {
         match self {
+            Self::Integers(selection) => selection.prepare(input, group, row_group),
             Self::Rewrite(selection) => Ok(GroupWrite::Selective(
                 selection.prepare(input, group, row_group)?,
             )),
@@ -60,7 +71,7 @@ pub(super) fn transform(
             None => current.insert(Part::new(parent, &input)?),
         };
         part.check_compatible(&input, path)?;
-        if matches!(operation, Operation::Rewrite(_)) {
+        if matches!(operation, Operation::Rewrite(_) | Operation::Integers(_)) {
             check_ranges(&groups).with_context(|| format!("checking {}", path.display()))?;
         }
         for group in groups {
@@ -76,8 +87,10 @@ pub(super) fn transform(
             row_group += 1;
         }
     }
-    if let Operation::Rewrite(selection) = operation {
-        selection.check_complete()?;
+    match operation {
+        Operation::Rewrite(selection) => selection.check_complete()?,
+        Operation::Integers(selection) => selection.check_complete()?,
+        _ => {}
     }
     staged.push(current.context("missing input")?.finish()?);
     publish(staged, output, target_bytes.is_some())

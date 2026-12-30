@@ -1,6 +1,7 @@
 //! Plan Parquet → Parquet transformations or explicitly rewrite selected chunks.
 //! [`plan`] does not write a file. [`rewrite_byte_stream_split`] is independent
 //! of trial planning and takes explicit physical coordinates.
+//! [`optimize_integers`] runs trials and writes the local size winners.
 //!
 //! Each input is planned independently. Use `compression: None` to preserve
 //! the per-chunk codecs (as in `merge` and `compact`), or request one codec
@@ -23,7 +24,10 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
+mod integers;
 mod rewrite;
+pub use integers::{IntegerChoice, IntegerTrial, optimize_integers};
+pub(super) use integers::{IntegerSelection, Request};
 pub(super) use rewrite::Selection;
 pub use rewrite::{Chunk, Rewrite, rewrite_byte_stream_split};
 
@@ -283,6 +287,29 @@ fn plan_column(
         },
         decision,
     })
+}
+
+fn checked_columns<'a>(
+    input: &'a Input,
+    group: &'a RowGroup,
+    row_group: usize,
+) -> impl Iterator<Item = Result<(Chunk, &'a ColumnMetaData, &'a SchemaElement)>> {
+    let fields = input.template().schema[1..]
+        .iter()
+        .filter(|field| field.type_.is_some());
+    group
+        .columns
+        .iter()
+        .zip(fields)
+        .enumerate()
+        .map(move |(column, (chunk, field))| {
+            let meta = chunk
+                .meta_data
+                .as_ref()
+                .context("missing column metadata")?;
+            check_statistics(meta, field).with_context(|| format!("column {column}"))?;
+            Ok((Chunk { row_group, column }, meta, field))
+        })
 }
 
 fn check_statistics(meta: &ColumnMetaData, field: &SchemaElement) -> Result<()> {

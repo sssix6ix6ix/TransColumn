@@ -54,58 +54,9 @@ impl Split {
         levels: &[u8],
         values: &[u8],
     ) -> Result<Vec<u8>> {
-        ensure!(
-            header.dictionary_page_header.is_none() && header.index_page_header.is_none(),
-            "unexpected page headers"
-        );
-        let (prefix, count, nulls, statistics, encoding) = match (
-            header.type_,
-            &mut header.data_page_header,
-            &mut header.data_page_header_v2,
-        ) {
-            (PageType::DATA_PAGE, Some(page), None) => {
-                let count = usize::try_from(page.num_values)?;
-                let (prefix, nulls) = if self.optional {
-                    ensure!(
-                        page.definition_level_encoding == Encoding::RLE,
-                        "expected RLE levels"
-                    );
-                    let (len, rest) = values
-                        .split_first_chunk::<4>()
-                        .context("missing level length")?;
-                    let len = u32::from_le_bytes(*len) as usize;
-                    let levels = rest.get(..len).context("truncated levels")?;
-                    (len + 4, count_nulls(levels, count)?)
-                } else {
-                    (0, 0)
-                };
-                (prefix, count, nulls, &page.statistics, &mut page.encoding)
-            }
-            (PageType::DATA_PAGE_V2, None, Some(page)) => {
-                ensure!(
-                    page.num_rows == page.num_values && page.repetition_levels_byte_length == 0,
-                    "unexpected V2 rows or repetition levels"
-                );
-                let count = usize::try_from(page.num_values)?;
-                let nulls = if self.optional {
-                    count_nulls(levels, count)?
-                } else {
-                    ensure!(levels.is_empty(), "unexpected V2 definition levels");
-                    0
-                };
-                ensure!(nulls == page.num_nulls as usize, "incorrect V2 null count");
-                (0, count, nulls, &page.statistics, &mut page.encoding)
-            }
-            _ => bail!("expected a single data page header"),
-        };
+        let (prefix, count, nulls, encoding) = data_page(header, levels, values, self.optional)?;
         ensure!(*encoding == Encoding::PLAIN, "expected PLAIN data page");
-        ensure!(
-            statistics
-                .as_ref()
-                .and_then(|s| s.null_count)
-                .is_none_or(|n| n == nulls as i64),
-            "incorrect page statistics null count"
-        );
+        *encoding = Encoding::BYTE_STREAM_SPLIT;
         let (prefix, plain) = values.split_at(prefix);
         let (integers, trailing) = plain.as_chunks::<8>();
         ensure!(
@@ -129,9 +80,80 @@ impl Split {
         for lane in 0..8 {
             result.extend(integers.iter().map(|value| value[lane]));
         }
-        *encoding = Encoding::BYTE_STREAM_SPLIT;
         Ok(result)
     }
+}
+
+pub(super) fn data_page<'a>(
+    header: &'a mut PageHeader,
+    levels: &[u8],
+    values: &[u8],
+    optional: bool,
+) -> Result<(usize, usize, usize, &'a mut Encoding)> {
+    ensure!(
+        header.dictionary_page_header.is_none() && header.index_page_header.is_none(),
+        "unexpected page headers"
+    );
+    let (prefix, count, nulls, statistics, encoding) = match (
+        header.type_,
+        &mut header.data_page_header,
+        &mut header.data_page_header_v2,
+    ) {
+        (PageType::DATA_PAGE, Some(page), None) => {
+            let count = usize::try_from(page.num_values)?;
+            let (prefix, nulls) = if optional {
+                v1_levels(page.definition_level_encoding, values, count)?
+            } else {
+                (0, 0)
+            };
+            (prefix, count, nulls, &page.statistics, &mut page.encoding)
+        }
+        (PageType::DATA_PAGE_V2, None, Some(page)) => {
+            ensure!(
+                page.num_rows == page.num_values && page.repetition_levels_byte_length == 0,
+                "unexpected V2 rows or repetition levels"
+            );
+            let count = usize::try_from(page.num_values)?;
+            let nulls = if optional {
+                count_nulls(levels, count)?
+            } else {
+                ensure!(levels.is_empty(), "unexpected V2 definition levels");
+                0
+            };
+            ensure!(nulls == page.num_nulls as usize, "incorrect V2 null count");
+            (0, count, nulls, &page.statistics, &mut page.encoding)
+        }
+        _ => bail!("expected a single data page header"),
+    };
+    ensure!(
+        statistics
+            .as_ref()
+            .and_then(|s| s.null_count)
+            .is_none_or(|n| n == nulls as i64),
+        "incorrect page statistics null count"
+    );
+    Ok((prefix, count, nulls, encoding))
+}
+
+fn v1_levels(encoding: Encoding, values: &[u8], count: usize) -> Result<(usize, usize)> {
+    if encoding == Encoding::BIT_PACKED {
+        // The deprecated V1 packing is MSB-first and has no length prefix.
+        let len = count.div_ceil(8);
+        let levels = values.get(..len).context("truncated BIT_PACKED levels")?;
+        let mut nulls = 0;
+        for (i, &byte) in levels.iter().enumerate() {
+            let used = (count - i * 8).min(8);
+            nulls += ((!byte >> (8 - used)).count_ones()) as usize;
+        }
+        return Ok((len, nulls));
+    }
+    ensure!(encoding == Encoding::RLE, "expected RLE levels");
+    let (len, rest) = values
+        .split_first_chunk::<4>()
+        .context("missing level length")?;
+    let len = u32::from_le_bytes(*len) as usize;
+    let levels = rest.get(..len).context("truncated levels")?;
+    Ok((len + 4, count_nulls(levels, count)?))
 }
 
 // Count only the actual bits, excluding padding in the final literal byte.
