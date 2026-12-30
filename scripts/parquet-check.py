@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
+from geo_fixtures import check_geo
 from nested_fixtures import check_nested, read_enum
 from parquet_fixtures import generate, set_cpp_writer
 from sparse_fixtures import check_sparse
@@ -917,6 +918,7 @@ if __name__ == "__main__":
         check_nested()
         check_tensors()
         check_sparse()
+        check_geo()
         check_utf8(Path(tmp))
         check_orc(Path(tmp))
         if args.vortex:

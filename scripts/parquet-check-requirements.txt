@@ -6,3 +6,7 @@ vortex-data==0.99.0
 # Write and independently reload dense NPY and SafeTensors references for Arrow.
 numpy==2.5.5
 safetensors==0.8.0
+# Read GeoArrow IPC and GeoParquet WKB, including the edge model.
+geoarrow-pyarrow==0.3.0
+# Interpret PROJJSON and compare coordinate systems including axis order.
+pyproj==3.8.0
