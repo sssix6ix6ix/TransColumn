@@ -24,12 +24,18 @@ pub(super) struct Schema {
 pub(super) struct Field {
     #[prost(string, tag = "2")]
     pub name: String,
+    #[prost(int32, tag = "3")]
+    pub id: i32,
     #[prost(int32, tag = "4")]
     pub parent: i32,
     #[prost(string, tag = "5")]
     pub logical_type: String,
     #[prost(bool, tag = "6")]
     pub nullable: bool,
+    #[prost(int32, tag = "7")]
+    pub encoding: i32,
+    #[prost(bytes, optional, tag = "8")]
+    pub dictionary: Option<Vec<u8>>,
     #[prost(string, tag = "9")]
     pub extension: String,
     #[prost(bytes, repeated, tag = "10")]
@@ -44,7 +50,7 @@ pub(super) struct Field {
     pub clustering_position: u32,
 }
 
-#[cfg(feature = "lance-delta")]
+#[cfg(feature = "ipc")]
 impl Field {
     pub fn annotated(&self) -> bool {
         !self.metadata.is_empty()
@@ -136,6 +142,10 @@ pub(super) struct Constant {
     pub layers: Vec<i32>,
     #[prost(bytes, optional, tag = "6")]
     pub inline: Option<Vec<u8>>,
+    #[prost(bytes, optional, tag = "7")]
+    pub repetition: Option<Vec<u8>>,
+    #[prost(bytes, optional, tag = "8")]
+    pub definition: Option<Vec<u8>>,
     #[prost(uint64, tag = "9")]
     pub repetitions: u64,
     #[prost(uint64, tag = "10")]
@@ -168,7 +178,7 @@ pub(super) struct Mini {
 
 #[derive(Message)]
 pub(super) struct Values {
-    #[prost(oneof = "Codec", tags = "1, 5, 8")]
+    #[prost(oneof = "Codec", tags = "1, 2, 5, 8")]
     pub codec: Option<Codec>,
 }
 
@@ -176,10 +186,20 @@ pub(super) struct Values {
 pub(super) enum Codec {
     #[prost(message, tag = "1")]
     Flat(Width),
+    #[prost(message, tag = "2")]
+    Variable(Variable),
     #[prost(message, tag = "5")]
     InlineBitpacking(Width),
     #[prost(bytes, tag = "8")]
     Rle(Vec<u8>),
+}
+
+#[derive(Message)]
+pub(super) struct Variable {
+    #[prost(bytes, optional, tag = "1")]
+    pub offsets: Option<Vec<u8>>,
+    #[prost(bytes, optional, tag = "2")]
+    pub compression: Option<Vec<u8>>,
 }
 
 // Flat and InlineBitpacking share these two fields for a fixed-width leaf.

@@ -17,10 +17,7 @@ fn run(dir: &Path, args: &[&str]) -> bool {
         .success()
 }
 
-#[test]
-fn commands_transform_local_files() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
+fn write_two_ids(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let schema = parse_message_type("message example { REQUIRED INT32 id; }")?;
     let mut writer = SerializedFileWriter::new(
         File::create(root.join("a.parquet"))?,
@@ -35,6 +32,54 @@ fn commands_transform_local_files() -> Result<(), Box<dyn std::error::Error>> {
     column.close()?;
     group.close()?;
     writer.close()?;
+    Ok(())
+}
+
+#[test]
+fn standalone_lance_round_trip_through_ipc_and_parquet() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    write_two_ids(root)?;
+    for (input, output, from, to) in [
+        ("a.parquet", "first", "parquet", "lance"),
+        ("first", "stream", "lance", "ipc"),
+        ("stream", "second", "ipc", "lance"),
+        ("second", "b.parquet", "lance", "parquet"),
+    ] {
+        assert!(run(
+            root,
+            &["convert", input, output, "--from", from, "--to", to]
+        ));
+    }
+    let rows = |name| {
+        SerializedFileReader::new(File::open(root.join(name))?)?
+            .get_row_iter(None)?
+            .collect::<Result<Vec<_>, parquet::errors::ParquetError>>()
+    };
+    assert_eq!(rows("a.parquet")?, rows("b.parquet")?);
+    let dataset = root.join("dataset.lance");
+    std::fs::create_dir(&dataset)?;
+    assert!(!run(
+        root,
+        &[
+            "convert",
+            "stream",
+            "dataset.lance",
+            "--from",
+            "ipc",
+            "--to",
+            "lance"
+        ]
+    ));
+    assert!(dataset.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn commands_transform_local_files() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    write_two_ids(root)?;
     assert!(run(
         root,
         &[
