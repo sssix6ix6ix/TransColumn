@@ -2,6 +2,8 @@
 
 #[path = "tensors/matrix.rs"]
 mod matrix;
+#[path = "tensors/npy.rs"]
+mod npy;
 #[path = "tensors/safetensors.rs"]
 mod safetensors;
 

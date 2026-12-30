@@ -17,7 +17,7 @@ use transcolumn::{
 };
 
 #[derive(Parser)]
-#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, Avro OCF, ClickHouse Native, Lance, PostgreSQL COPY, ORC, SafeTensors, Zarr v3 and Vortex data")]
+#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, Avro OCF, ClickHouse Native, Lance, PostgreSQL COPY, ORC, NPY, SafeTensors, Zarr v3 and Vortex data")]
 struct Cli {
     /// Report operation time in seconds, excluding startup and argument parsing.
     #[arg(long, global = true)]
@@ -115,7 +115,7 @@ struct Convert {
     /// Select one named 2D SafeTensors tensor or name the sole tensor in a new file.
     #[arg(long, conflicts_with = "native_revision", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     tensor: Option<String>,
-    /// FixedSizeList column in IPC or Parquet (defaults to "values" for Zarr or the tensor name).
+    /// FixedSizeList column in IPC or Parquet (defaults to "values" for NPY and Zarr or the tensor name).
     #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
     column: Option<String>,
     /// Positive chunk dimensions for the new Zarr v3 array (required with --to zarr).
@@ -131,6 +131,7 @@ fn formats() -> impl TypedValueParser<Value = FileFormat> {
         match format {
             FileFormat::Lance => value.help("Standalone Lance 2.2 file."),
             FileFormat::SafeTensors => value.help("One named numeric matrix (--tensor required)."),
+            FileFormat::Npy => value.help("One 2D numeric NumPy array in C order."),
             FileFormat::Zarr => value.help("Local Zarr v3 array directory."),
             FileFormat::PostgresCopy => value.help("Binary COPY input (--schema required)."),
             FileFormat::Orc => value.help("ORC string columns as input to Parquet."),

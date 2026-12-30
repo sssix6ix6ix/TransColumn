@@ -30,6 +30,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 | `clickhouse-native` | `.native` | Несжатый Native, `--native-revision 0` |
 | `lance` | `.lance` | Отдельный файл Lance 2.2 |
 | `jsonl` | `.jsonl`, `.ndjson` | Только запись JSON Lines |
+| `npy` | `.npy` | Одна двумерная числовая матрица в порядке C |
 | `safetensors` | `.safetensors` | Выберите матрицу через `--tensor` |
 | `zarr` | `.zarr` | Путь к массиву v3, для записи нужны `--chunks` |
 
@@ -40,19 +41,20 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 <!-- formats:start -->
 Для доступных пар запустите `transcolumn convert INPUT OUTPUT --from ВХОД --to ВЫХОД` с именами из строки и столбца. Для чтения `pg-copy` добавьте схему, например `--schema id:INTEGER`. Для `safetensors` укажите `--tensor NAME`, для записи `zarr` — размер чанка, например `--chunks 1024x32`.
 
-| Вход ↓ / Выход →  | parquet | ipc | orc | vortex | pg-copy | avro | clickhouse-native | lance | jsonl | safetensors | zarr |
-|-------------------|---------|-----|-----|--------|---------|------|-------------------|-------|-------|-------------|------|
-| parquet           |    П    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |      А      |  А   |
-| ipc               |    Ч    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |      А      |  А   |
-| orc               |    Ч    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |      —      |  —   |
-| vortex            |    А    |  Ч  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
-| pg-copy           |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
-| avro              |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
-| clickhouse-native |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
-| lance             |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
-| jsonl             |    —    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |      —      |  —   |
-| safetensors       |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |      —      |  —   |
-| zarr              |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |      —      |  —   |
+| Вход ↓ / Выход →  | parquet | ipc | orc | vortex | pg-copy | avro | clickhouse-native | lance | jsonl | npy | safetensors | zarr |
+|-------------------|---------|-----|-----|--------|---------|------|-------------------|-------|-------|-----|-------------|------|
+| parquet           |    П    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А  |      А      |  А   |
+| ipc               |    Ч    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А  |      А      |  А   |
+| orc               |    Ч    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
+| vortex            |    А    |  Ч  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
+| pg-copy           |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
+| avro              |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
+| clickhouse-native |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
+| lance             |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
+| jsonl             |    —    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
+| npy               |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
+| safetensors       |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
+| zarr              |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
 
 В Rust передайте пару в `routing::files::FileOptions::plan`, затем вызовите `Plan::execute`.
 
@@ -66,6 +68,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 - `ipc` означает файл Arrow IPC. При записи словарь каждой колонки фиксирован. Обычный обмен IPC ↔ Parquet требует плоской схемы без расширений Arrow.
 - `avro` принимает плоскую запись OCF без сжатия с примитивами и полями, допускающими NULL, без логических типов.
 - В файловой матрице `jsonl` доступен только для записи. Поддержаны целые, строки, Boolean, Decimal128, Date32 и Timestamp.
+- `npy` переносит двумерную числовую матрицу в порядке C с младшим байтом вперёд. Требуется FixedSizeList без NULL.
 - `safetensors` переносит одну именованную двумерную числовую матрицу через колонку FixedSizeList без NULL.
 - `zarr` работает с одним локальным числовым массивом v3 в порядке C, без шардов. В таблице нужна одна колонка FixedSizeList без NULL.
 - `lance` поддерживает отдельный файл 2.2 с плоскими числами, Utf8 и Binary, без векторов и метаданных схемы.
@@ -83,6 +86,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 | CSV и TSV, плоская схема без вещественных чисел | `delimited::Reader::try_new` со схемой и диалектом | `delimited::Writer::try_new` |
 | JSON Lines | `json_lines::Reader::try_new` со схемой | `json_lines::Writer::try_new` |
 | Avro OCF | `avro::Reader::try_new` | `avro::Writer::try_new` |
+| NumPy NPY | `npy::open` | `npy::write` |
 | SafeTensors | `safetensors::open` | `safetensors::write` |
 | Vortex | `open_vortex` | `write_vortex` |
 | Lance | `lance::FILE.reader()` | `lance::FILE.writer()` |
@@ -102,6 +106,34 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 cargo run --locked -q -p transcolumn-cli -- formats
 cargo run --locked -q -p transcolumn --no-default-features --features ipc --example formats
 cargo test --locked -p transcolumn --no-default-features --test formats
+```
+
+### NumPy NPY ↔ Arrow IPC и Parquet
+
+Команда `convert` переносит одну матрицу формы `[N, W]`. Каждая строка становится списком ширины `W` в колонке `FixedSizeList`. Параметр `--column` задаёт имя колонки при записи таблицы и выбирает её при чтении. По умолчанию это `values`. Другие колонки в NPY не попадают.
+
+```sh
+transcolumn convert matrix.npy features.arrow
+transcolumn convert features.arrow restored.npy
+transcolumn convert matrix.npy features.parquet --from npy --to parquet --column vector
+transcolumn convert features.parquet vectors.npy --from parquet --to npy --column vector
+```
+
+Модуль [`transcolumn::npy`](crates/transcolumn/src/npy.rs) с возможностью `ipc` читает NPY 1.0, 2.0 и 3.0 с ASCII-заголовком до 10 000 байт, пишет NPY 1.0. Поддерживаются порядок C, пустые оси и числовые типы `|i1`, `|u1`, `<i2`, `<i4`, `<i8`, `<u2`, `<u4`, `<u8`, `<f2`, `<f4`, `<f8`. Многобайтовые элементы сохраняются младшим байтом вперёд, без изменения битов. Порядок Fortran, обратный порядок байтов, составные и объектные типы вызывают отказ. Читатель разбирает только поля `descr`, `fortran_order` и `shape`, не выполняет код Python и не читает pickle.
+
+Перед чтением `npy::open` проверяет размеры и точную длину данных. CLI читает NPY и Parquet пакетами до 8192 строк, IPC сохраняет границы исходных пакетов. Для Parquet нужна встроенная схема Arrow с фиксированной шириной списка. При записи из своего потока передайте `npy::write` число строк `Some(N)`, если метаданные колонки его не содержат. NULL списка или элемента и несоответствие числа строк прерывают запись. Неполный файл не публикуется, существующий файл не заменяется.
+
+[Проверка через NumPy и PyArrow](scripts/npy-check.py) сравнивает форму, тип и биты после обоих преобразований, в том числе на границе пакетов. Для загрузки используется `numpy.load(..., allow_pickle=False)`. Пиковый RSS процесса CLI в КиБ измерен по одному разу на Linux x86_64 для Float32 ширины 32 при 8192 строках в пакете.
+
+| Строки | Данные | NPY → IPC | IPC → NPY | NPY → Parquet | Parquet → NPY |
+|---:|---:|---:|---:|---:|---:|
+| 32 768 | 4 МиБ | 28 964 | 26 664 | 50 584 | 39 048 |
+| 262 144 | 32 МиБ | 28 844 | 26 808 | 50 692 | 38 780 |
+
+```sh
+python3 -m pip install numpy==2.5.5 pyarrow==27.0.0 safetensors==0.8.0
+CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --workspace --all-features --bin transcolumn
+python3 scripts/npy-check.py --binary target/debug/transcolumn --memory
 ```
 
 ### Локальный массив Zarr v3
@@ -765,7 +797,8 @@ cargo test --locked -p transcolumn --features ipc --test tensors
 | Одна матрица ↔ Arrow IPC | `write_ipc` с `matrix::Reader` | `open_ipc` и `matrix::Writer` |
 | Одна матрица ↔ Parquet | `matrix::Reader::write_parquet` сохраняет LIST и встроенную схему Arrow | `parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder` и `matrix::Writer` |
 | [Именованный тензор SafeTensors](#safetensors--arrow-ipc-и-parquet) ↔ IPC и Parquet | `safetensors::open` и запись выбранной матрицы | `safetensors::from_ipc` или `safetensors::from_parquet` |
-| Целые контейнеры NPY, SafeTensors, Zarr и HDF5 | — | — |
+| [Матрица NPY](#numpy-npy--arrow-ipc-и-parquet) ↔ IPC и Parquet | `npy::open` и запись матрицы | `npy::from_ipc` или `npy::from_parquet` |
+| Целые контейнеры SafeTensors, Zarr и HDF5 | — | — |
 
 Ось 0 задаёт `N` строк таблицы. Ось 1 задаёт `W` элементов одного `FixedSizeList`. Допустимы Int8/16/32/64, UInt8/16/32/64 и Float16/32/64. На машинах little-endian модуль принимает плотно уложенные данные в порядке C с младшим байтом вперёд. Смещение элемента `[i, j]` равно `(i × W + j) × размер_элемента`. Порядок Fortran и обратный порядок байтов вызывают отказ. Ширина должна помещаться в `i32`. Метод `Layout::byte_range` проверяет диапазон строк и возвращает соответствующий диапазон байтов от начала массива.
 

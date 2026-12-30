@@ -101,6 +101,7 @@ impl Display for Capabilities {
         writeln!(f, "- `ipc` означает файл Arrow IPC. При записи словарь каждой колонки фиксирован. Обычный обмен IPC ↔ Parquet требует плоской схемы без расширений Arrow.
 - `avro` принимает плоскую запись OCF без сжатия с примитивами и полями, допускающими NULL, без логических типов.
 - В файловой матрице `jsonl` доступен только для записи. Поддержаны целые, строки, Boolean, Decimal128, Date32 и Timestamp.
+- `npy` переносит двумерную числовую матрицу в порядке C с младшим байтом вперёд. Требуется FixedSizeList без NULL.
 - `safetensors` переносит одну именованную двумерную числовую матрицу через колонку FixedSizeList без NULL.")?;
         #[cfg(all(feature = "ipc", feature = "zarr"))]
         writeln!(
@@ -154,6 +155,7 @@ fn memory(f: &mut Formatter<'_>) -> fmt::Result {
 | CSV и TSV, плоская схема без вещественных чисел | `delimited::Reader::try_new` со схемой и диалектом | `delimited::Writer::try_new` |
 | JSON Lines | `json_lines::Reader::try_new` со схемой | `json_lines::Writer::try_new` |
 | Avro OCF | `avro::Reader::try_new` | `avro::Writer::try_new` |
+| NumPy NPY | `npy::open` | `npy::write` |
 | SafeTensors | `safetensors::open` | `safetensors::write` |")?;
     #[cfg(all(feature = "ipc", feature = "vortex"))]
     writeln!(f, "| Vortex | `open_vortex` | `write_vortex` |")?;

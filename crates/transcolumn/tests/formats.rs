@@ -40,6 +40,8 @@ fn file_grid_distinguishes_readers_writers_and_features() {
     assert_eq!(cell(&table, "ipc", "parquet"), "Ч");
     assert_eq!(cell(&table, "parquet", "ipc"), "А");
     assert_eq!(cell(&table, "ipc", "jsonl"), "А");
+    assert_eq!(cell(&table, "ipc", "npy"), "А");
+    assert_eq!(cell(&table, "npy", "parquet"), "А");
     assert_eq!(cell(&table, "jsonl", "ipc"), "—");
     assert!(table.contains("json_lines::Reader::try_new"));
     for (name, enabled) in [
@@ -70,12 +72,15 @@ fn file_grid_distinguishes_readers_writers_and_features() {
 #[cfg(feature = "ipc")]
 #[test]
 fn array_routes_agree_with_plans_without_opening_files() {
-    use FileFormat::{SafeTensors, Zarr};
+    use FileFormat::{Npy, SafeTensors, Zarr};
     use std::path::Path;
     use transcolumn::routing::files::{FileFormat, FileOptions};
     for &(_, from) in FileFormat::NAMES {
         for &(_, to) in FileFormat::NAMES {
-            if ![from, to].iter().any(|f| matches!(f, SafeTensors | Zarr)) {
+            if ![from, to]
+                .iter()
+                .any(|f| matches!(f, Npy | SafeTensors | Zarr))
+            {
                 continue;
             }
             let options = FileOptions {

@@ -70,6 +70,7 @@ pub fn setup(root: &Path) -> Result {
     let matrix = root.join("matrix");
     fs::create_dir(&matrix)?;
     fs::copy(fixtures.join("tensors/matrix.arrow"), matrix.join("ipc"))?;
+    fs::copy(fixtures.join("tensors/matrix.npy"), root.join("npy"))?;
     let safe = root.join("safetensors");
     fs::copy(fixtures.join("tensors/matrix.safetensors"), &safe)?;
     Pair(SafeTensors, Parquet).api(&safe, &matrix.join("parquet"))?;
@@ -201,6 +202,11 @@ fn check_matrix(format: FileFormat, path: &Path) -> Result {
     ];
     let bytes: Vec<_> = bits.into_iter().flat_map(u32::to_le_bytes).collect();
     match format {
+        Npy => {
+            // For this compact header the v1 writer matches numpy.save exactly.
+            let expected = include_bytes!("../../../transcolumn/tests/fixtures/tensors/matrix.npy");
+            assert_eq!(fs::read(path)?, expected);
+        }
         SafeTensors => {
             let file = fs::read(path)?;
             let len = u64::from_le_bytes(file[..8].try_into()?) as usize;

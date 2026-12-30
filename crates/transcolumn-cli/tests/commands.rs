@@ -222,6 +222,25 @@ fn converts_native_both_ways_and_rejects_incompatible_flags() -> std::io::Result
 }
 
 #[test]
+fn npy_uses_its_signature_and_default_values_column() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let original = include_bytes!("../../transcolumn/tests/fixtures/tensors/matrix.npy");
+    std::fs::write(root.join("source"), original)?;
+    assert!(run(root, &["convert", "source", "table.arrow"]));
+    assert!(run(
+        root,
+        &["convert", "table.arrow", "copy.npy", "--column", "values"]
+    ));
+    assert_eq!(std::fs::read(root.join("copy.npy"))?, original);
+    for (flag, value) in [("--tensor", "v"), ("--chunks", "2x3"), ("--from", "ipc")] {
+        assert!(!run(root, &["convert", "source", "bad.arrow", flag, value]));
+        assert!(!root.join("bad.arrow").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn convert_selects_a_single_named_tensor() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
