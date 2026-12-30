@@ -73,7 +73,8 @@ pg-copy-arrow = ["dep:arrow-array", "dep:arrow-schema", "arrow-schema/canonical_
 # Use the same Parquet writer, UUID mapping and staged publication as the IPC conversions.
 pg-copy-parquet = ["pg-copy-arrow", "ipc"]
 # Expose parquet-rs delta and definition-level encoders for borrowed UTF-8 data.
-ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer"]
+# Avro OCF uses serde for embedded schemas and a fresh UUID v4 as each file's sync marker.
+ipc = ["dep:bytes", "parquet/experimental", "dep:arrow-ipc", "parquet/arrow", "parquet/arrow_canonical_extension_types", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer", "dep:serde", "dep:uuid"]
 orc = ["ipc", "dep:arrow-buffer", "dep:prost"]
 lance = ["dep:prost"]
 lance-delta = ["lance", "ipc", "dep:bytemuck"]
