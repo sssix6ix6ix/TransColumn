@@ -2340,9 +2340,12 @@ dependencies = [
 name = "transcolumn-cli"
 version = "0.1.0"
 dependencies = [
+ "arrow-array 60.3.0",
+ "arrow-ipc",
  "arrow-schema 60.3.0",
  "clap",
  "parquet",
+ "serde_json",
  "tempfile",
  "transcolumn",
 ]
