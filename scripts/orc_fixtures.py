@@ -1,5 +1,7 @@
 """Cross-check the general ORC source against the independent Arrow C++ reader."""
+from datetime import date
 from decimal import Decimal
+from pathlib import Path
 import subprocess
 
 import pyarrow as pa
@@ -41,7 +43,33 @@ def rejected(cli, source, message):
             raise ValueError(f"unsafe ORC rejection for {source}: {run.stderr!r}")
 
 
+def check_orc_calendar(cli, root):
+    # Apache ORC Java 1.4.4, UTC, struct<day:date>, compression NONE.
+    # java.sql.Date.valueOf("1500-01-01") is epoch day -171655 in the hybrid
+    # calendar. The footer contains neither a writer ID nor a calendar flag.
+    fixtures = Path(__file__).resolve().parents[1] / "crates/transcolumn/tests/fixtures"
+    source = root / "legacy.orc"
+    source.write_bytes((fixtures / "java-legacy-date.orc").read_bytes())
+    rejected(cli, source, b"ambiguous ORC DATE")
+
+    # ORC C++ also omits the flag but PyArrow writes proleptic Gregorian days.
+    gregorian = root / "gregorian.orc"
+    table = pa.table({"day": [date(1500, 1, 1), None, date(1582, 10, 14), date(1582, 10, 15)]})
+    orc.write_table(table, gregorian)
+    # Java 1.5.4, same writer options, writer ID 0, no calendar flag.
+    # The first Gregorian day is unambiguous, as is a missing value.
+    cutover = fixtures / "java-cutover.orc"
+    for path, expected in [(gregorian, table), (cutover, pa.table({"day": [date(1582, 10, 15), None]}))]:
+        for suffix in [".arrow", ".parquet"]:
+            output = root / (path.stem + suffix)
+            subprocess.run([cli, "convert", path, output], check=True)
+            actual = pa.ipc.open_file(output).read_all() if suffix == ".arrow" else pq.read_table(output)
+            if not actual.equals(expected):
+                raise ValueError(f"ORC calendar mismatch in {output}")
+
+
 def check_orc_reader(cli, root):
+    check_orc_calendar(cli, root)
     table = mixed_table()
     for version, codec, threshold in [
         ("0.11", "uncompressed", 1), ("0.12", "zlib", 1), ("0.12", "zstd", 1), ("0.12", "uncompressed", 0)

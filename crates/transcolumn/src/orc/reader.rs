@@ -7,7 +7,8 @@ use std::{fs::File, path::Path, sync::Arc};
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{
     RecordBatch, RecordBatchReader,
-    types::{Decimal128Type, validate_decimal_precision_and_scale},
+    cast::AsArray,
+    types::{Date32Type, Decimal128Type, validate_decimal_precision_and_scale},
 };
 use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit};
 use prost::Message;
@@ -61,11 +62,13 @@ pub struct OrcReader {
     limit: u64,
     remaining: u64,
     local_time: bool,
+    proleptic_dates: bool,
     failed: bool,
 }
 
 /// Open a flat ORC 0.11/0.12 table. Local TIMESTAMP requires a UTC writer.
-/// Stripe contents and counts are checked while consuming the reader.
+/// Dates before 1582-10-15 require an explicit proleptic Gregorian calendar
+/// or an ORC C++ writer. Stripe contents and counts are checked during iteration.
 pub fn open_orc(input: impl AsRef<Path>) -> Result<OrcReader> {
     OrcReader::open(input.as_ref(), false)
 }
@@ -85,6 +88,12 @@ impl OrcReader {
             schema,
             limit,
             local_time,
+            // ORC C++ (writer ID 1, including PyArrow) uses proleptic days.
+            // Legacy Java writers may omit both fields and use a hybrid calendar.
+            proleptic_dates: matches!(
+                (footer.calendar, footer.writer),
+                (Some(2), _) | (None, Some(1))
+            ),
             stripes: footer.stripes.into_iter(),
             index: 0,
             previous: 3,
@@ -147,6 +156,15 @@ impl OrcReader {
             let values = column
                 .array(&mut self.file, &self.streams, rows, field.data_type())
                 .with_context(|| format!("ORC column {:?}", field.name()))?;
+            if !self.proleptic_dates && field.data_type() == &DataType::Date32 {
+                const GREGORIAN_START: i32 = -141_427; // 1582-10-15, days since 1970-01-01
+                let days = values.as_primitive::<Date32Type>();
+                ensure!(
+                    days.iter().flatten().all(|day| day >= GREGORIAN_START),
+                    "ambiguous ORC DATE before 1582-10-15 in column {:?} without calendar metadata",
+                    field.name()
+                );
+            }
             remaining_bytes = remaining_bytes
                 .checked_sub(values.get_buffer_memory_size())
                 .context("decoded ORC stripe exceeds 512 MiB")?;

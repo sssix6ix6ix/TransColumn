@@ -31,6 +31,8 @@ pub(super) struct Footer {
     pub types: Vec<Type>,
     #[prost(uint64, optional, tag = "6")]
     pub rows: Option<u64>,
+    #[prost(uint32, optional, tag = "9")]
+    pub writer: Option<u32>,
     #[prost(bytes, optional, tag = "10")]
     pub encryption: Option<Vec<u8>>,
     #[prost(int32, optional, tag = "11")]
