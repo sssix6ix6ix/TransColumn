@@ -2,7 +2,6 @@ use std::{fs::File, path::Path};
 
 use anyhow::Result;
 use arrow_array::RecordBatchReader;
-use arrow_ipc::writer::FileWriter;
 use arrow_schema::{DataType, Schema};
 
 use super::{Format, Plan, Route};
@@ -82,9 +81,7 @@ impl Writer {
                 } else {
                     Route::Arrow
                 };
-                Plan::new(route, move |out| {
-                    ipc::write_parquet(reader, schema, out, "Arrow")
-                })
+                Plan::new(route, move |out| ipc::write_parquet(reader, out))
             }
             Self::IpcFile => {
                 Target::IpcFile.check_schema(&schema)?;
@@ -92,9 +89,7 @@ impl Writer {
                     if checked {
                         return ipc::write_checked_ipc(reader, out);
                     }
-                    Target::IpcFile.write_file(reader, out, |file, schema| {
-                        Ok(FileWriter::try_new_buffered(file, &schema)?)
-                    })
+                    ipc::write_ipc(reader, out)
                 })
             }
             #[cfg(feature = "vortex")]

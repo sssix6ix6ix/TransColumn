@@ -1,16 +1,18 @@
-//! File-to-file conversions via Arrow record batches.
+//! Independent Arrow IPC and flat Parquet endpoints for Arrow record batches.
 pub(crate) mod utf8;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
-use crate::arrow_stream::Target;
+use crate::arrow_stream::{self, Target};
 use anyhow::{Context, Result, ensure};
-use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray};
+use arrow_array::{
+    RecordBatch, RecordBatchIterator, RecordBatchReader, RecordBatchWriter, StringArray,
+};
 use arrow_ipc::{
     reader::{FileReader, read_footer_length},
     writer::FileWriter,
@@ -30,6 +32,7 @@ use parquet::{
         metadata::ParquetMetaDataReader, properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT,
         writer::SerializedFileWriter,
     },
+    schema::types::ColumnDescPtr,
 };
 
 pub(crate) fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
@@ -106,15 +109,18 @@ fn check_ipc_index(file: &mut File) -> Result<()> {
 /// A schema-only file and zero-length batches produce a valid empty table.
 /// The destination is never replaced.
 pub fn ipc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
-    let reader = open_ipc(input.as_ref())?;
-    let schema = reader.schema();
+    let reader = open_ipc(input)?;
     Target::Parquet
-        .check_schema(&schema)
+        .check_schema(&reader.schema())
         .map_err(|e| anyhow::anyhow!("unsupported IPC {e}"))?;
-    write_parquet(reader, schema, output.as_ref(), "IPC")
+    write_parquet(reader, output)
 }
 
-pub(crate) fn open_ipc(input: &Path) -> Result<impl RecordBatchReader + use<>> {
+/// Open a file-format Arrow IPC source (not an IPC stream).
+/// The schema and dictionaries are loaded up front. Each call to `next`
+/// reads one indexed batch, including empty batches. An error ends iteration.
+/// Separate footer metadata is rejected because it has no place in the schema.
+pub fn open_ipc(input: impl AsRef<Path>) -> Result<impl RecordBatchReader + 'static> {
     let mut file = File::open(input)?;
     check_ipc_index(&mut file)?;
     let mut reader = FileReader::try_new_buffered(file, None)?;
@@ -124,10 +130,11 @@ pub(crate) fn open_ipc(input: &Path) -> Result<impl RecordBatchReader + use<>> {
     );
     let schema = reader.schema();
     // FileReader can signal EOF for a malformed indexed message.
-    let batches = (0..reader.num_batches()).map(move |_| {
+    let batches = (0..reader.num_batches()).map(move |index| {
         reader
             .next()
             .unwrap_or_else(|| Err(ArrowError::IpcError("missing IPC batch".into())))
+            .map_err(|e| ArrowError::IpcError(format!("IPC batch {index}: {e}")))
     });
     Ok(until_error(batches, schema))
 }
@@ -149,61 +156,69 @@ fn until_error(
     RecordBatchIterator::new(stream, schema)
 }
 
-// The caller has already checked the declared schema against Target::Parquet.
-pub(crate) fn write_parquet(
-    reader: impl RecordBatchReader,
-    schema: SchemaRef,
-    output: &Path,
-    source: &str,
-) -> Result<()> {
-    staged(output, |out| {
-        let (mut writer, factory) =
-            ArrowWriter::try_new(out, schema.clone(), None)?.into_serialized_writer()?;
-        let descriptors = writer.schema_descr().columns().to_vec();
-        let mut dictionaries = HashMap::new();
-        for (i, batch) in reader.enumerate() {
-            let batch = batch.with_context(|| format!("reading {source} batch {i}"))?;
-            Target::Parquet.check_batch(&schema, &batch, &mut dictionaries)?;
-            for start in (0..batch.num_rows()).step_by(DEFAULT_MAX_ROW_GROUP_ROW_COUNT) {
-                let rows = (batch.num_rows() - start).min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT);
-                write_group(
-                    &mut writer,
-                    &factory,
-                    &descriptors,
-                    &batch.slice(start, rows),
-                )?;
-            }
-        }
-        writer.close()?;
-        Ok(())
-    })
+/// Stream any Arrow reader into a new flat Parquet file.
+/// Each nonempty batch becomes one or more row groups. Compatible Utf8
+/// columns reuse the original value buffer. See [`Target::Parquet`].
+pub fn write_parquet(source: impl RecordBatchReader, output: impl AsRef<Path>) -> Result<()> {
+    Target::Parquet.write_file(source, output, ParquetWriter::open)
 }
 
-// The schema check above establishes one Parquet leaf per Arrow field.
-fn write_group(
-    writer: &mut SerializedFileWriter<&mut File>,
-    factory: &ArrowRowGroupWriterFactory,
-    descriptors: &[parquet::schema::types::ColumnDescPtr],
-    batch: &RecordBatch,
-) -> Result<()> {
-    let columns = factory.create_column_writers(writer.flushed_row_groups().len())?;
-    let schema = batch.schema();
-    let mut group = writer.next_row_group()?;
-    for (i, mut column) in columns.into_iter().enumerate() {
-        let array = batch.column(i);
-        if let Some(strings) = array.as_any().downcast_ref::<StringArray>()
-            && let Some(chunk) = utf8::try_encode(strings, descriptors[i].clone())?
-        {
-            chunk.append(&mut group)?;
-        } else {
-            for leaf in compute_leaves(schema.field(i), array)? {
-                column.write(&leaf)?;
-            }
-            column.close()?.append_to_row_group(&mut group)?;
-        }
+struct ParquetWriter {
+    writer: SerializedFileWriter<File>,
+    factory: ArrowRowGroupWriterFactory,
+    descriptors: Vec<ColumnDescPtr>,
+}
+
+impl ParquetWriter {
+    fn open(file: File, schema: SchemaRef) -> Result<Self> {
+        let (writer, factory) =
+            ArrowWriter::try_new(file, schema, None)?.into_serialized_writer()?;
+        let descriptors = writer.schema_descr().columns().to_vec();
+        Ok(Self {
+            writer,
+            factory,
+            descriptors,
+        })
     }
-    group.close()?;
-    Ok(())
+
+    // The schema check establishes one Parquet leaf per Arrow field.
+    fn write_group(&mut self, batch: &RecordBatch) -> Result<()> {
+        let columns = self
+            .factory
+            .create_column_writers(self.writer.flushed_row_groups().len())?;
+        let mut group = self.writer.next_row_group()?;
+        for (i, mut column) in columns.into_iter().enumerate() {
+            let array = batch.column(i);
+            if let Some(strings) = array.as_any().downcast_ref::<StringArray>()
+                && let Some(chunk) = utf8::try_encode(strings, self.descriptors[i].clone())?
+            {
+                chunk.append(&mut group)?;
+            } else {
+                for leaf in compute_leaves(batch.schema_ref().field(i), array)? {
+                    column.write(&leaf)?;
+                }
+                column.close()?.append_to_row_group(&mut group)?;
+            }
+        }
+        group.close()?;
+        Ok(())
+    }
+}
+
+impl RecordBatchWriter for ParquetWriter {
+    fn write(&mut self, batch: &RecordBatch) -> Result<(), ArrowError> {
+        for start in (0..batch.num_rows()).step_by(DEFAULT_MAX_ROW_GROUP_ROW_COUNT) {
+            let rows = (batch.num_rows() - start).min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT);
+            self.write_group(&batch.slice(start, rows))
+                .map_err(|e| ArrowError::ExternalError(e.into_boxed_dyn_error()))?;
+        }
+        Ok(())
+    }
+
+    fn close(self) -> Result<(), ArrowError> {
+        self.writer.close()?;
+        Ok(())
+    }
 }
 
 // A stored Arrow schema can provide wider offsets and a time zone, but
@@ -243,22 +258,29 @@ fn check_parquet_types(metadata: &ArrowReaderMetadata) -> Result<()> {
 /// Decode flat Parquet to an Arrow IPC file in batches of at most 8192 rows.
 /// Empty groups contribute no rows. The destination is never replaced.
 pub fn parquet_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
-    write_checked_ipc(open_parquet(input.as_ref())?, output.as_ref())
+    write_checked_ipc(open_parquet(input)?, output.as_ref())
+}
+
+/// Stream any Arrow reader into a new Arrow IPC file. The schema is written
+/// even for a reader that yields no batches. Batch boundaries, including
+/// zero-length batches, are retained. See [`Target::IpcFile`].
+pub fn write_ipc(source: impl RecordBatchReader, output: impl AsRef<Path>) -> Result<()> {
+    Target::IpcFile.write_file(source, output, ipc_writer)
+}
+
+fn ipc_writer(file: File, schema: SchemaRef) -> Result<impl RecordBatchWriter> {
+    Ok(FileWriter::try_new_buffered(file, &schema)?)
 }
 
 // The flat Parquet reader has already checked schema, row counts and values.
 pub(crate) fn write_checked_ipc(reader: impl RecordBatchReader, output: &Path) -> Result<()> {
-    staged(output, |file| {
-        let mut writer = FileWriter::try_new_buffered(file, &reader.schema())?;
-        for batch in reader {
-            writer.write(&batch?)?;
-        }
-        writer.finish()?;
-        Ok(())
-    })
+    arrow_stream::write_file(reader, output, ipc_writer)
 }
 
-pub(crate) fn open_parquet(input: &Path) -> Result<impl RecordBatchReader + use<>> {
+/// Open a flat Parquet source with the original Arrow schema and metadata.
+/// Batches have at most 8192 rows and never span row groups. Empty groups
+/// are skipped. Read to EOF to verify all values and row counts.
+pub fn open_parquet(input: impl AsRef<Path>) -> Result<impl RecordBatchReader + 'static> {
     let mut file = File::open(input)?;
     let footer = crate::read_parquet_footer_for_arrow(&mut file)?;
     let parquet = ParquetMetaDataReader::decode_metadata(&footer)?;

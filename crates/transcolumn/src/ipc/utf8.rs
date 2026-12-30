@@ -219,7 +219,7 @@ pub(crate) struct Chunk {
 impl Chunk {
     pub(crate) fn append(
         self,
-        group: &mut parquet::file::writer::SerializedRowGroupWriter<'_, &mut std::fs::File>,
+        group: &mut parquet::file::writer::SerializedRowGroupWriter<'_, impl io::Write + Send>,
     ) -> Result<()> {
         group.append_column(&Fragments(&self.parts), self.close)?;
         Ok(())
