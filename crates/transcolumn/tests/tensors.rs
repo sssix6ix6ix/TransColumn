@@ -2,6 +2,8 @@
 
 #[path = "tensors/matrix.rs"]
 mod matrix;
+#[path = "tensors/safetensors.rs"]
+mod safetensors;
 
 use std::io::Cursor;
 

@@ -7,7 +7,7 @@ use transcolumn::{
 };
 
 #[derive(Parser)]
-#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, Avro OCF, ClickHouse Native, Lance, PostgreSQL COPY, ORC and Vortex data")]
+#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, Avro OCF, ClickHouse Native, Lance, PostgreSQL COPY, ORC, SafeTensors and Vortex data")]
 struct Cli {
     /// Report operation time in seconds, excluding startup and argument parsing.
     #[arg(long, global = true)]
@@ -18,7 +18,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write Parquet with --compression or convert Avro OCF, ClickHouse Native or Lance with --from and --to.
+    /// Write Parquet with --compression or convert Avro OCF, ClickHouse Native, Lance or SafeTensors with --from and --to.
     Convert {
         input: PathBuf,
         output: PathBuf,
@@ -31,7 +31,7 @@ enum Command {
             conflicts_with_all = ["from", "to", "native_revision"]
         )]
         compression: Option<Codec>,
-        /// Explicit input format. One side must be avro, clickhouse-native or lance.
+        /// Explicit input format. One side must be avro, clickhouse-native, lance or safetensors.
         #[arg(long, value_enum, requires = "to")]
         from: Option<FileFormat>,
         /// Explicit output format.
@@ -40,6 +40,12 @@ enum Command {
         /// ClickHouse Native revision (default and only supported value: 0).
         #[arg(long, requires = "from")]
         native_revision: Option<u64>,
+        /// Select one named 2D SafeTensors tensor or name the sole tensor in a new file.
+        #[arg(long, requires = "from", conflicts_with = "native_revision", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        tensor: Option<String>,
+        /// FixedSizeList column in IPC or Parquet (defaults to the tensor name).
+        #[arg(long, requires = "tensor", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        column: Option<String>,
     },
     /// Encode Arrow IPC file batches as Parquet row groups.
     IpcToParquet { input: PathBuf, output: PathBuf },
@@ -90,18 +96,28 @@ enum FileFormat {
     ClickHouseNative,
     /// Standalone Lance 2.2 file.
     Lance,
+    /// One named numeric matrix (--tensor required).
+    #[value(name = "safetensors")]
+    SafeTensors,
     Parquet,
     Ipc,
 }
 
-impl From<FileFormat> for Format {
-    fn from(format: FileFormat) -> Self {
-        match format {
-            FileFormat::Avro => transcolumn::avro::FORMAT,
-            FileFormat::ClickHouseNative => Self::ClickHouseNative,
-            FileFormat::Lance => transcolumn::lance::FILE,
-            FileFormat::Parquet => Self::Parquet,
-            FileFormat::Ipc => Self::IpcFile,
+fn invalid_conversion(message: &str) -> ! {
+    Cli::command()
+        .error(clap::error::ErrorKind::InvalidValue, message)
+        .exit()
+}
+
+impl FileFormat {
+    fn table(self) -> Format {
+        match self {
+            Self::Avro => transcolumn::avro::FORMAT,
+            Self::ClickHouseNative => Format::ClickHouseNative,
+            Self::Lance => transcolumn::lance::FILE,
+            Self::SafeTensors => invalid_conversion("--tensor is required for safetensors"),
+            Self::Parquet => Format::Parquet,
+            Self::Ipc => Format::IpcFile,
         }
     }
 }
@@ -220,25 +236,39 @@ fn parse_size(value: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("invalid file size {value}"))
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let Some(command) = cli.command else {
-        return match Cli::command().print_help() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("transcolumn: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    };
-    let start = std::time::Instant::now();
-    let result = match command {
+fn execute(command: Command, timing: bool) -> Result<(), impl std::fmt::Display> {
+    match command {
         Command::Convert {
             input,
             output,
             compression: Some(codec),
             ..
         } => transcolumn::convert(input, output, codec.into()),
+        Command::Convert {
+            input,
+            output,
+            from: Some(from),
+            to: Some(to),
+            tensor: Some(tensor),
+            column,
+            ..
+        } => {
+            use FileFormat::{Ipc, Parquet, SafeTensors};
+            use transcolumn::safetensors;
+            const BATCH_ROWS: usize = 8192;
+            let name = column.as_deref().unwrap_or(&tensor);
+            match (from, to) {
+                (SafeTensors, Ipc) => safetensors::open(input, &tensor, name, BATCH_ROWS)
+                    .and_then(|reader| transcolumn::write_ipc(reader, output)),
+                (SafeTensors, Parquet) => safetensors::open(input, &tensor, name, BATCH_ROWS)
+                    .and_then(|reader| reader.write_parquet(output)),
+                (Ipc, SafeTensors) => safetensors::from_ipc(input, output, &tensor, name),
+                (Parquet, SafeTensors) => {
+                    safetensors::from_parquet(input, output, &tensor, name, BATCH_ROWS)
+                }
+                _ => invalid_conversion("--tensor requires safetensors paired with ipc or parquet"),
+            }
+        }
         Command::Convert {
             input,
             output,
@@ -251,19 +281,16 @@ fn main() -> ExitCode {
                 .iter()
                 .all(|format| matches!(format, FileFormat::Parquet | FileFormat::Ipc))
             {
-                Cli::command()
-                    .error(
-                        clap::error::ErrorKind::InvalidValue,
-                        "--from or --to must be avro, clickhouse-native or lance",
-                    )
-                    .exit();
+                invalid_conversion(
+                    "--from or --to must be avro, clickhouse-native, lance or safetensors",
+                );
             }
             let options = Options {
                 native_revision,
                 ..Default::default()
             };
-            Format::from(from)
-                .to(to.into())
+            from.table()
+                .to(to.table())
                 .and_then(|conversion| conversion.plan(input, options))
                 .and_then(|plan| plan.execute(output))
                 .map(|_| ())
@@ -294,7 +321,7 @@ fn main() -> ExitCode {
         }
         Command::OrcToParquet { input, output } => {
             transcolumn::orc_to_parquet(input, output).map(|stats| {
-                if cli.timing {
+                if timing {
                     eprintln!(
                         "reused_bytes={} length_seconds={}",
                         stats.reused_bytes,
@@ -313,7 +340,22 @@ fn main() -> ExitCode {
             let destination = output.unwrap_or_else(|| input.join("compacted"));
             transcolumn::compact(input, destination, target_file_size)
         }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        return match Cli::command().print_help() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("transcolumn: {error}");
+                ExitCode::FAILURE
+            }
+        };
     };
+    let start = std::time::Instant::now();
+    let result = execute(command, cli.timing);
     if let Err(error) = result {
         eprintln!("transcolumn: {error:#}");
         return ExitCode::FAILURE;

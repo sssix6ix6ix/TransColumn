@@ -289,6 +289,22 @@ pub struct Writer<W> {
     row: usize,
 }
 
+pub(crate) fn column_index(schema: &Schema, column: &str) -> Result<usize> {
+    let mut matches = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.name() == column);
+    let (index, _) = matches
+        .next()
+        .with_context(|| format!("missing matrix column {column:?}"))?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous matrix column {column:?}"
+    );
+    Ok(index)
+}
+
 impl<W: Write> Writer<W> {
     /// Select exactly one matching column. Supply `rows` when the field
     /// lacks `transcolumn.matrix.rows`. A conflicting declaration is an error.
@@ -298,19 +314,19 @@ impl<W: Write> Writer<W> {
         column: &str,
         rows: Option<usize>,
     ) -> Result<Self> {
-        let mut matches = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.name() == column);
-        let (index, field) = matches
-            .next()
-            .with_context(|| format!("missing matrix column {column:?}"))?;
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous matrix column {column:?}"
-        );
-        let layout = Layout::from_field(field, rows)?;
+        Self::try_open(schema, column, rows, |_| Ok(output))
+    }
+
+    /// Allow a container to write its header using the validated layout.
+    pub(crate) fn try_open(
+        schema: SchemaRef,
+        column: &str,
+        rows: Option<usize>,
+        open: impl FnOnce(&Layout) -> Result<W>,
+    ) -> Result<Self> {
+        let index = column_index(&schema, column)?;
+        let layout = Layout::from_field(schema.field(index), rows)?;
+        let output = open(&layout)?;
         Ok(Self {
             output,
             schema,

@@ -219,3 +219,74 @@ fn converts_native_both_ways_and_rejects_incompatible_flags() -> std::io::Result
     assert!(!root.join("out").exists());
     Ok(())
 }
+
+#[test]
+fn convert_selects_a_single_named_tensor() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let original = include_bytes!("../../transcolumn/tests/fixtures/tensors/matrix.safetensors");
+    std::fs::write(root.join("source"), original)?;
+    let convert = |from: &str, to: &str, input: &str, output: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_transcolumn"))
+            .current_dir(root)
+            .args(["convert", input, output, "--from", from, "--to", to])
+            .args(extra)
+            .output()
+    };
+    for format in ["ipc", "parquet"] {
+        let extract = ["--tensor", "embedding", "--column", "v"];
+        let result = convert("safetensors", format, "source", format, &extract)?;
+        assert!(result.status.success(), "{result:?}");
+        let name = format!("out-{format}");
+        let export = ["--tensor", "selected", "--column", "v"];
+        let result = convert(format, "safetensors", format, &name, &export)?;
+        assert!(result.status.success(), "{result:?}");
+        let before = std::fs::read(root.join(&name))?;
+        assert!(
+            !convert(format, "safetensors", format, &name, &export)?
+                .status
+                .success()
+        );
+        assert_eq!(std::fs::read(root.join(&name))?, before);
+        let output = format!("verify-{format}");
+        assert!(
+            convert(
+                "safetensors",
+                format,
+                &name,
+                &output,
+                &["--tensor", "selected"]
+            )?
+            .status
+            .success()
+        );
+    }
+    for args in [
+        &[][..],
+        &["--tensor", ""],
+        &["--column", "v"],
+        &["--tensor", "missing"],
+        &["--tensor", "aux"],
+        &["--tensor", "embedding", "--native-revision", "0"],
+    ] {
+        assert!(
+            !convert("safetensors", "ipc", "source", "bad", args)?
+                .status
+                .success()
+        );
+    }
+    for (from, to) in [
+        ("safetensors", "lance"),
+        ("ipc", "avro"),
+        ("ipc", "safetensors"),
+    ] {
+        assert!(
+            !convert(from, to, "ipc", "bad", &["--tensor", "embedding"])?
+                .status
+                .success()
+        );
+    }
+    assert!(!root.join("bad").exists());
+    assert_eq!(std::fs::read(root.join("source"))?, original);
+    Ok(())
+}
