@@ -447,6 +447,7 @@ def compression_benchmark(binary, inspector, root, runs):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, help="check an already built run_end executable without Cargo")
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--compression", action="store_true", help="benchmark Arrow compression")
     parser.add_argument("--baseline", type=Path, help="benchmark against a pre-CFF-100 run_end binary")
@@ -457,14 +458,19 @@ if __name__ == "__main__":
         parser.error("--baseline requires --runs")
     if args.runs < 0:
         parser.error("negative runs")
-    cmd = ["cargo", "build", "--locked", "--features", "vortex", "--example", "run_end", "--message-format=json"]
-    if args.runs:
-        cmd.append("--release")
-    if args.compression:
-        cmd.extend(["--example", "vortex_bytes"])
-    events = map(json.loads, subprocess.check_output(cmd, text=True).splitlines())
-    binaries = {e["target"]["name"]: e["executable"] for e in events if e.get("executable")}
-    binary = binaries["run_end"]
+    if args.binary is not None:
+        if args.runs:
+            parser.error("--binary is only for verification without --runs")
+        binary = args.binary.resolve(strict=True)
+    else:
+        cmd = ["cargo", "build", "--locked", "--features", "vortex", "--example", "run_end", "--message-format=json"]
+        if args.runs:
+            cmd.append("--release")
+        if args.compression:
+            cmd.extend(["--example", "vortex_bytes"])
+        events = map(json.loads, subprocess.check_output(cmd, text=True).splitlines())
+        binaries = {e["target"]["name"]: e["executable"] for e in events if e.get("executable")}
+        binary = binaries["run_end"]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         probe(binary, root)

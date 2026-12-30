@@ -703,7 +703,11 @@ python3 scripts/pco-check.py
 ./scripts/check.sh
 ```
 
-Первый скрипт устанавливает зафиксированные версии `cargo-depgraph-check`, `cargo-fallow` и Nextest в `.check-tools/`. Второй проверяет форматирование, `Cargo.lock`, разрешённые зависимости между крейтами, структуру кода, Clippy и тесты. GitHub Actions выполняет те же команды на Linux для pull request и push в `main`.
+Первый скрипт устанавливает зафиксированные версии `cargo-depgraph-check`, `cargo-fallow` и Nextest в `.check-tools/`. Второй проверяет форматирование, `Cargo.lock`, разрешённые зависимости между крейтами, структуру кода, Clippy и тесты.
+
+GitHub Actions запускает оба задания [Checks](.github/workflows/check.yml) на каждый pull request и при ручном запуске. Новый коммит в PR отменяет устаревший запуск этого PR. Задания отдельно кешируют зависимости Rust для тестов и сборки release. Общие кеши Rust заполняются из `main`.
+
+После push в `main` [Verify main](.github/workflows/main.yml) сверяет дерево файлов и обоих родителей коммита с временным слиянием, проверенным в PR. Повторную сборку можно пропустить только при успехе обоих заданий одного запуска и наличии кешей инструментов и зависимостей Rust. При прямом push, изменившейся базе, неполных данных или отсутствии кеша запускаются оба задания. Проверить выбор сценария локально можно командой `python3 scripts/test_checked_merge.py`.
 
 ## Codex Cloud
 
@@ -713,13 +717,14 @@ python3 scripts/pco-check.py
 
 ## Проверка совместимости и бенчмарк v0.1
 
-В GitHub Actions отдельная задача `Parquet compatibility (DuckDB and PyArrow)` проверяет `convert`, `merge` и `compact` на Ubuntu для pull request и push в `main`. Для повторения проверки на Linux или macOS с Python 3.12 выполните из корня проекта
+В GitHub Actions задача `Parquet compatibility (DuckDB and PyArrow)` проверяет `convert`, `merge`, `compact` и преобразование Parquet в Vortex на Ubuntu. Обе проверки используют один и тот же пример `run_end` из сборки release. Для повторения проверки на Linux или macOS с Python 3.12 выполните из корня проекта
 
 ```sh
 python3.12 -m venv /tmp/transcolumn-check
 /tmp/transcolumn-check/bin/python -m pip install -r scripts/parquet-check-requirements.txt
 cargo build --release --locked --features vortex --bin transcolumn --example run_end
 /tmp/transcolumn-check/bin/python scripts/parquet-check.py --vortex
+/tmp/transcolumn-check/bin/python scripts/run-end-check.py --binary target/release/examples/run_end
 ```
 
 С флагом `--vortex` скрипт создаёт двухблочный файл `mixed` через `run_end` и вызывает `convert` для каждого кодека. PyArrow и DuckDB сверяют результат с эталоном Arrow IPC. Для пустого файла и вложенной схемы входные данные создаёт независимый писатель vortex-data. Проверяется отказ при вложенной схеме и защита существующего файла.
@@ -818,6 +823,8 @@ cargo run --locked --features vortex --example run_end -- input.parquet output.v
 /tmp/transcolumn-check/bin/python scripts/run-end-check.py
 /tmp/transcolumn-check/bin/python scripts/run-end-check.py --runs 5
 ```
+
+По умолчанию `run-end-check.py` сам собирает пример. Для проверки готового файла передайте `--binary` с путём к `run_end`. Этот режим не запускает Cargo и несовместим с бенчмарками.
 
 Скрипт `run-end-check.py` генерирует пары Parquet и Arrow IPC во временном каталоге. Он проверяет выбор пути по колонкам и группам строк, затем открывает каждый файл Vortex с диска и сравнивает схему, значения, порядок и позиции NULL с эталоном Arrow. При сравнении Arrow string_view приводится к string. В обоих режимах проверяются UUID, группы из нескольких порций Arrow и отказ без публикации результата для повреждённых футеров и неподдерживаемых файлов.
 
