@@ -11,6 +11,8 @@ pub mod arrow_stream;
 pub mod avro;
 #[cfg(feature = "ipc")]
 pub mod delimited;
+#[cfg(feature = "hdf5")]
+pub mod hdf5;
 #[cfg(feature = "ipc")]
 pub mod json_lines;
 #[cfg(feature = "ipc")]

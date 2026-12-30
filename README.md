@@ -30,31 +30,33 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 | `clickhouse-native` | `.native` | Несжатый Native, `--native-revision 0` |
 | `lance` | `.lance` | Отдельный файл Lance 2.2 |
 | `jsonl` | `.jsonl`, `.ndjson` | Только запись JSON Lines |
+| `hdf5` | `.h5`, `.hdf5` | Укажите путь к одной матрице через `--dataset /group/name` |
 | `npy` | `.npy` | Одна двумерная числовая матрица в порядке C |
 | `safetensors` | `.safetensors` | Выберите матрицу через `--tensor` |
 | `zarr` | `.zarr` | Путь к массиву v3, для записи нужны `--chunks` |
 
 ## Матрица преобразований
 
-Команда `transcolumn formats` печатает маршруты текущей сборки без чтения файлов. Ниже показана стандартная сборка `transcolumn-cli`. Она включает возможности библиотеки `ipc`, `lance`, `orc`, `vortex`, `pg-copy-parquet`, `clickhouse-native` и `zarr`. Отдельные эксперименты с кодировками в матрицу не входят.
+Команда `transcolumn formats` печатает маршруты текущей сборки без чтения файлов. Ниже показана стандартная сборка `transcolumn-cli`. Она включает возможности библиотеки `ipc`, `lance`, `orc`, `vortex`, `pg-copy-parquet`, `clickhouse-native`, `hdf5` и `zarr`. Отдельные эксперименты с кодировками в матрицу не входят.
 
 <!-- formats:start -->
-Для доступных пар запустите `transcolumn convert INPUT OUTPUT --from ВХОД --to ВЫХОД` с именами из строки и столбца. Для чтения `pg-copy` добавьте схему, например `--schema id:INTEGER`. Для `safetensors` укажите `--tensor NAME`, для записи `zarr` — размер чанка, например `--chunks 1024x32`.
+Для доступных пар запустите `transcolumn convert INPUT OUTPUT --from ВХОД --to ВЫХОД` с именами из строки и столбца. Для чтения `pg-copy` добавьте схему, например `--schema id:INTEGER`. Для `hdf5` укажите `--dataset /group/data`, для `safetensors` укажите `--tensor NAME`, для записи `zarr` — размер чанка, например `--chunks 1024x32`.
 
-| Вход ↓ / Выход →  | parquet | ipc | orc | vortex | pg-copy | avro | clickhouse-native | lance | jsonl | npy | safetensors | zarr |
-|-------------------|---------|-----|-----|--------|---------|------|-------------------|-------|-------|-----|-------------|------|
-| parquet           |    П    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А  |      А      |  А   |
-| ipc               |    Ч    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А  |      А      |  А   |
-| orc               |    Ч    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
-| vortex            |    А    |  Ч  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
-| pg-copy           |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
-| avro              |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
-| clickhouse-native |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
-| lance             |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —  |      —      |  —   |
-| jsonl             |    —    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
-| npy               |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
-| safetensors       |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
-| zarr              |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —  |      —      |  —   |
+| Вход ↓ / Выход →  | parquet | ipc | orc | vortex | pg-copy | avro | clickhouse-native | lance | jsonl | hdf5 | npy | safetensors | zarr |
+|-------------------|---------|-----|-----|--------|---------|------|-------------------|-------|-------|------|-----|-------------|------|
+| parquet           |    П    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А   |  А  |      А      |  А   |
+| ipc               |    Ч    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А   |  А  |      А      |  А   |
+| orc               |    Ч    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —   |  —  |      —      |  —   |
+| vortex            |    А    |  Ч  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
+| pg-copy           |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
+| avro              |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
+| clickhouse-native |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
+| lance             |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
+| jsonl             |    —    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —   |  —  |      —      |  —   |
+| hdf5              |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —   |  —  |      —      |  —   |
+| npy               |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —   |  —  |      —      |  —   |
+| safetensors       |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —   |  —  |      —      |  —   |
+| zarr              |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —   |  —  |      —      |  —   |
 
 В Rust передайте пару в `routing::files::FileOptions::plan`, затем вызовите `Plan::execute`.
 
@@ -70,6 +72,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 - В файловой матрице `jsonl` доступен только для записи. Поддержаны целые, строки, Boolean, Decimal128, Date32 и Timestamp.
 - `npy` переносит двумерную числовую матрицу в порядке C с младшим байтом вперёд. Требуется FixedSizeList без NULL.
 - `safetensors` переносит одну именованную двумерную числовую матрицу через колонку FixedSizeList без NULL.
+- `hdf5` переносит один двумерный числовой массив. Укажите абсолютный путь к dataset. В таблице нужна колонка FixedSizeList без NULL.
 - `zarr` работает с одним локальным числовым массивом v3 в порядке C, без шардов. В таблице нужна одна колонка FixedSizeList без NULL.
 - `lance` поддерживает отдельный файл 2.2 с плоскими числами, Utf8 и Binary, без векторов и метаданных схемы.
 - `orc` читает плоские колонки STRING с кодировками Direct и Dictionary.
@@ -89,6 +92,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 | NumPy NPY | `npy::open` | `npy::write` |
 | SafeTensors | `safetensors::open` | `safetensors::write` |
 | Vortex | `open_vortex` | `write_vortex` |
+| HDF5 | `hdf5::open` | `hdf5::write` |
 | Lance | `lance::FILE.reader()` | `lance::FILE.writer()` |
 | Zarr v3 | `zarr::table::open` | `zarr::table::write` |
 | ORC, плоская схема | — | `write_orc` без сжатия |
@@ -106,6 +110,33 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 cargo run --locked -q -p transcolumn-cli -- formats
 cargo run --locked -q -p transcolumn --no-default-features --features ipc --example formats
 cargo test --locked -p transcolumn --no-default-features --test formats
+```
+
+### HDF5 ↔ Arrow IPC и Parquet
+
+Выберите один двумерный набор данных по абсолютному пути. Укажите `--dataset` даже для файла с единственным массивом. При обратном преобразовании этот параметр задаёт путь в новом HDF5. Первые две команды переносят матрицу из группы `run` в группу `archive` через IPC. Следующие две сохраняют путь при обмене через Parquet.
+
+```sh
+transcolumn convert run.h5 samples.arrow --dataset /run/samples
+transcolumn convert samples.arrow archive.hdf5 --dataset /archive/samples
+transcolumn convert run.h5 samples.parquet --dataset /run/samples --column features
+transcolumn convert samples.parquet restored.h5 --dataset /run/samples --column features
+```
+
+Каждая строка матрицы становится значением `FixedSizeList` в колонке `values` или в указанной через `--column`. Для Parquet нужна встроенная схема Arrow с шириной списка. Список и его элементы должны быть без NULL. CLI читает срезы вдоль первой оси, до 8192 строк и 64 МиБ несжатых данных за один раз. Размеры матрицы должны быть фиксированными. Пустые оси допустимы. Поддерживаются целые числа со знаком и без него шириной 8, 16, 32 и 64 бита, а также Float32 и Float64. В многобайтовых значениях младший байт идёт первым.
+
+Поддерживаются непрерывное размещение и чанки до 64 МиБ каждый. Фильтры могут идти только в порядке shuffle, gzip с уровнем от 0 до 9, Fletcher32. Любой из них можно пропустить. Чтение требует обычного локального файла HDF5 без пользовательского блока и пути из жёстких ссылок. Внешнее хранилище, виртуальные массивы и компактное размещение не поддерживаются.
+
+Размеры чанка, фильтры, значение заполнения и исходный путь передаются в метаданных поля `transcolumn.hdf5`. При записи параметр `--chunks 128x2` задаёт новый размер чанка. Без него используется исходное размещение, а для таблицы без этих метаданных — непрерывное. Путь в новом файле всегда задаёт `--dataset`. Преобразование создаёт только выбранный массив и группы по его пути. Другие объекты, атрибуты файла и групп остаются в исходном файле. Атрибуты самого массива вызывают отказ.
+
+В библиотеке включите возможность `hdf5`. Вызов `hdf5::open(input, dataset, column, batch_rows)` возвращает поток Arrow. Для обратного преобразования служат `hdf5::from_ipc`, `hdf5::from_parquet` и `hdf5::write`. Для потока без числа строк в метаданных поля укажите `Some(N)` последним аргументом `write`. Файл публикуется только после успешного закрытия и не заменяет существующий результат.
+
+[Внешняя проверка](scripts/hdf5-check.py) читает результаты с помощью h5py и PyArrow, сравнивает данные побитово на границе пакетов и проверяет, что ошибки не оставляют частичного файла.
+
+```sh
+python3 -m pip install -r scripts/parquet-check-requirements.txt
+cargo build --locked --release --bin transcolumn
+python3 scripts/hdf5-check.py
 ```
 
 ### NumPy NPY ↔ Arrow IPC и Parquet
@@ -1738,7 +1769,7 @@ cargo test --locked -p transcolumn --features ipc --release --test rice_golomb -
 
 ## Разработка
 
-Понадобятся Bash, Rustup, `jq` и компоновщик. На Ubuntu пакет `build-essential` включает компоновщик и компилятор C. Rustup выберет версию Rust и компоненты из `rust-toolchain.toml`.
+Понадобятся Bash, Rustup, `jq`, компоновщик и CMake версии 3.26 или новее. Для CLI и возможности `hdf5` крейт `hdf5-metno` собирает HDF5 из исходников и подключает zlib. Устанавливать системную HDF5 отдельно не требуется. На Ubuntu пакет `build-essential` включает компоновщик и компилятор C. Rustup выберет версию Rust и компоненты из `rust-toolchain.toml`.
 
 Из корня репозитория запусти:
 
@@ -1755,7 +1786,7 @@ GitHub Actions запускает оба задания [Checks](.github/workflo
 
 ## Codex Cloud
 
-Открой окружение с репозиторием TransColumn и веткой `main`. Для первой установки нужны Bash, Rustup, `jq`, компилятор C и доступ к `static.rust-lang.org`, `index.crates.io` и `static.crates.io`. Выполни обе команды из раздела «Разработка». При настройке переиспользуемого окружения выполни установку в setup-чате и сохрани окружение для будущих чатов.
+Открой окружение с репозиторием TransColumn и веткой `main`. Для первой установки нужны Bash, Rustup, `jq`, компилятор C, CMake версии 3.26 или новее и доступ к `static.rust-lang.org`, `index.crates.io` и `static.crates.io`. Выполни обе команды из раздела «Разработка». При настройке переиспользуемого окружения выполни установку в setup-чате и сохрани окружение для будущих чатов.
 
 Правила для новых крейтов и зависимостей описаны в [AGENTS.md](AGENTS.md).
 

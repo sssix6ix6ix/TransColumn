@@ -1,5 +1,8 @@
 #![cfg(feature = "ipc")]
 
+#[cfg(feature = "hdf5")]
+#[path = "tensors/hdf5.rs"]
+mod hdf5;
 #[path = "tensors/matrix.rs"]
 mod matrix;
 #[path = "tensors/npy.rs"]

@@ -74,12 +74,19 @@ pub fn setup(root: &Path) -> Result {
     let safe = root.join("safetensors");
     fs::copy(fixtures.join("tensors/matrix.safetensors"), &safe)?;
     Pair(SafeTensors, Parquet).api(&safe, &matrix.join("parquet"))?;
+    Pair(Ipc, Hdf5).api(&matrix.join("ipc"), &root.join("hdf5"))?;
     Pair(Ipc, Zarr).api(&matrix.join("ipc"), &root.join("zarr"))?;
     Ok(())
 }
 
 fn read(format: FileFormat, path: &Path) -> Result<Box<dyn RecordBatchReader>> {
     match format {
+        Hdf5 => Ok(Box::new(transcolumn::hdf5::open(
+            path,
+            "/group/data",
+            "embedding",
+            1,
+        )?)),
         Ipc => Ok(Box::new(FileReader::try_new(File::open(path)?, None)?)),
         Parquet => Ok(Box::new(
             ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?.build()?,

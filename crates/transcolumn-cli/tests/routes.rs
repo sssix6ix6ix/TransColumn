@@ -29,6 +29,7 @@ const FILES: &[(&str, FileFormat)] = &[
     ("clickhouse-native", ClickHouseNative),
     ("lance", Lance),
     ("jsonl", JsonLines),
+    ("hdf5", Hdf5),
     ("npy", Npy),
     ("safetensors", SafeTensors),
     ("zarr", Zarr),
@@ -46,8 +47,8 @@ impl Pair {
         matches!(
             self,
             Self(Orc, Parquet)
-                | Self(Npy | SafeTensors | Zarr, Ipc | Parquet)
-                | Self(Ipc | Parquet, Npy | SafeTensors | Zarr)
+                | Self(Hdf5 | Npy | SafeTensors | Zarr, Ipc | Parquet)
+                | Self(Ipc | Parquet, Hdf5 | Npy | SafeTensors | Zarr)
                 | Self(
                     Parquet | Ipc | Vortex | ClickHouseNative | Lance | Avro | PostgresCopy,
                     Parquet | Ipc | Vortex | ClickHouseNative | Lance | Avro | JsonLines
@@ -56,7 +57,8 @@ impl Pair {
     }
 
     fn matrix(self) -> bool {
-        matches!(self.0, Npy | SafeTensors | Zarr) || matches!(self.1, Npy | SafeTensors | Zarr)
+        matches!(self.0, Hdf5 | Npy | SafeTensors | Zarr)
+            || matches!(self.1, Hdf5 | Npy | SafeTensors | Zarr)
     }
 
     fn tensor(self) -> bool {
@@ -74,6 +76,9 @@ impl Pair {
 
     fn api(self, input: &Path, output: &Path) -> Result {
         let options = FileOptions {
+            dataset: [self.0, self.1]
+                .contains(&Hdf5)
+                .then(|| "/group/data".into()),
             tensor: self.tensor().then(|| "embedding".into()),
             column: self.matrix().then(|| "embedding".into()),
             chunks: (self.1 == Zarr).then_some([1, 3]),
@@ -112,6 +117,9 @@ impl Pair {
         }
         if self.matrix() {
             cli.args(["--column", "embedding"]);
+        }
+        if [self.0, self.1].contains(&Hdf5) {
+            cli.args(["--dataset", "/group/data"]);
         }
         if self.tensor() {
             cli.args(["--tensor", "embedding"]);

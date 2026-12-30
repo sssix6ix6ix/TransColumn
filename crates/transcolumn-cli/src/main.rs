@@ -17,7 +17,7 @@ use transcolumn::{
 };
 
 #[derive(Parser)]
-#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, Avro OCF, ClickHouse Native, Lance, PostgreSQL COPY, ORC, NPY, SafeTensors, Zarr v3 and Vortex data")]
+#[command(name="transcolumn",version=transcolumn::VERSION,about="Transform Parquet, Arrow IPC, Avro OCF, ClickHouse Native, Lance, PostgreSQL COPY, ORC, HDF5, NPY, SafeTensors, Zarr v3 and Vortex data")]
 struct Cli {
     /// Report operation time in seconds, excluding startup and argument parsing.
     #[arg(long, global = true)]
@@ -115,10 +115,13 @@ struct Convert {
     /// Select one named 2D SafeTensors tensor or name the sole tensor in a new file.
     #[arg(long, conflicts_with = "native_revision", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     tensor: Option<String>,
-    /// FixedSizeList column in IPC or Parquet (defaults to "values" for NPY and Zarr or the tensor name).
+    /// Select or create one 2D HDF5 dataset by absolute path, for example /group/data.
+    #[arg(long, conflicts_with_all = ["native_revision", "tensor"], value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    dataset: Option<String>,
+    /// FixedSizeList column in IPC or Parquet (defaults to "values" for HDF5, NPY and Zarr or the tensor name).
     #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
     column: Option<String>,
-    /// Positive chunk dimensions for the new Zarr v3 array (required with --to zarr).
+    /// Positive chunk dimensions for the new HDF5 dataset or Zarr v3 array (required with --to zarr).
     #[arg(long, conflicts_with_all = ["native_revision", "tensor"], value_name="ROWSxCOLS", value_parser=parse_chunks)]
     chunks: Option<[usize; 2]>,
 }
@@ -131,6 +134,7 @@ fn formats() -> impl TypedValueParser<Value = FileFormat> {
         match format {
             FileFormat::Lance => value.help("Standalone Lance 2.2 file."),
             FileFormat::SafeTensors => value.help("One named numeric matrix (--tensor required)."),
+            FileFormat::Hdf5 => value.help("One 2D numeric HDF5 dataset (--dataset required)."),
             FileFormat::Npy => value.help("One 2D numeric NumPy array in C order."),
             FileFormat::Zarr => value.help("Local Zarr v3 array directory."),
             FileFormat::PostgresCopy => value.help("Binary COPY input (--schema required)."),
@@ -313,6 +317,7 @@ impl Convert {
                 copy: (!self.schema.is_empty())
                     .then(|| (copy_schema(self.schema), self.batch_size.get())),
             },
+            dataset: self.dataset,
             tensor: self.tensor,
             column: self.column,
             chunks: self.chunks,
