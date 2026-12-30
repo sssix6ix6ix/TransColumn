@@ -246,3 +246,6 @@ fn existing_file_and_directory_are_rejected_before_reading() -> Result<()> {
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
     Ok(())
 }
+
+#[path = "arrow_stream/schema.rs"]
+mod schema;
