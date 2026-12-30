@@ -22,6 +22,7 @@ from geo_fixtures import check_geo
 from nested_fixtures import check_nested, read_enum
 from parquet_fixtures import generate, set_cpp_writer
 from parquet_groups import benchmark_data, check, check_copied, check_groups, column_stats
+from parquet_optimizer import check_optimizer
 from sparse_fixtures import check_sparse
 from tensor_fixtures import check_tensors
 
@@ -958,6 +959,7 @@ if __name__ == "__main__":
         check_legacy_writer(Path(tmp) / "missing", "version 2.0", legacy="version (build abc)")
         interoperability(Path(tmp))
         check_codecs(Path(tmp))
+        check_optimizer(CLI, Path(tmp))
         check_pg_copy(Path(tmp))
         check_ipc(Path(tmp))
         # Isolate the Flight server and bound the entire cancellation test.
