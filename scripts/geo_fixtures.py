@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import duckdb
 import geoarrow.pyarrow as ga
@@ -67,11 +68,13 @@ def write_parquet(path, column, **metadata):
     geo = {"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": spec}}
     table = pa.table({"geometry": column})
     # Avoid an embedded Arrow schema that could mask a broken geo footer.
-    with path.open("xb") as output, pq.ParquetWriter(
-        output, table.schema, store_schema=False
-    ) as writer:
-        writer.add_key_value_metadata({"geo": json.dumps(geo)})
-        writer.write_table(table, row_group_size=2)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / "geometry.parquet"
+        with pq.ParquetWriter(staged, table.schema, store_schema=False) as writer:
+            writer.add_key_value_metadata({"geo": json.dumps(geo)})
+            writer.write_table(table, row_group_size=2)
+        # Publish only after the footer is closed, without replacing an existing file.
+        path.hardlink_to(staged)
 
 
 def to_ipc(path, target_crs, target_edges):
@@ -136,6 +139,31 @@ def reject(operation, *args):
     raise ValueError(f"{operation.__name__} accepted an incompatible representation")
 
 
+def check_publication(ipc, crs, edges, root):
+    path = root / "retry.parquet"
+    error = OSError("simulated write failure")
+    with patch.object(pq.ParquetWriter, "write_table", side_effect=error):
+        try:
+            to_parquet(ipc, path, crs, edges)
+        except OSError as exc:
+            if exc is not error:
+                raise
+        else:
+            raise ValueError("write failure was ignored")
+    if path.exists():
+        raise ValueError("failed write published a partial Parquet file")
+    to_parquet(ipc, path, crs, edges)
+    check_column(read_geoparquet_table(path)["geometry"], crs, edges)
+    original = path.read_bytes()
+    try:
+        to_parquet(ipc, path, crs, edges)
+    except FileExistsError:
+        if path.read_bytes() != original:
+            raise ValueError("existing output changed")
+    else:
+        raise ValueError("reused an occupied destination")
+
+
 def check_geo():
     with TemporaryDirectory() as tmp, duckdb.connect(config={"threads": 1}) as db:
         rejected = Path(tmp) / "rejected.parquet"
@@ -151,6 +179,8 @@ def check_geo():
             restored = Path(tmp) / f"restored-{i}.parquet"
             write_parquet(source, pa.array(WKB), **metadata)
             ipc = to_ipc(source, crs, edges)
+            if i == 0:
+                check_publication(ipc, crs, edges, Path(tmp))
             with pa.ipc.open_file(ipc) as reader:
                 check_column(reader.read_all()["geometry"], crs, edges)
             to_parquet(ipc, restored, crs, edges)
