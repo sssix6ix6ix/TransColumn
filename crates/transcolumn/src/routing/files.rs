@@ -24,6 +24,7 @@ pub enum FileFormat {
     ClickHouseNative,
     Lance,
     JsonLines,
+    Npy,
     SafeTensors,
     Zarr,
 }
@@ -40,6 +41,7 @@ impl FileFormat {
         ("clickhouse-native", Self::ClickHouseNative),
         ("lance", Self::Lance),
         ("jsonl", Self::JsonLines),
+        ("npy", Self::Npy),
         ("safetensors", Self::SafeTensors),
         ("zarr", Self::Zarr),
     ];
@@ -56,6 +58,7 @@ impl FileFormat {
             "native" => Self::ClickHouseNative,
             "lance" => Self::Lance,
             "jsonl" | "ndjson" => Self::JsonLines,
+            "npy" => Self::Npy,
             "safetensors" => Self::SafeTensors,
             "zarr" => Self::Zarr,
             _ => return None,
@@ -133,7 +136,9 @@ impl FileFormat {
     pub fn preferred_route(self, target: Self) -> Option<Route> {
         use FileFormat::*;
         match (self, target) {
-            (SafeTensors, Ipc | Parquet) | (Ipc | Parquet, SafeTensors) => Some(Route::Arrow),
+            (Npy | SafeTensors, Ipc | Parquet) | (Ipc | Parquet, Npy | SafeTensors) => {
+                Some(Route::Arrow)
+            }
             #[cfg(feature = "zarr")]
             (Zarr, Ipc | Parquet) | (Ipc | Parquet, Zarr) => Some(Route::Arrow),
             _ => {
@@ -174,6 +179,7 @@ fn signature(path: &Path, hint: Option<FileFormat>) -> Result<Option<FileFormat>
         (b"ORC", Orc),
         (crate::pg_copy::SIGNATURE, PostgresCopy),
         (crate::avro::MAGIC, Avro),
+        (crate::npy::MAGIC, Npy),
     ]
     .into_iter()
     .find_map(|(magic, format)| prefix[..n].starts_with(magic).then_some(format));
@@ -206,9 +212,12 @@ impl FileOptions {
     /// Keep matrix projection separate from flat table schema validation.
     pub fn plan(self, input: &Path, from: FileFormat, to: FileFormat) -> Result<Plan> {
         use FileFormat::*;
-        if !matches!(from, SafeTensors | Zarr) && !matches!(to, SafeTensors | Zarr) {
+        if !matches!(from, Npy | SafeTensors | Zarr) && !matches!(to, Npy | SafeTensors | Zarr) {
             ensure!(self.tensor.is_none(), "tensor requires SafeTensors");
-            ensure!(self.column.is_none(), "column requires Zarr or SafeTensors");
+            ensure!(
+                self.column.is_none(),
+                "column requires NPY, Zarr or SafeTensors"
+            );
             ensure!(self.chunks.is_none(), "chunks require Zarr output");
             return from.table_conversion(to)?.plan(input, self.table);
         }
@@ -256,10 +265,28 @@ impl FileOptions {
             });
         }
         ensure!(self.tensor.is_none(), "tensor requires SafeTensors");
+        let column = self.column.unwrap_or_else(|| "values".to_owned());
+        if from == Npy || to == Npy {
+            use crate::npy;
+            return Ok(match (from, to) {
+                (Npy, Ipc) => Plan::new(Route::Arrow, move |out| {
+                    crate::write_ipc(npy::open(input, &column, ROWS)?, out)
+                }),
+                (Npy, Parquet) => Plan::new(Route::Arrow, move |out| {
+                    npy::open(input, &column, ROWS)?.write_parquet(out)
+                }),
+                (Ipc, Npy) => {
+                    Plan::new(Route::Arrow, move |out| npy::from_ipc(input, out, &column))
+                }
+                (Parquet, Npy) => Plan::new(Route::Arrow, move |out| {
+                    npy::from_parquet(input, out, &column, ROWS)
+                }),
+                _ => bail!("NPY requires IPC or Parquet"),
+            });
+        }
         #[cfg(feature = "zarr")]
         {
             use crate::zarr::table;
-            let column = self.column.unwrap_or_else(|| "values".to_owned());
             Ok(match (from, to, self.chunks) {
                 (Zarr, Ipc, _) => Plan::new(Route::Arrow, move |out| {
                     table::to_ipc(input, out, &column, ROWS)

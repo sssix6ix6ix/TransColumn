@@ -29,6 +29,7 @@ const FILES: &[(&str, FileFormat)] = &[
     ("clickhouse-native", ClickHouseNative),
     ("lance", Lance),
     ("jsonl", JsonLines),
+    ("npy", Npy),
     ("safetensors", SafeTensors),
     ("zarr", Zarr),
 ];
@@ -45,8 +46,8 @@ impl Pair {
         matches!(
             self,
             Self(Orc, Parquet)
-                | Self(SafeTensors | Zarr, Ipc | Parquet)
-                | Self(Ipc | Parquet, SafeTensors | Zarr)
+                | Self(Npy | SafeTensors | Zarr, Ipc | Parquet)
+                | Self(Ipc | Parquet, Npy | SafeTensors | Zarr)
                 | Self(
                     Parquet | Ipc | Vortex | ClickHouseNative | Lance | Avro | PostgresCopy,
                     Parquet | Ipc | Vortex | ClickHouseNative | Lance | Avro | JsonLines
@@ -55,7 +56,7 @@ impl Pair {
     }
 
     fn matrix(self) -> bool {
-        matches!(self.0, SafeTensors | Zarr) || matches!(self.1, SafeTensors | Zarr)
+        matches!(self.0, Npy | SafeTensors | Zarr) || matches!(self.1, Npy | SafeTensors | Zarr)
     }
 
     fn tensor(self) -> bool {
