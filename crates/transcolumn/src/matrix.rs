@@ -204,6 +204,14 @@ impl<R: Read> Reader<R> {
         })
     }
 
+    #[cfg(feature = "hdf5")]
+    pub(crate) fn with_metadata(mut self, key: &str, value: String) -> Self {
+        let mut field = self.schema.field(0).clone();
+        field.metadata_mut().insert(key.to_owned(), value);
+        self.schema = Arc::new(Schema::new(vec![field]));
+        self
+    }
+
     /// Write this single validated column as Parquet LIST with the embedded
     /// Arrow schema preserving its width and field metadata. The general
     /// flat Parquet writer does not accept nested columns. Start with a

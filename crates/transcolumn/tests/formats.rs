@@ -47,6 +47,7 @@ fn file_grid_distinguishes_readers_writers_and_features() {
     for (name, enabled) in [
         ("orc", cfg!(feature = "orc")),
         ("pg-copy", cfg!(feature = "pg-copy-parquet")),
+        ("hdf5", cfg!(feature = "hdf5")),
         ("zarr", cfg!(feature = "zarr")),
         ("lance", cfg!(feature = "lance")),
         ("clickhouse-native", cfg!(feature = "clickhouse-native")),
@@ -72,18 +73,19 @@ fn file_grid_distinguishes_readers_writers_and_features() {
 #[cfg(feature = "ipc")]
 #[test]
 fn array_routes_agree_with_plans_without_opening_files() {
-    use FileFormat::{Npy, SafeTensors, Zarr};
+    use FileFormat::{Hdf5, Npy, SafeTensors, Zarr};
     use std::path::Path;
     use transcolumn::routing::files::{FileFormat, FileOptions};
     for &(_, from) in FileFormat::NAMES {
         for &(_, to) in FileFormat::NAMES {
             if ![from, to]
                 .iter()
-                .any(|f| matches!(f, Npy | SafeTensors | Zarr))
+                .any(|f| matches!(f, Hdf5 | Npy | SafeTensors | Zarr))
             {
                 continue;
             }
             let options = FileOptions {
+                dataset: [from, to].contains(&Hdf5).then(|| "/values".into()),
                 tensor: [from, to].contains(&SafeTensors).then(|| "values".into()),
                 chunks: (to == Zarr).then_some([1, 1]),
                 ..Default::default()

@@ -24,6 +24,7 @@ pub enum FileFormat {
     ClickHouseNative,
     Lance,
     JsonLines,
+    Hdf5,
     Npy,
     SafeTensors,
     Zarr,
@@ -41,6 +42,7 @@ impl FileFormat {
         ("clickhouse-native", Self::ClickHouseNative),
         ("lance", Self::Lance),
         ("jsonl", Self::JsonLines),
+        ("hdf5", Self::Hdf5),
         ("npy", Self::Npy),
         ("safetensors", Self::SafeTensors),
         ("zarr", Self::Zarr),
@@ -58,6 +60,7 @@ impl FileFormat {
             "native" => Self::ClickHouseNative,
             "lance" => Self::Lance,
             "jsonl" | "ndjson" => Self::JsonLines,
+            "h5" | "hdf5" => Self::Hdf5,
             "npy" => Self::Npy,
             "safetensors" => Self::SafeTensors,
             "zarr" => Self::Zarr,
@@ -139,6 +142,8 @@ impl FileFormat {
             (Npy | SafeTensors, Ipc | Parquet) | (Ipc | Parquet, Npy | SafeTensors) => {
                 Some(Route::Arrow)
             }
+            #[cfg(feature = "hdf5")]
+            (Hdf5, Ipc | Parquet) | (Ipc | Parquet, Hdf5) => Some(Route::Arrow),
             #[cfg(feature = "zarr")]
             (Zarr, Ipc | Parquet) | (Ipc | Parquet, Zarr) => Some(Route::Arrow),
             _ => {
@@ -179,6 +184,7 @@ fn signature(path: &Path, hint: Option<FileFormat>) -> Result<Option<FileFormat>
         (b"ORC", Orc),
         (crate::pg_copy::SIGNATURE, PostgresCopy),
         (crate::avro::MAGIC, Avro),
+        (b"\x89HDF\r\n\x1a\n", Hdf5),
         (crate::npy::MAGIC, Npy),
     ]
     .into_iter()
@@ -203,6 +209,8 @@ fn signature(path: &Path, hint: Option<FileFormat>) -> Result<Option<FileFormat>
 #[derive(Default)]
 pub struct FileOptions {
     pub table: Options,
+    /// Absolute path of the selected HDF5 dataset.
+    pub dataset: Option<String>,
     pub tensor: Option<String>,
     pub column: Option<String>,
     pub chunks: Option<[usize; 2]>,
@@ -212,13 +220,19 @@ impl FileOptions {
     /// Keep matrix projection separate from flat table schema validation.
     pub fn plan(self, input: &Path, from: FileFormat, to: FileFormat) -> Result<Plan> {
         use FileFormat::*;
-        if !matches!(from, Npy | SafeTensors | Zarr) && !matches!(to, Npy | SafeTensors | Zarr) {
+        ensure!(
+            self.dataset.is_none() || from == Hdf5 || to == Hdf5,
+            "dataset requires HDF5"
+        );
+        if !matches!(from, Hdf5 | Npy | SafeTensors | Zarr)
+            && !matches!(to, Hdf5 | Npy | SafeTensors | Zarr)
+        {
             ensure!(self.tensor.is_none(), "tensor requires SafeTensors");
             ensure!(
                 self.column.is_none(),
-                "column requires NPY, Zarr or SafeTensors"
+                "column requires HDF5, NPY, Zarr or SafeTensors"
             );
-            ensure!(self.chunks.is_none(), "chunks require Zarr output");
+            ensure!(self.chunks.is_none(), "chunks require HDF5 or Zarr output");
             return from.table_conversion(to)?.plan(input, self.table);
         }
         ensure!(
@@ -236,10 +250,15 @@ impl FileOptions {
             "matrix conversion does not accept a COPY schema"
         );
         ensure!(
-            self.chunks.is_none() || to == Zarr,
-            "chunks require Zarr output"
+            self.chunks.is_none() || matches!(to, Hdf5 | Zarr),
+            "chunks require HDF5 or Zarr output"
         );
 
+        self.plan_matrix(input, from, to)
+    }
+
+    fn plan_matrix(self, input: &Path, from: FileFormat, to: FileFormat) -> Result<Plan> {
+        use FileFormat::*;
         const ROWS: usize = 8192;
         let input = input.to_owned();
         if from == SafeTensors || to == SafeTensors {
@@ -265,6 +284,12 @@ impl FileOptions {
             });
         }
         ensure!(self.tensor.is_none(), "tensor requires SafeTensors");
+        if from == Hdf5 || to == Hdf5 {
+            #[cfg(not(feature = "hdf5"))]
+            bail!("HDF5 support is disabled");
+            #[cfg(feature = "hdf5")]
+            return self.plan_hdf5(input, from, to, ROWS);
+        }
         let column = self.column.unwrap_or_else(|| "values".to_owned());
         if from == Npy || to == Npy {
             use crate::npy;
@@ -306,5 +331,38 @@ impl FileOptions {
         }
         #[cfg(not(feature = "zarr"))]
         bail!("Zarr support is disabled")
+    }
+
+    #[cfg(feature = "hdf5")]
+    fn plan_hdf5(
+        self,
+        input: std::path::PathBuf,
+        from: FileFormat,
+        to: FileFormat,
+        rows: usize,
+    ) -> Result<Plan> {
+        use crate::hdf5;
+        use FileFormat::*;
+        let column = self.column.unwrap_or_else(|| "values".to_owned());
+        let path = self
+            .dataset
+            .context("an absolute dataset path is required for HDF5")?;
+        hdf5::check_path(&path)?;
+        let chunks = self.chunks;
+        Ok(match (from, to) {
+            (Hdf5, Ipc) => Plan::new(Route::Arrow, move |out| {
+                crate::write_ipc(hdf5::open(input, &path, &column, rows)?, out)
+            }),
+            (Hdf5, Parquet) => Plan::new(Route::Arrow, move |out| {
+                hdf5::open(input, &path, &column, rows)?.write_parquet(out)
+            }),
+            (Ipc, Hdf5) => Plan::new(Route::Arrow, move |out| {
+                hdf5::from_ipc(input, out, &path, &column, chunks)
+            }),
+            (Parquet, Hdf5) => Plan::new(Route::Arrow, move |out| {
+                hdf5::from_parquet(input, out, &path, &column, chunks, rows)
+            }),
+            _ => bail!("HDF5 requires IPC or Parquet"),
+        })
     }
 }

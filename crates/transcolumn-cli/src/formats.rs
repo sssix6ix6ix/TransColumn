@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use transcolumn::routing::Capabilities;
 
-const USAGE: &str = "Для доступных пар запустите `transcolumn convert INPUT OUTPUT --from ВХОД --to ВЫХОД` с именами из строки и столбца. Для чтения `pg-copy` добавьте схему, например `--schema id:INTEGER`. Для `safetensors` укажите `--tensor NAME`, для записи `zarr` — размер чанка, например `--chunks 1024x32`.";
+const USAGE: &str = "Для доступных пар запустите `transcolumn convert INPUT OUTPUT --from ВХОД --to ВЫХОД` с именами из строки и столбца. Для чтения `pg-copy` добавьте схему, например `--schema id:INTEGER`. Для `hdf5` укажите `--dataset /group/data`, для `safetensors` укажите `--tensor NAME`, для записи `zarr` — размер чанка, например `--chunks 1024x32`.";
 
 pub(super) fn show(mut output: impl Write) -> io::Result<()> {
     write!(output, "{USAGE}\n\n{Capabilities}")
@@ -48,6 +48,10 @@ mod tests {
         if from == FileFormat::SafeTensors || to == FileFormat::SafeTensors {
             command.push(' ');
             command.push_str(snippet("--tensor "));
+        }
+        if from == FileFormat::Hdf5 || to == FileFormat::Hdf5 {
+            command.push(' ');
+            command.push_str(snippet("--dataset "));
         }
         if to == FileFormat::Zarr {
             command.push(' ');

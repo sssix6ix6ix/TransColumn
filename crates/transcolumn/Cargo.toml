@@ -38,7 +38,7 @@ arrow-ipc = { optional = true, version = "60.3", features = ["lz4", "zstd"] }
 bytes = { optional = true, version = "1" }
 # Decode ORC descriptors and the Lance file, column and page metadata.
 prost = { optional = true, version = "0.14" }
-# Borrow aligned Lance Flat payloads as Int32 slices without a value copy.
+# Borrow aligned Lance Flat payloads and HDF5 numeric slices without a value copy.
 bytemuck = { optional = true, version = "1" }
 # Use Vortex's symbol type and decoder without depending on the container writer.
 vortex-fsst-codec = { package = "fsst-rs", optional = true, version = "=0.7.0" }
@@ -63,7 +63,13 @@ uuid = { optional = true, version = "1", features = ["v4"] }
 # Deduplicate v2 position deletes and serialize portable Roaring64 for Puffin DVs.
 roaring = { optional = true, version = "0.11.5" }
 
+# Read and write named numeric hyperslabs with a bundled HDF5 library and gzip.
+hdf5 = { package = "hdf5-metno", optional = true, version = "0.15.5", features = ["static", "zlib"] }
+# Expose an Arrow batch as a 2D row-major view to HDF5 write_slice.
+ndarray = { version = "0.17", optional = true }
+
 [features]
+hdf5 = ["ipc", "dep:hdf5", "dep:ndarray", "dep:bytemuck"]
 # Share compatible Native numeric buffers and build Arrow arrays, masks and schemas.
 clickhouse-native = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
 # Compare metadata numerics, including fill values, without conversion to f64.

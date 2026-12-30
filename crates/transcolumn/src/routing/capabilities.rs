@@ -103,6 +103,11 @@ impl Display for Capabilities {
 - В файловой матрице `jsonl` доступен только для записи. Поддержаны целые, строки, Boolean, Decimal128, Date32 и Timestamp.
 - `npy` переносит двумерную числовую матрицу в порядке C с младшим байтом вперёд. Требуется FixedSizeList без NULL.
 - `safetensors` переносит одну именованную двумерную числовую матрицу через колонку FixedSizeList без NULL.")?;
+        #[cfg(feature = "hdf5")]
+        writeln!(
+            f,
+            "- `hdf5` переносит один двумерный числовой массив. Укажите абсолютный путь к dataset. В таблице нужна колонка FixedSizeList без NULL."
+        )?;
         #[cfg(all(feature = "ipc", feature = "zarr"))]
         writeln!(
             f,
@@ -159,6 +164,8 @@ fn memory(f: &mut Formatter<'_>) -> fmt::Result {
 | SafeTensors | `safetensors::open` | `safetensors::write` |")?;
     #[cfg(all(feature = "ipc", feature = "vortex"))]
     writeln!(f, "| Vortex | `open_vortex` | `write_vortex` |")?;
+    #[cfg(feature = "hdf5")]
+    writeln!(f, "| HDF5 | `hdf5::open` | `hdf5::write` |")?;
     #[cfg(all(feature = "ipc", feature = "lance"))]
     writeln!(
         f,
