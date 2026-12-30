@@ -150,7 +150,7 @@ impl Target {
                 }
                 DataType::RunEndEncoded(_, values) => {
                     (field.is_nullable() && values.is_nullable())
-                        || column.as_any_ree().values().logical_null_count() == 0
+                        || run_values_slice(column).logical_null_count() == 0
                 }
                 _ => field.is_nullable() || column.null_count() == 0,
             };
@@ -315,14 +315,19 @@ fn check_decimals(array: &ArrayRef) -> Result<()> {
         }
         Dictionary(..) => check_decimals(array.as_any_dictionary().values())?,
         RunEndEncoded(_, values) if values.data_type().is_decimal() => {
-            arrow_array::downcast_run_array! {
-                array => { check_decimals(&array.values_slice())? }
-                _ => unreachable!(),
-            }
+            check_decimals(&run_values_slice(array))?;
         }
         _ => {}
     }
     Ok(())
+}
+
+// Run arrays retain runs outside the logical slice, including their NULLs.
+fn run_values_slice(array: &ArrayRef) -> ArrayRef {
+    arrow_array::downcast_run_array! {
+        array => { array.values_slice() }
+        _ => unreachable!(),
+    }
 }
 
 // List and Map retain the entire backing array when sliced. Only the range

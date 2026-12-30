@@ -340,3 +340,37 @@ fn decimal_checks_respect_sliced_lists_and_runs() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn required_run_end_values_only_check_the_selected_runs() -> Result<()> {
+    use arrow_array::{Int16Array, RunArray, types::Int16Type};
+
+    let runs = RunArray::<Int16Type>::try_new(
+        &Int16Array::from(vec![1, 4, 5]),
+        &Int64Array::from(vec![None, Some(7), None]),
+    )?;
+    let batch =
+        RecordBatch::try_from_iter_with_nullable([("count", Arc::new(runs) as ArrayRef, false)])?;
+    let dir = tempfile::tempdir()?;
+    let out = dir.path().join("runs.arrow");
+    let write = |start, len| {
+        let source =
+            RecordBatchIterator::new(std::iter::once(Ok(batch.slice(start, len))), batch.schema());
+        Target::IpcFile.write_file(source, &out, |file, schema| {
+            Ok(FileWriter::try_new(file, &schema)?)
+        })
+    };
+    for start in [0, 3] {
+        let error = write(start, 2).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("NULL in non-nullable field count"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+    }
+    write(2, 1)?;
+    assert_eq!(super::open_input(&out)?.next().unwrap()?, batch.slice(2, 1));
+    Ok(())
+}
