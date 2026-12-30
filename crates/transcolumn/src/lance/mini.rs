@@ -33,7 +33,7 @@ fn fallback(layout: &Mini, nullable: bool) -> Result<Option<Fallback>> {
             w.compression.as_ref().map(|_| Fallback::OtherEncoding)
         }
         Some(Codec::Rle(_)) => Some(Fallback::Rle),
-        None => Some(Fallback::OtherEncoding),
+        Some(Codec::Variable(_)) | None => Some(Fallback::OtherEncoding),
     })
 }
 
@@ -72,11 +72,46 @@ pub(super) fn inspect(
     );
     let width = if layout.large { 4 } else { 2 };
     let index = &data[buffers[0].clone()];
-    let mut pos = buffers[1].start;
-    let mut row = page.rows.start;
+    walk(
+        index,
+        width,
+        page.rows,
+        buffers[1].clone(),
+        MAX_BLOCKS - blocks.len(),
+        |rows, span| {
+            let representation = payload(
+                &data[span.clone()],
+                span.start,
+                width,
+                rows.end - rows.start,
+                packed,
+            )?;
+            blocks.push(Block {
+                page: page.page,
+                rows,
+                representation,
+                stored_bytes: width + span.len(),
+                null_count: Some(0),
+            });
+            Ok(())
+        },
+    )
+}
+
+// The inspector borrows spans from a slice, the table reader from a file.
+pub(super) fn walk(
+    index: &[u8],
+    width: usize,
+    page: Range<u64>,
+    data: Range<usize>,
+    limit: usize,
+    mut visit: impl FnMut(Range<u64>, Range<usize>) -> Result<()>,
+) -> Result<()> {
+    let mut pos = data.start;
+    let mut row = page.start;
     let count = index.len() / width;
     ensure!(
-        count > 0 && count <= MAX_BLOCKS - blocks.len() && index.len().is_multiple_of(width),
+        count > 0 && count <= limit && index.len().is_multiple_of(width),
         "invalid mini-block index size"
     );
     for (i, entry) in index.chunks_exact(width).enumerate() {
@@ -86,30 +121,22 @@ pub(super) fn inspect(
         let log = entry & 15;
         let rows = if log == 0 {
             ensure!(i + 1 == count, "early end of Lance mini-blocks");
-            page.rows.end - row
+            page.end - row
         } else {
             1 << log
         };
         ensure!(
-            rows > 0 && rows <= page.rows.end - row,
+            rows > 0 && rows <= page.end - row,
             "invalid mini-block row count"
         );
         let len = ((entry >> 4) as usize + 1) * 8;
-        ensure!(len <= buffers[1].end - pos, "truncated Lance mini-block");
-        let chunk = &data[pos..pos + len];
-        let representation = payload(chunk, pos, width, rows, packed)?;
-        blocks.push(Block {
-            page: page.page,
-            rows: row..row + rows,
-            representation,
-            stored_bytes: width + len,
-            null_count: Some(0),
-        });
+        ensure!(len <= data.end - pos, "truncated Lance mini-block");
+        visit(row..row + rows, pos..pos + len)?;
         row += rows;
         pos += len;
     }
     ensure!(
-        pos == buffers[1].end && row == page.rows.end,
+        pos == data.end && row == page.end,
         "incomplete Lance mini-block coverage"
     );
     Ok(())

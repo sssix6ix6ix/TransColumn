@@ -4,7 +4,7 @@ use prost::Message;
 use std::ops::Range;
 
 // Bound the number of structures allocated from repeated protobuf fields.
-const METADATA_LIMIT: usize = 1 << 20;
+pub(super) const METADATA_LIMIT: usize = 1 << 20;
 
 pub(super) fn direct(encoding: Option<Encoding>, expected: &str) -> Result<Vec<u8>> {
     let Some(Location::Direct(direct)) = encoding.and_then(|e| e.location) else {
@@ -28,11 +28,11 @@ pub(super) fn range(offset: u64, size: u64, limit: usize) -> Result<Range<usize>
     Ok(start..end)
 }
 
-fn offset(bytes: &[u8]) -> u64 {
+pub(super) fn offset(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(*bytes.first_chunk().unwrap())
 }
 
-fn entry(bytes: &[u8], limit: usize) -> Result<Range<usize>> {
+pub(super) fn entry(bytes: &[u8], limit: usize) -> Result<Range<usize>> {
     let span = range(offset(bytes), offset(&bytes[8..]), limit)?;
     ensure!(span.len() <= METADATA_LIMIT, "Lance metadata too large");
     Ok(span)
@@ -81,7 +81,18 @@ pub(super) fn parse(bytes: &[u8]) -> Result<File<'_>> {
         field.parent == -1 && field.logical_type == "int32",
         "expected a top-level Lance Int32 field"
     );
-    let mut column = Column::decode(&bytes[column])?;
+    let column = values_column(&bytes[column])?;
+    Ok(File {
+        data,
+        minor_version: footer[34],
+        rows: descriptor.rows,
+        schema,
+        column,
+    })
+}
+
+pub(super) fn values_column(bytes: &[u8]) -> Result<Column> {
+    let mut column = Column::decode(bytes)?;
     // The Values variant is an empty message at field 1. Column wrappers
     // (zone indices, blobs) need their own interpretation of page buffers.
     ensure!(
@@ -90,11 +101,5 @@ pub(super) fn parse(bytes: &[u8]) -> Result<File<'_>> {
             && column.sizes.is_empty(),
         "unsupported Lance column encoding"
     );
-    Ok(File {
-        data,
-        minor_version: footer[34],
-        rows: descriptor.rows,
-        schema,
-        column,
-    })
+    Ok(column)
 }

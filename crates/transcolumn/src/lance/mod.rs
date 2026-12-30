@@ -1,5 +1,10 @@
-//! Inspect a standalone Lance 2.1/2.2 file with one flat Int32 column.
-//! All ranges are half-open. Byte ranges refer to the original file.
+//! Standalone Lance files. With the `ipc` feature, `FILE` reads and writes
+//! flat 2.2 tables. The separate Int32 inspector supports 2.1 and 2.2.
+//! All inspection ranges are half-open and refer to the original file.
+#[cfg(feature = "ipc")]
+mod table;
+#[cfg(feature = "ipc")]
+pub use table::FILE;
 #[cfg(feature = "lance-delta")]
 mod delta;
 #[cfg(feature = "lance-delta")]
