@@ -35,6 +35,12 @@ fn write_two_ids(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn rows(root: &Path, name: &str) -> parquet::errors::Result<Vec<parquet::record::Row>> {
+    SerializedFileReader::new(File::open(root.join(name))?)?
+        .get_row_iter(None)?
+        .collect()
+}
+
 #[test]
 fn standalone_lance_round_trip_through_ipc_and_parquet() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -51,12 +57,7 @@ fn standalone_lance_round_trip_through_ipc_and_parquet() -> Result<(), Box<dyn s
             &["convert", input, output, "--from", from, "--to", to]
         ));
     }
-    let rows = |name| {
-        SerializedFileReader::new(File::open(root.join(name))?)?
-            .get_row_iter(None)?
-            .collect::<Result<Vec<_>, parquet::errors::ParquetError>>()
-    };
-    assert_eq!(rows("a.parquet")?, rows("b.parquet")?);
+    assert_eq!(rows(root, "a.parquet")?, rows(root, "b.parquet")?);
     let dataset = root.join("dataset.lance");
     std::fs::create_dir(&dataset)?;
     assert!(!run(
@@ -367,5 +368,255 @@ fn convert_zarr_uses_the_selected_array_and_explicit_output_chunks() -> std::io:
         assert!(!root.join(missing).exists());
     }
     assert!(!root.join("bad").exists());
+    Ok(())
+}
+
+fn convert(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new(env!("CARGO_BIN_EXE_transcolumn"))
+        .current_dir(root)
+        .arg("convert")
+        .args(args)
+        .output()
+}
+
+#[test]
+fn explicit_headerless_readers_accept_payloads_that_look_like_magic() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut matrix = *include_bytes!("../../transcolumn/tests/fixtures/tensors/matrix.safetensors");
+    matrix
+        .last_chunk_mut::<8>()
+        .unwrap()
+        .copy_from_slice(b"\x02\0\x02\0LANC");
+    std::fs::write(root.join("weights"), matrix)?;
+    let result = convert(
+        root,
+        &[
+            "weights",
+            "w.arrow",
+            "--from",
+            "safetensors",
+            "--tensor",
+            "embedding",
+        ],
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    let result = convert(
+        root,
+        &["w.arrow", "out.safetensors", "--tensor", "embedding"],
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(std::fs::read(root.join("out.safetensors"))?.ends_with(&matrix[132..]));
+
+    // A Native block with 79 columns, 82 rows and a 67-byte first column name.
+    let mut native = vec![b'O', b'R'];
+    for i in 0..b'O' {
+        native.push(b'C');
+        native.extend(format!("{i:067}").bytes());
+        native.extend(b"\x05UInt8");
+        native.extend([i; b'R' as usize]);
+    }
+    std::fs::write(root.join("source"), &native)?;
+    let result = convert(root, &["source", "n.ipc", "--from", "clickhouse-native"])?;
+    assert!(result.status.success(), "{result:?}");
+    let result = convert(root, &["n.ipc", "result.native"])?;
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(std::fs::read(root.join("result.native"))?, native);
+    Ok(())
+}
+
+#[test]
+fn convert_ipc_parquet_with_independent_format_choices() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    write_two_ids(root)?;
+    let original = std::fs::read(root.join("a.parquet"))?;
+    for args in [
+        &["a.parquet", "first.arrow"][..],
+        &["first.arrow", "b.PQ"],
+        &["b.PQ", "no-extension", "--to", "ipc"],
+        &["no-extension", "c.parquet"],
+        &["c.parquet", "rows.data", "--from", "parquet", "--to", "ipc"],
+        &["rows.data", "d.parquet", "--from", "ipc"],
+        &["d.parquet", "rows.ipc", "--from", "parquet"],
+        &["rows.ipc", "explicit", "--from", "ipc", "--to", "parquet"],
+    ] {
+        let result = convert(root, args)?;
+        assert!(
+            result.status.success() && result.stdout.is_empty(),
+            "{args:?}: {result:?}"
+        );
+    }
+    let timed = convert(root, &["explicit", "timed.arrow", "--timing"])?;
+    assert!(
+        timed.status.success() && timed.stderr.is_empty(),
+        "{timed:?}"
+    );
+    assert!(std::str::from_utf8(&timed.stdout)?.trim().parse::<f64>()? >= 0.0);
+    assert!(std::fs::read(root.join("timed.arrow"))?.starts_with(b"ARROW1"));
+    assert_eq!(rows(root, "a.parquet")?, rows(root, "explicit")?);
+    assert_eq!(std::fs::read(root.join("a.parquet"))?, original);
+    Ok(())
+}
+
+fn convert_ids(steps: &[&[&str]]) -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    write_two_ids(dir.path())?;
+    for args in steps {
+        let result = convert(dir.path(), args)?;
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    }
+    Ok(dir)
+}
+
+#[test]
+fn compression_preserves_legacy_target_and_aliases() -> Result<(), Box<dyn std::error::Error>> {
+    use parquet::basic::Compression;
+    let dir = convert_ids(&[
+        &["a.parquet", "legacy.arrow", "--compression", "LZ4_RAW"],
+        &["legacy.arrow", "same.parquet", "--from", "parquet"],
+        &["same.parquet", "data.vtx"],
+        &["data.vtx", "result", "--compression", "NONE"],
+        &[
+            "result",
+            "compressed",
+            "--from",
+            "parquet",
+            "--to",
+            "parquet",
+            "--compression",
+            "snappy",
+        ],
+    ])?;
+    let root = dir.path();
+    for (name, codec) in [
+        ("legacy.arrow", Compression::LZ4_RAW),
+        ("same.parquet", Compression::LZ4_RAW),
+        ("result", Compression::UNCOMPRESSED),
+        ("compressed", Compression::SNAPPY),
+    ] {
+        let file = SerializedFileReader::new(File::open(root.join(name))?)?;
+        assert_eq!(file.metadata().row_group(0).column(0).compression(), codec);
+        assert_eq!(file.metadata().file_metadata().num_rows(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn format_errors_give_reasons_without_publishing() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    write_two_ids(root)?;
+    for name in ["unknown", "unknown.xyz"] {
+        std::fs::write(root.join(name), b"unknown")?;
+    }
+    std::fs::write(
+        root.join("source"),
+        include_bytes!("../../transcolumn/tests/fixtures/pg_copy.bin"),
+    )?;
+    std::fs::write(root.join("truncated"), b"ARROW1")?;
+    let before = std::fs::read_dir(root)?.count();
+    for (args, diagnostic) in [
+        (&["unknown", "out.arrow"][..], "--from"),
+        (&["unknown.xyz", "out.arrow"], "--from"),
+        (&["a.parquet", "out"], "--to"),
+        (&["a.parquet", "out.xyz"], "--to"),
+        (&["a.parquet", "out.parquet", "--from", "ipc"], "signature"),
+        (
+            &[
+                "a.parquet",
+                "out.ipc",
+                "--to",
+                "ipc",
+                "--compression",
+                "zstd",
+            ],
+            "--compression",
+        ),
+        (&["a.parquet", "out.ipc", "--schema", "x:integer"], "COPY"),
+        (&["a.parquet", "out.ipc", "--batch-size", "2"], "--schema"),
+        (&["source", "out.ipc"], "schema"),
+        (
+            &["truncated", "out.parquet", "--from", "parquet"],
+            "signature",
+        ),
+        (
+            &["truncated", "out.parquet", "--compression", "none"],
+            "--compression",
+        ),
+    ] {
+        let result = convert(root, args)?;
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(diagnostic),
+            "{args:?}: {result:?}"
+        );
+        assert_eq!(std::fs::read_dir(root)?.count(), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn copy_schema_and_read_limit_reach_the_selected_writer() -> Result<(), Box<dyn std::error::Error>>
+{
+    use parquet::record::RowAccessor;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = include_bytes!("../../transcolumn/tests/fixtures/pg_copy.bin");
+    std::fs::write(root.join("input"), source)?;
+    let schema = "id:INTEGER,city:TEXT,payload:BYTEA";
+    let result = convert(
+        root,
+        &[
+            "input",
+            "data.arrow",
+            "--schema",
+            schema,
+            "--batch-size",
+            "1",
+        ],
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    let result = convert(root, &["data.arrow", "out.pq"])?;
+    assert!(result.status.success(), "{result:?}");
+    let file = SerializedFileReader::new(File::open(root.join("out.pq"))?)?;
+    assert_eq!(file.num_row_groups(), 3);
+    let rows = file.get_row_iter(None)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows[0].get_int(0)?, 42);
+    assert_eq!(rows[0].get_string(1)?, "Привет");
+    assert_eq!(rows[1].get_string(1)?, "");
+    assert!(rows[2].get_bytes(2)?.data().is_empty());
+    std::fs::write(root.join("truncated"), &source[..source.len() - 1])?;
+    let result = convert(
+        root,
+        &[
+            "truncated",
+            "bad.arrow",
+            "--from",
+            "pg-copy",
+            "--schema",
+            schema,
+            "--batch-size",
+            "1",
+        ],
+    )?;
+    assert!(!result.status.success());
+    assert!(!root.join("bad.arrow").exists());
+    Ok(())
+}
+
+#[test]
+fn convert_composes_adapters_by_signature_and_extension() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = convert_ids(&[
+        &["a.parquet", "records", "--to", "avro"],
+        &["records", "standalone", "--to", "lance"],
+        &["standalone", "out.ndjson"],
+    ])?;
+    let root = dir.path();
+    assert_eq!(
+        std::fs::read(root.join("out.ndjson"))?,
+        b"{\"id\":1}\n{\"id\":2}\n"
+    );
     Ok(())
 }

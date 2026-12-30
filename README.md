@@ -2,18 +2,49 @@
 
 Библиотека и CLI на Rust для преобразования физических представлений колоночных данных. Помимо операций с Parquet из версии 0.1 доступны преобразования файлов Arrow IPC в обоих направлениях с Parquet и Vortex, а также перенос данных PostgreSQL Binary COPY, ORC и Vortex в Parquet.
 
+## Выбор форматов в `convert`
+
+`transcolumn convert INPUT OUTPUT [--from FORMAT] [--to FORMAT]` выбирает вход и выход независимо. Для типичного преобразования Parquet в файл Arrow IPC и обратно достаточно имён файлов. Каждый пример создаёт новый результат.
+
+```sh
+transcolumn convert events.parquet events.arrow
+transcolumn convert events.arrow restored.parquet --timing
+transcolumn convert events.arrow archive --to parquet
+transcolumn convert archive rows.ipc --from parquet
+transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch-size 4096
+```
+
+- На входе библиотека распознаёт сигнатуру файла, футер Lance 2.2 или каталог массива с `zarr.json`. Известная сигнатура позволяет читать файл без расширения. При расхождении сигнатуры и явного формата преобразование прерывается. У ClickHouse Native и SafeTensors нет постоянной сигнатуры. Явный `--from` для них передаёт проверку соответствующему читателю, поскольку данные могут совпасть с сигнатурой другого формата.
+- На выходе `--to` имеет приоритет над расширением. Для пути без известного расширения укажите `--to`. Правила выбора и допустимые параметры определяет [библиотека](crates/transcolumn/src/routing/files.rs). Возможные направления зависят от сборки и схемы.
+- Старый вызов с `--compression` без обоих параметров формата по-прежнему записывает Parquet из Parquet или Vortex независимо от имени результата. Псевдонимы `none` и `lz4_raw` сохранены. При преобразовании Parquet → Parquet без указания кодека фрагменты сохраняют своё сжатие. Для IPC → Parquet не задавайте `--compression`.
+- Сохраняются отдельные команды, в том числе `pg-copy-to-parquet` для чтения из stdin. Для файла Binary COPY укажите `--schema` в порядке полей. Размер пакета по умолчанию равен 8192 строкам. Флаг `--timing` выводит время успешной операции в секундах.
+
+| Формат | Расширения | Особенности |
+|---|---|---|
+| `parquet` | `.parquet`, `.pq` | Для смены кодека см. [сжатие Parquet](#сжатие-parquet-в-convert) |
+| `ipc` | `.arrow`, `.ipc`, `.feather` | Файл Arrow IPC |
+| `orc` | `.orc` | Чтение поддержанных строковых колонок в Parquet |
+| `vortex` | `.vortex`, `.vtx` | Ограничения зависят от выбранного пути |
+| `pg-copy` | `.copy`, `.pgcopy` | Вход PostgreSQL Binary COPY |
+| `avro` | `.avro` | Контейнер Avro OCF |
+| `clickhouse-native` | `.native` | Несжатый Native, `--native-revision 0` |
+| `lance` | `.lance` | Отдельный файл Lance 2.2 |
+| `jsonl` | `.jsonl`, `.ndjson` | Только запись JSON Lines |
+| `safetensors` | `.safetensors` | Выберите матрицу через `--tensor` |
+| `zarr` | `.zarr` | Путь к массиву v3, для записи нужны `--chunks` |
+
 ## Матрица преобразований
 
 Строка задаёт исходный формат, столбец — целевой. Прочерк означает, что прямого преобразования нет.
 
 | Вход ↓ / Выход → | Parquet | Arrow IPC | Vortex |
 |---|---|---|---|
-| **Parquet** | `convert`, `merge`, `compact` | `parquet-to-ipc` | [Эксперимент `run_end` в PR #2](https://github.com/sssix6ix6ix/TransColumn/pull/2) |
-| **Arrow IPC** | `ipc-to-parquet` | — | [`ipc-to-vortex`](#arrow-ipc--vortex) |
+| **Parquet** | `convert`, `merge`, `compact` | `convert`, `parquet-to-ipc` | `convert --to vortex` |
+| **Arrow IPC** | `convert`, `ipc-to-parquet` | `convert --to ipc` | [`ipc-to-vortex`](#arrow-ipc--vortex) |
 | **CSV и TSV** | [Библиотека Rust, нужна внешняя схема](#csv-и-tsv--parquet-и-arrow-ipc) | [Библиотека Rust, нужна внешняя схема](#csv-и-tsv--parquet-и-arrow-ipc) | — |
-| **PostgreSQL Binary COPY** | [`pg-copy-to-parquet`](#postgresql-binary-copy--parquet) | [Библиотека Rust](#binary-copy-в-ipc-и-vortex) | [Библиотека Rust, плоские типы](#binary-copy-в-ipc-и-vortex) |
+| **PostgreSQL Binary COPY** | [`pg-copy-to-parquet`](#postgresql-binary-copy--parquet) | [`convert --schema`](#binary-copy-в-ipc-и-vortex) | [`convert --schema`, плоские типы](#binary-copy-в-ipc-и-vortex) |
 | **ORC Direct и Dictionary** | `orc-to-parquet` | — | — |
-| **[Отдельный файл Lance 2.2](#отдельный-файл-lance-22)** | `convert --from lance --to parquet` | `convert --from lance --to ipc` | Библиотека Rust, совместимые плоские поля |
+| **[Отдельный файл Lance 2.2](#отдельный-файл-lance-22)** | `convert --from lance --to parquet` | `convert --from lance --to ipc` | `convert --to vortex`, совместимые плоские поля |
 | **[Один тензор SafeTensors](#safetensors--arrow-ipc-и-parquet)** | `convert --from safetensors --to parquet --tensor NAME` | `convert --from safetensors --to ipc --tensor NAME` | — |
 | **[Массив Zarr v3](#локальный-массив-zarr-v3)** | `convert --from zarr --to parquet` | `convert --from zarr --to ipc` | — |
 | **Vortex** | `convert` через Arrow в v0.2 | [`vortex-to-ipc`](#arrow-ipc--vortex) | — |
