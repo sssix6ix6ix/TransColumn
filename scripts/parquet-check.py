@@ -20,6 +20,7 @@ import pyarrow.parquet as pq
 
 from geo_fixtures import check_geo
 from nested_fixtures import check_nested, read_enum
+from orc_fixtures import check_orc_reader
 from parquet_fixtures import generate, set_cpp_writer
 from parquet_groups import benchmark_data, check, check_copied, check_groups, column_stats
 from parquet_optimizer import check_optimizer
@@ -972,6 +973,7 @@ if __name__ == "__main__":
         check_geo()
         check_utf8(Path(tmp))
         check_orc(Path(tmp))
+        check_orc_reader(CLI, Path(tmp))
         if args.vortex:
             vortex_interoperability(Path(tmp))
         # Keep HDF5 filter registration local to the chunk transfer test.

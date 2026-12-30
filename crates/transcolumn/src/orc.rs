@@ -1,10 +1,12 @@
-//! Flat Arrow to ORC, plus specialized ORC STRING to Parquet conversion.
+//! Flat Arrow and ORC conversion, plus specialized ORC STRING to Parquet conversion.
 mod blocks;
 mod dictionary;
 mod proto;
+mod reader;
 mod rle;
 mod writer;
 
+pub use reader::{OrcReader, open_orc};
 pub use writer::{OrcWriteOptions, write_orc};
 
 use std::{
@@ -76,7 +78,7 @@ fn footer(file: &mut File) -> Result<(Footer, Streams, u64)> {
     Ok((footer, streams, content_end))
 }
 
-fn schema(file: &Footer) -> Result<Schema> {
+fn schema(file: &Footer, strings_only: bool) -> Result<Schema> {
     let (root, fields) = file.types.split_first().context("missing ORC schema")?;
     ensure!(
         root.kind == Some(12)
@@ -89,15 +91,20 @@ fn schema(file: &Footer) -> Result<Schema> {
     let mut columns = Vec::new();
     for (i, field) in fields.iter().enumerate() {
         ensure!(
-            root.subtypes[i] as usize == i + 1
-                && field.kind == Some(7)
-                && field.subtypes.is_empty(),
+            root.subtypes[i] as usize == i + 1 && field.subtypes.is_empty(),
+            "expected flat ORC column {}",
+            i + 1
+        );
+        ensure!(
+            !strings_only || field.kind == Some(7),
             "expected flat ORC STRING column {}",
             i + 1
         );
         let name = &root.names[i];
         ensure!(names.insert(name), "duplicate ORC column {name}");
-        columns.push(Field::new(name, DataType::Utf8, true));
+        let ty = reader::data_type(field, file.calendar)
+            .with_context(|| format!("ORC column {name:?}"))?;
+        columns.push(Field::new(name, ty, true));
     }
     Ok(Schema::new(columns))
 }
@@ -107,6 +114,7 @@ struct Column {
     present: Option<Range<u64>>,
     data: Option<Range<u64>>,
     length: Option<Range<u64>>,
+    secondary: Option<Range<u64>>,
     dictionary_data: Option<Range<u64>>,
     dictionary_size: Option<usize>,
     v2: bool,
@@ -118,8 +126,8 @@ enum Values {
 }
 
 impl Column {
-    fn new(column: &proto::Column) -> Result<Self> {
-        let kind = column.encoding.context("missing ORC STRING encoding")?;
+    fn new(column: &proto::Column, ty: &DataType) -> Result<Self> {
+        let kind = column.encoding.context("missing ORC column encoding")?;
         let dictionary_size = match kind {
             0 | 2 => {
                 ensure!(
@@ -128,7 +136,7 @@ impl Column {
                 );
                 None
             }
-            1 | 3 => {
+            1 | 3 if ty == &DataType::Utf8 => {
                 let size = column
                     .dictionary_size
                     .context("missing ORC dictionary size")? as usize;
@@ -138,7 +146,8 @@ impl Column {
                 );
                 Some(size)
             }
-            _ => bail!("unsupported ORC STRING encoding {kind}"),
+            _ if ty == &DataType::Utf8 => bail!("unsupported ORC STRING encoding {kind}"),
+            _ => bail!("unsupported ORC encoding {kind} for {ty}"),
         };
         Ok(Self {
             v2: matches!(kind, 2 | 3),
@@ -153,23 +162,34 @@ impl Column {
             1 => &mut self.data,
             2 => &mut self.length,
             3 if self.dictionary_size.is_some() => &mut self.dictionary_data,
-            _ => bail!("unexpected ORC STRING stream {kind}"),
+            5 => &mut self.secondary,
+            _ => bail!("unexpected ORC stream {kind}"),
         };
         ensure!(slot.replace(range).is_none(), "duplicate ORC stream {kind}");
         Ok(())
     }
 
+    fn validity(
+        &mut self,
+        file: &mut File,
+        streams: &Streams,
+        rows: usize,
+    ) -> Result<Option<NullBuffer>> {
+        self.present
+            .take()
+            .map(|range| rle::present(&streams.load(file, range, MAX_STREAM)?, rows))
+            .transpose()
+    }
+
     fn read(
-        self,
+        mut self,
         file: &mut File,
         streams: &Streams,
         rows: usize,
         stats: &mut OrcStats,
     ) -> Result<Values> {
-        let valid = self
-            .present
-            .map(|range| rle::present(&streams.load(file, range, MAX_STREAM)?, rows))
-            .transpose()?;
+        ensure!(self.secondary.is_none(), "unexpected ORC STRING SECONDARY");
+        let valid = self.validity(file, streams, rows)?;
         let bytes = streams.load(file, self.length.unwrap_or_default(), MAX_STREAM)?;
         let start = Instant::now();
         // Dictionary LENGTH describes the entries, independently of the row
@@ -215,14 +235,20 @@ fn string_view(
     Ok(StringArray::try_new(offsets, data.into(), valid)?)
 }
 
-fn columns(stripe: &Stripe, footer: StripeFooter, count: usize, end: u64) -> Result<Vec<Column>> {
+fn columns(
+    stripe: &Stripe,
+    footer: StripeFooter,
+    schema: &Schema,
+    end: u64,
+) -> Result<Vec<Column>> {
     ensure!(
-        footer.columns.len() == count + 1 && footer.encryption.is_empty(),
+        footer.columns.len() == schema.fields().len() + 1 && footer.encryption.is_empty(),
         "unexpected ORC stripe schema"
     );
     let mut columns = footer.columns[1..]
         .iter()
-        .map(Column::new)
+        .zip(schema.fields())
+        .map(|(column, field)| Column::new(column, field.data_type()))
         .collect::<Result<Vec<_>>>()?;
     let mut offset = stripe.offset;
     let data_start = offset + stripe.index_length; // checked by stripe_range
@@ -333,37 +359,24 @@ impl<'a> ParquetOutput<'a> {
 /// Convert flat ORC Direct or Dictionary STRING columns, one row group per nonempty stripe.
 /// Refuse unsupported encodings and preserve any existing destination.
 pub fn orc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<OrcStats> {
-    let mut file = File::open(input)?;
-    let (footer, streams, limit) = footer(&mut file)?;
-    let schema = Arc::new(schema(&footer)?);
-    let mut stats = OrcStats::default();
-    staged(output.as_ref(), |out| {
-        let mut output = ParquetOutput::new(out, schema)?;
-        let mut previous = 3;
-        let mut total = 0u64;
-        for (i, stripe) in footer.stripes.iter().enumerate() {
-            let range = stripe_range(stripe, previous, limit)?;
-            previous = range.end;
-            let stripe_footer =
-                StripeFooter::decode(&*streams.load(&mut file, range.clone(), MAX_METADATA)?)?;
-            let rows = stripe.rows.context("missing ORC stripe row count")?;
-            ensure!(
-                rows <= MAX_ROWS as u64,
-                "ORC stripe exceeds {MAX_ROWS} rows"
-            );
-            total = total.checked_add(rows).context("ORC row count overflow")?;
-            let fields = columns(stripe, stripe_footer, output.descriptors.len(), range.start)?;
-            if rows > 0 {
+    OrcReader::open(input.as_ref(), true)?.write_strings(output.as_ref())
+}
+
+impl OrcReader {
+    pub(crate) fn write_strings(mut self, output: &Path) -> Result<OrcStats> {
+        let mut stats = OrcStats::default();
+        staged(output, |out| {
+            let mut output = ParquetOutput::new(out, self.schema.clone())?;
+            while let Some((rows, fields)) = self.next_stripe()? {
                 output
-                    .write_columns(&mut file, &streams, rows as usize, fields, &mut stats)
-                    .with_context(|| format!("ORC stripe {i}"))?;
+                    .write_columns(&mut self.file, &self.streams, rows, fields, &mut stats)
+                    .with_context(|| format!("ORC stripe {}", self.index - 1))?;
             }
-        }
-        ensure!(footer.rows == Some(total), "inconsistent ORC row count");
-        output.writer.close()?;
-        Ok(())
-    })?;
-    Ok(stats)
+            output.writer.close()?;
+            Ok(())
+        })?;
+        Ok(stats)
+    }
 }
 
 #[cfg(test)]

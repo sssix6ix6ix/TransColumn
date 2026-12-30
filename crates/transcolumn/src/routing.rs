@@ -75,7 +75,7 @@ impl Format {
         let (operation, preferred) = match (self, target) {
             (Parquet, Parquet) => (Operation::Pages, Route::ParquetPages),
             #[cfg(feature = "orc")]
-            (Orc, Parquet) => (Operation::OrcStrings, Route::OrcStrings),
+            (Orc, Parquet) => (Operation::ReadOrc, Route::OrcStrings),
             #[cfg(feature = "vortex")]
             (Parquet, Vortex) => (Operation::VortexColumns, Route::VortexColumns),
             #[cfg(feature = "vortex")]
@@ -174,7 +174,7 @@ impl Route {
 enum Operation {
     Pages,
     #[cfg(feature = "orc")]
-    OrcStrings,
+    ReadOrc,
     #[cfg(feature = "vortex")]
     VortexColumns,
     #[cfg(feature = "vortex")]
@@ -262,9 +262,14 @@ impl Conversion {
                 }
             }),
             #[cfg(feature = "orc")]
-            Operation::OrcStrings => Plan::new(route, move |out| {
-                crate::orc_to_parquet(input, out).map(|_| ())
-            }),
+            Operation::ReadOrc => {
+                let reader = crate::open_orc(input)?;
+                if reader.strings_only() {
+                    Plan::new(route, move |out| reader.write_strings(out).map(|_| ()))
+                } else {
+                    Writer::Parquet.plan(Box::new(reader), false)?
+                }
+            }
             #[cfg(feature = "vortex")]
             Operation::VortexColumns => {
                 use crate::parquet_to_vortex::{Mode, convert};

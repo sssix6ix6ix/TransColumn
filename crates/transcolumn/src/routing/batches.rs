@@ -40,6 +40,8 @@ impl Format {
     /// for inputs requiring an external schema, such as PostgreSQL COPY.
     pub fn reader(self) -> Option<Reader> {
         match self {
+            #[cfg(feature = "orc")]
+            Self::Orc => Some(|path| Ok(Box::new(crate::open_orc(path)?))),
             Self::IpcFile => Some(|path| Ok(Box::new(ipc::open_ipc(path)?))),
             Self::Parquet => Some(|path| Ok(Box::new(ipc::open_parquet(path)?))),
             #[cfg(feature = "vortex")]

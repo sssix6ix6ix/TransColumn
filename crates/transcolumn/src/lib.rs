@@ -57,7 +57,7 @@ pub use ipc_vortex::{ipc_to_vortex, open_vortex, vortex_to_ipc, write_vortex};
 mod orc;
 
 #[cfg(feature = "orc")]
-pub use orc::{OrcStats, OrcWriteOptions, orc_to_parquet, write_orc};
+pub use orc::{OrcReader, OrcStats, OrcWriteOptions, open_orc, orc_to_parquet, write_orc};
 
 #[cfg(feature = "vortex")]
 pub mod parquet_to_vortex;

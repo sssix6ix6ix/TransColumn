@@ -61,6 +61,12 @@ pub fn setup(root: &Path) -> Result {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../transcolumn/tests/fixtures");
     fs::copy(fixtures.join("direct.orc"), root.join("orc"))?;
 
+    transcolumn::write_orc(
+        FileReader::try_new(File::open(&ipc)?, None)?,
+        root.join("integers.orc"),
+        Default::default(),
+    )?;
+
     // Use plain Vortex, since the Vortex -> Parquet path rejects user segments.
     Pair(Parquet, Vortex).api(&pq, &root.join("vortex"))?;
     for to in [Avro, Lance, ClickHouseNative] {
@@ -170,7 +176,7 @@ pub fn check(pair: Pair, input: &Path, output: &Path) -> Result {
     if pair.matrix() {
         return check_matrix(pair.1, output);
     }
-    if pair.0 == Orc {
+    if pair.0 == Orc && pair.1 == Parquet {
         let reader = SerializedFileReader::new(File::open(output)?)?;
         assert_eq!(reader.metadata().file_metadata().num_rows(), 20_003);
         let group = reader.get_row_group(0)?;
