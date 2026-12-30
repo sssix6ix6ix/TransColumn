@@ -127,3 +127,7 @@ required-features = ["zarr"]
 [[example]]
 name = "pcodec"
 test = true
+
+[[example]]
+name = "write_orc"
+required-features = ["orc"]
