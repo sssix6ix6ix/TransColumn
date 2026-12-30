@@ -1,0 +1,23 @@
+name: Rust dependencies
+description: Restore dependencies per build profile. Only main populates the shared caches.
+inputs:
+  profile:
+    description: Separate the release CLI from workspace tests
+    required: true
+  lookup-only:
+    description: Check for an exact match without transferring or saving a cache
+    default: 'false'
+outputs:
+  hit:
+    description: Exact match for this toolchain, environment and dependency set
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ubuntu-24.04-${{ inputs.profile }}
+        cache-bin: false
+        lookup-only: ${{ inputs.lookup-only }}
+        save-if: ${{ github.ref == 'refs/heads/main' && inputs.lookup-only != 'true' }}

@@ -1,10 +1,17 @@
 name: Checks
+# Keep the tested merge SHA available after GitHub removes refs/pull/<n>/merge.
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('PR #{0} @ {1}', github.event.number, github.sha)
+      || format('{0} @ {1}', github.event_name, github.sha) }}
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -18,6 +25,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: ./.github/actions/rust-cache
+        with:
+          profile: release
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -34,18 +45,28 @@ jobs:
       - name: Verify convert, merge and compact
         run: python scripts/parquet-check.py --vortex
 
+      - name: Verify Parquet to Vortex round trip
+        run: python scripts/run-end-check.py --binary target/release/examples/run_end
+
   workspace:
     name: Workspace checks
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      # Leave room for the Vortex and Lance examples after the all-features tests.
+      # Leave room for the Lance examples after the all-features tests.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Test post-merge check selection
+        run: python3 scripts/test_checked_merge.py
+
+      - uses: ./.github/actions/rust-cache
+        with:
+          profile: workspace
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -57,12 +78,6 @@ jobs:
 
       - name: Check workspace
         run: ./scripts/check.sh
-
-      - name: Verify Parquet to Vortex round trip
-        run: |
-          python3 -m venv "$RUNNER_TEMP/vortex-check"
-          "$RUNNER_TEMP/vortex-check/bin/python" -m pip install pyarrow==27.0.0 vortex-data==0.99.0
-          "$RUNNER_TEMP/vortex-check/bin/python" scripts/run-end-check.py
 
       - name: Verify Int32 blocks with Lance
         run: |
