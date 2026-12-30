@@ -96,6 +96,10 @@ z85 = "3.0.7"
 parquet = { version = "60.3", default-features = false, features = ["arrow", "arrow_canonical_extension_types"] }
 
 [[example]]
+name = "pg_copy_export"
+required-features = ["pg-copy-arrow", "ipc"]
+
+[[example]]
 name = "lance_blocks"
 required-features = ["lance"]
 
