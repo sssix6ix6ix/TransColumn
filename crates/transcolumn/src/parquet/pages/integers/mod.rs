@@ -1,8 +1,11 @@
 mod bits;
+mod byte_array;
 mod delta;
 mod dictionary;
 mod sample;
 mod trial;
+
+use std::{borrow::Cow, ops::Range};
 
 use anyhow::{Context, Result, bail, ensure};
 use polars_parquet_format::{Encoding, PageType, Type};
@@ -20,21 +23,19 @@ struct Page {
     count: usize,
 }
 
-pub(in crate::parquet) struct IntegerPages {
+pub(in crate::parquet) struct TrialPages {
     optional: bool,
     smallest: bool,
     budget: IntegerBudget,
     page_limit: bool,
     allow_dictionary: bool,
-    width: usize,
     remaining: usize,
-    dictionary: Option<Vec<i64>>,
     checksum: bool,
     pages: Vec<Page>,
-    values: Vec<i64>,
+    values: Values,
 }
 
-impl IntegerPages {
+impl TrialPages {
     pub(in crate::parquet) fn for_request(
         request: &Request,
         column: &ColumnChunk,
@@ -52,12 +53,20 @@ impl IntegerPages {
             budget: request.budget,
             page_limit: false,
             allow_dictionary: request.allow_dictionary,
-            width: if meta.type_ == Type::INT32 { 4 } else { 8 },
             remaining: meta.num_values.try_into()?,
-            dictionary: None,
             checksum: false,
             pages: Vec::new(),
-            values: Vec::new(),
+            values: match meta.type_ {
+                Type::BYTE_ARRAY => Values::Bytes(byte_array::ByteArrays::new(
+                    request.byte_limit,
+                    request.source_writer,
+                )),
+                _ => Values::Integers {
+                    width: if meta.type_ == Type::INT32 { 4 } else { 8 },
+                    data: Vec::new(),
+                    dictionary: None,
+                },
+            },
         }))
     }
 
@@ -78,16 +87,19 @@ impl IntegerPages {
                     && header.data_page_header_v2.is_none()
                     && header.index_page_header.is_none()
                     && matches!(dict.encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY),
-                "invalid integer dictionary"
+                "invalid dictionary"
             );
-            let mut values = Vec::new();
-            plain(
-                payload,
-                dict.num_values.try_into()?,
-                self.width,
-                &mut values,
-            )?;
-            self.dictionary = Some(values);
+            let count = dict.num_values.try_into()?;
+            match &mut self.values {
+                Values::Integers {
+                    width, dictionary, ..
+                } => {
+                    let mut values = Vec::new();
+                    plain(payload, count, *width, &mut values)?;
+                    *dictionary = Some(values);
+                }
+                Values::Bytes(values) => values.dictionary(payload, count)?,
+            }
             return Ok(());
         }
         let (prefix, rows, nulls, encoding) =
@@ -99,20 +111,24 @@ impl IntegerPages {
         let (v1, data) = payload.split_at(prefix);
         let count = rows - nulls;
         let start = self.values.len();
-        match *encoding {
-            Encoding::PLAIN => plain(data, count, self.width, &mut self.values)?,
-            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
-                let dict = self
-                    .dictionary
-                    .as_deref()
-                    .context("missing integer dictionary")?;
-                dictionary::decode(data, count, dict, &mut self.values)?;
-            }
-            Encoding::DELTA_BINARY_PACKED => {
-                delta::decode(data, count, self.width, &mut self.values)?
-            }
-            Encoding::BYTE_STREAM_SPLIT => unsplit(data, count, self.width, &mut self.values)?,
-            other => bail!("invalid integer encoding {other:?}"),
+        match &mut self.values {
+            Values::Bytes(values) => values.decode(data, count, *encoding)?,
+            Values::Integers {
+                width,
+                data: values,
+                dictionary,
+            } => match *encoding {
+                Encoding::PLAIN => plain(data, count, *width, values)?,
+                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
+                    let dict = dictionary
+                        .as_deref()
+                        .context("missing integer dictionary")?;
+                    dictionary::decode(data, count, dict, values)?;
+                }
+                Encoding::DELTA_BINARY_PACKED => delta::decode(data, count, *width, values)?,
+                Encoding::BYTE_STREAM_SPLIT => unsplit(data, count, *width, values)?,
+                other => bail!("invalid integer encoding {other:?}"),
+            },
         }
         // Numerous tiny pages can cost more in cloned headers than in
         // encoded data. Still validate all values, even after this limit.
@@ -178,4 +194,81 @@ fn unsplit(data: &[u8], count: usize, width: usize, out: &mut Vec<i64>) -> Resul
         });
     }
     Ok(())
+}
+
+enum Values {
+    Integers {
+        width: usize,
+        data: Vec<i64>,
+        dictionary: Option<Vec<i64>>,
+    },
+    Bytes(byte_array::ByteArrays),
+}
+
+impl Values {
+    fn len(&self) -> usize {
+        match self {
+            Self::Integers { data, .. } => data.len(),
+            Self::Bytes(values) => values.ranges.len(),
+        }
+    }
+
+    fn slice(&self, range: Range<usize>) -> Slice<'_> {
+        match self {
+            Self::Integers { data, width, .. } => {
+                Slice::Integers(*width, Cow::Borrowed(&data[range]))
+            }
+            Self::Bytes(values) => Slice::Bytes(&values.data, Cow::Borrowed(&values.ranges[range])),
+        }
+    }
+}
+
+// A whole chunk or a page borrows its values. Sampling copies only offsets
+// for BYTE_ARRAY, regardless of the lengths of the selected values.
+enum Slice<'a> {
+    Integers(usize, Cow<'a, [i64]>),
+    Bytes(&'a [u8], Cow<'a, [Range<u32>]>),
+}
+
+impl Slice<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Integers(_, values) => values.len(),
+            Self::Bytes(_, ranges) => ranges.len(),
+        }
+    }
+
+    fn dictionary(&self) -> Option<dictionary::Dictionary> {
+        const MAX: usize = 1 << 20;
+        match self {
+            Self::Integers(width, values) => {
+                dictionary::Dictionary::build(values.iter().copied(), |value, entries| {
+                    if entries.len() + width > MAX {
+                        return None;
+                    }
+                    entries.extend_from_slice(&value.to_le_bytes()[..*width]);
+                    Some(())
+                })
+            }
+            Self::Bytes(data, ranges) => {
+                dictionary::Dictionary::build(byte_array::slices(data, ranges), |value, entries| {
+                    if entries.len() + 4 + value.len() > MAX {
+                        return None;
+                    }
+                    byte_array::put_plain(value, entries);
+                    Some(())
+                })
+            }
+        }
+    }
+
+    fn encode(&self, encoding: Encoding, block: usize, minis: usize, body: &mut Vec<u8>) {
+        match self {
+            Self::Integers(width, values) if encoding == Encoding::DELTA_BINARY_PACKED => {
+                delta::encode(values, *width, block, minis, body)
+            }
+            Self::Integers(width, values) => encode_plain(values, *width, body),
+            Self::Bytes(data, ranges) => byte_array::encode(data, ranges, encoding, body),
+        }
+    }
 }

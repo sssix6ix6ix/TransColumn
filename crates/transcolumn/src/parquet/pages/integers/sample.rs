@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use anyhow::{Context, Result};
 use polars_parquet_format::Encoding;
 
-use super::{IntegerPages, delta, dictionary::Dictionary};
+use super::{Slice, TrialPages, Values};
 use crate::parquet::{
     Compression,
     format::ColumnMetaData,
@@ -12,7 +12,7 @@ use crate::parquet::{
 
 // Preserve local differences and runs. Taking a prefix or a regular stride
 // would miss changes of distribution or alias with a periodic column.
-fn sample(values: &[i64], mut seed: u64) -> Cow<'_, [i64]> {
+fn sample<T: Clone>(values: &[T], mut seed: u64) -> Cow<'_, [T]> {
     const WINDOWS: usize = 8;
     const LEN: usize = 512;
     if values.len() <= WINDOWS * LEN {
@@ -62,7 +62,7 @@ fn dictionary_cost(
     }
 }
 
-impl IntegerPages {
+impl TrialPages {
     pub(super) fn shortlist(
         &self,
         meta: &ColumnMetaData,
@@ -71,36 +71,35 @@ impl IntegerPages {
         budget: &mut super::trial::Budget,
     ) -> Result<Vec<Encoding>> {
         let codec = Compression::from_id(meta.codec).context("unsupported target codec")?;
-        let values = sample(&self.values, self.budget.seed);
+        let seed = self.budget.seed;
+        let values = match &self.values {
+            Values::Integers { width, data, .. } => Slice::Integers(*width, sample(data, seed)),
+            Values::Bytes(values) => Slice::Bytes(&values.data, sample(&values.ranges, seed)),
+        };
         choice.sampled_values = values.len();
         for &encoding in encodings {
             let mut data = Vec::new();
             let mut dictionary_bytes = 0;
             let mut dictionary_estimate = 0;
-            match encoding {
-                Encoding::DELTA_BINARY_PACKED => {
-                    delta::encode(&values, self.width, 128, 4, &mut data)
+            if encoding == Encoding::RLE_DICTIONARY {
+                if !self.allow_dictionary {
+                    continue;
                 }
-                Encoding::RLE_DICTIONARY => {
-                    if !self.allow_dictionary {
-                        continue;
-                    }
-                    let Some(dict) = Dictionary::build(&values, self.width) else {
-                        continue;
-                    };
-                    dict.encode(0, values.len(), &mut data);
-                    let distinct = dict.entries.len() / self.width;
-                    dictionary_bytes = codec.encode(Cow::Owned(dict.entries))?.len() as u64;
-                    dictionary_estimate = dictionary_cost(
-                        meta,
-                        dictionary_bytes,
-                        distinct,
-                        values.len(),
-                        self.values.len(),
-                    )?;
-                }
-                Encoding::PLAIN => super::encode_plain(&values, self.width, &mut data),
-                _ => unreachable!(),
+                let Some(dict) = values.dictionary() else {
+                    continue;
+                };
+                dict.encode(0, values.len(), &mut data);
+                let distinct = dict.distinct;
+                dictionary_bytes = codec.encode(Cow::Owned(dict.entries))?.len() as u64;
+                dictionary_estimate = dictionary_cost(
+                    meta,
+                    dictionary_bytes,
+                    distinct,
+                    values.len(),
+                    self.values.len(),
+                )?;
+            } else {
+                values.encode(encoding, 128, 4, &mut data);
             }
             let payload = codec.encode(Cow::Owned(data))?.len() as u64;
             let sample_bytes = dictionary_bytes + payload;

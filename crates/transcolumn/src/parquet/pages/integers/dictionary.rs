@@ -4,11 +4,11 @@ use anyhow::{Context, Result, ensure};
 
 use super::bits::{pack, put_unsigned, unpack, unsigned};
 
-pub(super) fn decode(
+pub(super) fn decode<T: Clone>(
     mut data: &[u8],
     mut count: usize,
-    dict: &[i64],
-    out: &mut Vec<i64>,
+    dict: &[T],
+    out: &mut Vec<T>,
 ) -> Result<()> {
     if count == 0 && data.is_empty() {
         return Ok(());
@@ -29,7 +29,10 @@ pub(super) fn decode(
                 u64::from(id) < (1u64 << bits),
                 "dictionary index exceeds width"
             );
-            let value = *dict.get(id as usize).context("invalid dictionary index")?;
+            let value = dict
+                .get(id as usize)
+                .context("invalid dictionary index")?
+                .clone();
             out.extend(std::iter::repeat_n(value, len));
             count -= len;
         } else {
@@ -37,7 +40,11 @@ pub(super) fn decode(
             let slots = len.checked_mul(8).context("dictionary length overflow")?;
             let n = slots.min(count);
             for id in unpack(&mut data, bits, slots, n)? {
-                out.push(*dict.get(id as usize).context("invalid dictionary index")?);
+                out.push(
+                    dict.get(id as usize)
+                        .context("invalid dictionary index")?
+                        .clone(),
+                );
             }
             count -= n;
         }
@@ -48,28 +55,34 @@ pub(super) fn decode(
 
 pub(super) struct Dictionary {
     pub entries: Vec<u8>,
+    pub distinct: usize,
     ids: Vec<u32>,
     bits: u8,
 }
 
 impl Dictionary {
-    pub(super) fn build(values: &[i64], width: usize) -> Option<Self> {
+    pub(super) fn build<T: Eq + std::hash::Hash + Copy>(
+        values: impl Iterator<Item = T>,
+        append: impl Fn(T, &mut Vec<u8>) -> Option<()>,
+    ) -> Option<Self> {
         let mut entries = Vec::new();
         let mut ids = Vec::new();
         let mut map = HashMap::new();
-        for &value in values {
+        for value in values {
             let next = map.len() as u32;
             let id = *map.entry(value).or_insert(next);
             if id == next {
-                if entries.len() >= 1 << 20 {
-                    return None;
-                }
-                entries.extend_from_slice(&value.to_le_bytes()[..width]);
+                append(value, &mut entries)?;
             }
             ids.push(id);
         }
         let bits = (usize::BITS - map.len().checked_sub(1)?.leading_zeros()).max(1) as u8;
-        Some(Self { entries, ids, bits })
+        Some(Self {
+            entries,
+            ids,
+            bits,
+            distinct: map.len(),
+        })
     }
 
     pub(super) fn encode(&self, start: usize, count: usize, out: &mut Vec<u8>) {

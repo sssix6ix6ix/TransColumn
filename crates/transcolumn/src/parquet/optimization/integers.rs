@@ -11,9 +11,10 @@ use crate::parquet::{
     layout,
     pages::{Change, chunk_bytes},
     transform::GroupWrite,
+    writer::Writer,
 };
 
-/// Additional per-chunk limits for [optimize_integers_with_budget].
+/// Additional per-chunk limits for [super::optimize] and [optimize_integers_with_budget].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IntegerBudget {
     /// Seed for Balanced's stratified sample. The default is zero.
@@ -65,7 +66,7 @@ pub struct IntegerChoice {
     /// Actual local cost after final relocation and index retention.
     /// Excludes shared row-group and file metadata.
     pub written_bytes: u64,
-    /// Whether the chunk's integer values were decoded for trials.
+    /// Whether the chunk's values were decoded for trials.
     pub decoded: bool,
     pub sampled_values: usize,
     pub estimates: Vec<IntegerEstimate>,
@@ -112,15 +113,25 @@ pub fn optimize_integers_with_budget(
     selected: Option<&[Chunk]>,
     budget: IntegerBudget,
 ) -> Result<BTreeMap<Chunk, IntegerChoice>> {
-    Ok(super::operation::run(inputs, output.as_ref(), None, options, selected, budget)?.choices)
+    Ok(super::operation::run(
+        inputs,
+        output.as_ref(),
+        None,
+        options,
+        selected,
+        budget,
+        false,
+    )?
+    .choices)
 }
 
-pub(in crate::parquet) struct IntegerSelection {
+pub(in crate::parquet) struct TrialSelection {
     options: Options,
     budget: IntegerBudget,
     limits: Option<TrialLimits>,
     pending: Option<BTreeSet<Chunk>>,
     recorded: usize,
+    include_bytes: bool,
     pub(super) report: BTreeMap<Chunk, IntegerChoice>,
 }
 
@@ -132,13 +143,16 @@ pub(in crate::parquet) struct Request {
     pub smallest: bool,
     pub budget: IntegerBudget,
     pub allow_dictionary: bool,
+    pub source_writer: Writer,
+    pub byte_limit: u64,
 }
 
-impl IntegerSelection {
+impl TrialSelection {
     pub(super) fn new(
         options: Options,
         selected: Option<&[Chunk]>,
         budget: IntegerBudget,
+        include_bytes: bool,
     ) -> Result<Self> {
         ensure!(
             options.mode != Mode::Fast || budget == IntegerBudget::default(),
@@ -155,6 +169,7 @@ impl IntegerSelection {
             limits: options.trial_limits()?,
             pending,
             recorded: 0,
+            include_bytes,
             report: BTreeMap::new(),
         })
     }
@@ -168,8 +183,9 @@ impl IntegerSelection {
         input: &Input,
         group: &RowGroup,
         row_group: usize,
-        allow_dictionary: bool,
+        writer: Writer,
     ) -> Result<GroupWrite<'_>> {
+        let allow_dictionary = !writer.short_dictionary;
         let mut requests = Vec::with_capacity(group.columns.len());
         for column in super::checked_columns(input, group, row_group) {
             let (key, meta, field) = column?;
@@ -186,20 +202,31 @@ impl IntegerSelection {
             };
             requests.push(Request {
                 key,
-                decision: selected.then(|| match super::decide(meta, field, self.limits) {
-                    Decision::Compare(_) if self.budget.max_trial_bytes == Some(0) => {
-                        Decision::BaselineOnly(SkipReason::TrialByteLimit)
+                decision: selected.then(|| {
+                    match super::decide(
+                        meta,
+                        field,
+                        self.limits,
+                        self.include_bytes.then_some(&writer),
+                    ) {
+                        Decision::Compare(_) if self.budget.max_trial_bytes == Some(0) => {
+                            Decision::BaselineOnly(SkipReason::TrialByteLimit)
+                        }
+                        decision => decision,
                     }
-                    decision => decision,
                 }),
                 change,
                 optional: field.repetition_type == Some(FieldRepetitionType::OPTIONAL),
                 smallest: self.options.mode == Mode::Smallest,
                 budget: self.budget,
                 allow_dictionary,
+                source_writer: *input.writer(),
+                byte_limit: self
+                    .limits
+                    .map_or(0, |l| l.max_uncompressed_bytes.min(super::SMALLEST_BYTES)),
             });
         }
-        Ok(GroupWrite::Integers(requests, &mut self.report))
+        Ok(GroupWrite::Trials(requests, &mut self.report))
     }
 
     pub(in crate::parquet) fn check_complete(&self) -> Result<()> {

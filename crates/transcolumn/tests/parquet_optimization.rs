@@ -169,13 +169,13 @@ fn decisions_use_each_chunks_type_and_optional_statistics() -> Result<()> {
                 ..options(mode)
             },
         )?;
-        let n = if mode == Mode::Balanced { 2 } else { 3 };
+        let n = if mode == Mode::Balanced { 2 } else { 4 };
         assert_eq!(result.limits.unwrap().max_trials, n);
         let encodings = &[
             Encoding::DELTA_BINARY_PACKED,
             Encoding::RLE_DICTIONARY,
             Encoding::PLAIN,
-        ][..n];
+        ][..n.min(3)];
         assert!(
             matches!(&result.fields[1].logical_type, Some(LogicalType::Timestamp(t)) if !t.is_adjusted_to_u_t_c && matches!(t.unit, TimeUnit::NANOS(_)))
         );
@@ -456,3 +456,6 @@ mod integers;
 
 #[path = "parquet_optimization/operation.rs"]
 mod operation;
+
+#[path = "parquet_optimization/byte_array.rs"]
+mod byte_array;

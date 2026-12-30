@@ -4,12 +4,14 @@ use polars_parquet_format::{CompressionCodec, ConvertedType, Encoding, Type};
 use super::format::{ColumnMetaData, FileMetaData, LogicalType, RowGroup, SchemaElement};
 
 // Readers select workarounds for all chunks in a file from one created_by tag.
+#[derive(Clone, Copy)]
 pub(super) struct Writer {
     pub(super) short_dictionary: bool,
     pub(super) legacy_v2: bool,
     legacy_sort_order: bool,
     legacy_binary_stats: bool,
-    modern_java: bool,
+    pub(super) modern_java: bool,
+    pub(super) arrow_delta_sizes: bool,
 }
 
 impl Writer {
@@ -43,6 +45,8 @@ impl Writer {
             legacy_sort_order: (mr && number < (1, 10, 0)) || (cpp && number < (1, 3, 0)),
             legacy_binary_stats,
             modern_java,
+            // Arrow C++ 27 can omit complete prefixes from SizeStatistics.
+            arrow_delta_sizes: app.trim_ascii() == "parquet-cpp-arrow",
         }
     }
 
@@ -111,13 +115,17 @@ fn arrow_version(text: &str) -> (i32, i32, i32) {
     number.into()
 }
 
-fn java_sensitive(meta: &ColumnMetaData, binary: bool) -> bool {
+pub(super) fn uses_delta_bytes(meta: &ColumnMetaData) -> bool {
     meta.encodings.contains(&Encoding::DELTA_BYTE_ARRAY)
         || meta.encoding_stats.as_ref().is_some_and(|pages| {
             pages
                 .iter()
                 .any(|page| page.encoding == Encoding::DELTA_BYTE_ARRAY)
         })
+}
+
+fn java_sensitive(meta: &ColumnMetaData, binary: bool) -> bool {
+    uses_delta_bytes(meta)
         || (binary
             && meta
                 .statistics

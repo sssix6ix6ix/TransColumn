@@ -6,14 +6,12 @@ use anyhow::{Context, Result, ensure};
 use super::Compression;
 use super::format::RowGroup;
 use super::input::Input;
-use super::optimization::{
-    Chunk, IntegerChoice, IntegerSelection, Request, Selection, check_ranges,
-};
+use super::optimization::{Chunk, IntegerChoice, Request, Selection, TrialSelection, check_ranges};
 use super::pages::Change;
 use super::part::Part;
 
 pub(super) enum GroupWrite<'a> {
-    Integers(Vec<Request>, &'a mut BTreeMap<Chunk, IntegerChoice>),
+    Trials(Vec<Request>, &'a mut BTreeMap<Chunk, IntegerChoice>),
     Standard(Option<Compression>),
     Packed { keep_indexes: bool },
     Selective(Vec<Change>),
@@ -21,7 +19,7 @@ pub(super) enum GroupWrite<'a> {
 
 pub(super) enum Operation<'a> {
     Rewrite(&'a mut Selection),
-    Integers(&'a mut IntegerSelection),
+    Optimize(&'a mut TrialSelection),
     Convert(Compression),
     Merge,
 }
@@ -29,7 +27,7 @@ pub(super) enum Operation<'a> {
 impl Operation<'_> {
     fn finish_part(&mut self, part: Part) -> Result<tempfile::TempPath> {
         match self {
-            Self::Integers(selection) => part.finish(Some(selection)),
+            Self::Optimize(selection) => part.finish(Some(selection)),
             _ => part.finish(None),
         }
     }
@@ -124,7 +122,7 @@ impl<'a> Output<'a> {
     ) -> Result<()> {
         let part = self.current.as_mut().context("missing input")?;
         // For compact, the trial winner's size is only known after encoding.
-        if let (Some(limit), Operation::Integers(selection)) = (target, &mut self.operation)
+        if let (Some(limit), Operation::Optimize(selection)) = (target, &mut self.operation)
             && selection.runs_trials()
         {
             if let Some(previous) = part.pack(parent, input, group, row_group, selection, limit)? {
@@ -137,8 +135,8 @@ impl<'a> Output<'a> {
             self.staged.push(self.operation.finish_part(previous)?)?;
         }
         let write = match &mut self.operation {
-            Operation::Integers(selection) => {
-                selection.prepare(input, &group, row_group, part.allows_dictionary(input))?
+            Operation::Optimize(selection) => {
+                selection.prepare(input, &group, row_group, part.output_writer(input))?
             }
             Operation::Rewrite(selection) => {
                 GroupWrite::Selective(selection.prepare(input, &group, row_group)?)
@@ -152,7 +150,7 @@ impl<'a> Output<'a> {
     fn finish(mut self) -> Result<Staged> {
         match &self.operation {
             Operation::Rewrite(selection) => selection.check_complete()?,
-            Operation::Integers(selection) => selection.check_complete()?,
+            Operation::Optimize(selection) => selection.check_complete()?,
             _ => (),
         }
         let last = self.current.context("missing input")?;
@@ -168,12 +166,12 @@ pub(super) fn stage(
     output: &Path,
     operation: Operation<'_>,
     target: Option<u64>,
-    candidate: Option<&mut IntegerSelection>,
+    candidate: Option<&mut TrialSelection>,
 ) -> Result<(Staged, Option<Staged>)> {
     ensure!(!paths.is_empty(), "no Parquet inputs");
     let parent = output.parent().context("missing output name")?;
     let mut baseline = Output::new(operation);
-    let mut candidate = candidate.map(|selection| Output::new(Operation::Integers(selection)));
+    let mut candidate = candidate.map(|selection| Output::new(Operation::Optimize(selection)));
     let mut row_group = 0usize;
     for path in paths {
         let path = path.as_ref();
@@ -185,7 +183,7 @@ pub(super) fn stage(
         }
         if matches!(
             baseline.operation,
-            Operation::Rewrite(_) | Operation::Integers(_)
+            Operation::Rewrite(_) | Operation::Optimize(_)
         ) {
             check_ranges(&groups).with_context(|| format!("checking {}", path.display()))?;
         }
