@@ -1,5 +1,8 @@
 #![cfg(feature = "ipc")]
 
+#[path = "tensors/matrix.rs"]
+mod matrix;
+
 use std::io::Cursor;
 
 use anyhow::{Context, Result, ensure};

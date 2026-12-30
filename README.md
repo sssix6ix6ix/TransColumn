@@ -452,6 +452,54 @@ done
 cargo test --locked -p transcolumn --features ipc --test tensors
 ```
 
+### Плотная числовая матрица ↔ Arrow IPC и Parquet
+
+С возможностью `ipc` модуль [`transcolumn::matrix`](crates/transcolumn/src/matrix.rs) переносит один выбранный массив формы `[N, W]`. Адаптер передаёт только область данных без заголовка, выравнивания и соседних объектов. Он отвечает за выбор массива и проверку границ этой области в контейнере.
+
+| Объект | Запись | Восстановление |
+|---|---|---|
+| Одна матрица ↔ Arrow IPC | `write_ipc` с `matrix::Reader` | `open_ipc` и `matrix::Writer` |
+| Одна матрица ↔ Parquet | `matrix::Reader::write_parquet` сохраняет LIST и встроенную схему Arrow | `parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder` и `matrix::Writer` |
+| Целые контейнеры NPY, SafeTensors, Zarr и HDF5 | — | — |
+
+Ось 0 задаёт `N` строк таблицы. Ось 1 задаёт `W` элементов одного `FixedSizeList`. Допустимы Int8/16/32/64, UInt8/16/32/64 и Float16/32/64. На машинах little-endian модуль принимает плотно уложенные данные в порядке C с младшим байтом вперёд. Смещение элемента `[i, j]` равно `(i × W + j) × размер_элемента`. Порядок Fortran и обратный порядок байтов вызывают отказ. Ширина должна помещаться в `i32`. Метод `Layout::byte_range` проверяет диапазон строк и возвращает соответствующий диапазон байтов от начала массива.
+
+```rust
+use arrow_schema::DataType;
+use transcolumn::{
+    arrow_stream::write_file, matrix::{ByteOrder, Layout, Order, Reader, Writer},
+    open_ipc, write_ipc,
+};
+
+let data = [1_u8, 2, 3, 4, 5, 6];
+let layout = Layout::try_new(DataType::UInt8, [2, 3], Order::RowMajor, ByteOrder::Little)?;
+let rows = || Reader::try_new(&data[..], "embedding", layout.clone(), 1);
+write_ipc(rows()?, "matrix.arrow")?;
+rows()?.write_parquet("matrix.parquet")?;
+write_file(open_ipc("matrix.arrow")?, "matrix.bin", |file, schema| {
+    Writer::try_new(file, schema, "embedding", None)
+})?;
+```
+
+Читатель выдаёт пакеты целых строк до указанного предела. У матрицы `[0, W]` остаётся схема без пакетов, у `[N, 0]` сохраняются все `N` пустых списков. Дочитайте поток до конца для проверки точного размера области данных. При обратном преобразовании задайте уникальное имя колонки. Остальные поля в массив не входят. Тип и ширину задаёт `FixedSizeList`, а метаданные поля `transcolumn.matrix.rows`, `transcolumn.matrix.order` и `transcolumn.matrix.byte_order` хранят число строк, `C` и `little`. Если числа строк нет, передайте `Some(N)` вместо `None`. Метод `Writer::layout()` сообщает форму и тип до первого пакета, `close()` сверяет итоговое число строк.
+
+Конфликт параметров, NULL списка или элемента и потеря фиксированной ширины приводят к ошибке. Например, обычный Parquet LIST без встроенной схемы Arrow не задаёт ширину даже при одинаковой длине всех видимых строк. Общие команды обмена плоскими таблицами IPC и Parquet вложенные списки не принимают.
+
+[Тесты](crates/transcolumn/tests/tensors/matrix.rs) сверяют биты элементов при смене границ пакетов. Независимая проверка требует Python 3, PyArrow и NumPy.
+
+```sh
+cargo test --locked -p transcolumn --features ipc --test tensors -- matrix::
+cargo test --locked -p transcolumn --features ipc --test tensors -- --ignored --exact matrix::independent_python_readers
+```
+
+На Linux при передаче пакетов из `matrix::Reader` в `matrix::Writer` по 1024 строки из 32 значений Float32 (128 КиБ) медиана пикового RSS составила 8 348 КиБ для 64 пакетов (8 МиБ) и 8 376 КиБ для 1024 пакетов (128 МиБ). Для каждого объёма сделано три запуска в отдельных процессах, пик взят из `VmHWM` в `/proc/self/status`. Источник генерирует байты по запросу, приёмник — `std::io::sink()`. Буферы файловых форматов в замер не входят.
+
+```sh
+for n in 64 1024 64 1024 64 1024; do
+  TRANSCOLUMN_BATCHES=$n cargo test --locked -p transcolumn --all-features --test tensors -- --ignored --exact --nocapture matrix::peak_rss
+done
+```
+
 ### Эксперимент · Разреженный вектор COO ↔ Arrow IPC
 
 [Проверка переноса](scripts/sparse_fixtures.py) сопоставляет одномерный `SparseCOOTensor` и одну строку таблицы IPC. В координатной записи (COO) каждая сохранённая позиция задаётся парой «индекс, значение». Размер вектора `N` хранится отдельно. Число пар `k` может быть нулём при любом размере.
