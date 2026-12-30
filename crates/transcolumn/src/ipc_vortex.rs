@@ -31,71 +31,14 @@ use vortex::{
     session::VortexSession,
 };
 
-use crate::ipc::{check_field_names, check_ipc_index, staged};
+use crate::{
+    arrow_stream::Target,
+    ipc::{check_ipc_index, staged},
+};
 
 // A Vortex dtype describes the values, not code widths, offsets or encodings.
 // Store just the IPC schema message, never the data or a second copy of a dictionary.
 const IPC_SCHEMA: &str = "transcolumn.arrow.schema";
-
-fn check_schema(schema: &Schema) -> Result<()> {
-    use DataType::*;
-    check_field_names(schema)?;
-    for field in schema.fields() {
-        let value = match field.data_type() {
-            Dictionary(key, value) => {
-                ensure!(
-                    key.is_dictionary_key_type() && field.dict_is_ordered() != Some(true),
-                    "unsupported dictionary {field}"
-                );
-                value.as_ref()
-            }
-            RunEndEncoded(ends, values) => {
-                ensure!(
-                    ends.data_type().is_run_ends_type()
-                        && !ends.is_nullable()
-                        && ends.name() == Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME
-                        && ends.metadata().is_empty()
-                        && values.extension_type_name().is_none(),
-                    "unsupported run-end field {field}"
-                );
-                values.data_type()
-            }
-            ty => ty,
-        };
-        ensure!(
-            field.extension_type_name().is_none()
-                && (value.is_integer()
-                    || value.is_floating()
-                    || matches!(
-                        value,
-                        Boolean | Utf8 | Binary | LargeUtf8 | LargeBinary | Utf8View | BinaryView
-                    )),
-            "unsupported IPC/Vortex field {field}"
-        );
-    }
-    Ok(())
-}
-
-// Non-nullable Vortex imports fill nulls with the storage type's zero.
-// Check dictionary entries (including unused ones) and run values themselves.
-fn check_nulls(batch: &RecordBatch) -> Result<()> {
-    for (column, field) in batch.columns().iter().zip(batch.schema().fields()) {
-        let valid = match field.data_type() {
-            DataType::Dictionary(_, _) => {
-                field.is_nullable()
-                    || (column.null_count() == 0
-                        && column.as_any_dictionary().values().null_count() == 0)
-            }
-            DataType::RunEndEncoded(_, values) => {
-                (field.is_nullable() && values.is_nullable())
-                    || column.as_any_ree().values().null_count() == 0
-            }
-            _ => field.is_nullable() || column.null_count() == 0,
-        };
-        ensure!(valid, "NULL in non-nullable field {}", field.name());
-    }
-    Ok(())
-}
 
 /// Write a flat Arrow IPC file to Vortex. Each nonempty batch is a separate
 /// chunk, preserving dictionary order, code types, run boundaries and NULLs.
@@ -108,7 +51,7 @@ pub fn ipc_to_vortex(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resul
         "cannot preserve IPC footer metadata"
     );
     let schema = reader.schema();
-    check_schema(&schema)?;
+    Target::Vortex.check_schema(&schema)?;
     let runtime = SingleThreadRuntime::default();
     let session = VortexSession::default().with_handle(runtime.handle());
     let dtype = session.arrow().from_arrow_schema(&schema)?;
@@ -133,7 +76,7 @@ pub fn ipc_to_vortex(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resul
             if batch.num_rows() == 0 {
                 continue;
             }
-            check_nulls(&batch)?;
+            Target::Vortex.check_values(&batch)?;
             rows = rows
                 .checked_add(batch.num_rows() as u64)
                 .context("row count overflow")?;
@@ -219,13 +162,13 @@ pub fn vortex_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resul
         );
     }
     let plain = session.arrow().to_arrow_schema(file.dtype())?;
-    check_schema(&plain)?;
+    Target::Vortex.check_schema(&plain)?;
     let hint = file
         .metadata_segment(IPC_SCHEMA)
         .map(|bytes| try_schema_from_flatbuffer_bytes(bytes))
         .transpose()?;
     if let Some(schema) = &hint {
-        check_schema(schema)?;
+        Target::Vortex.check_schema(schema)?;
         ensure!(
             &session.arrow().from_arrow_schema(schema)? == file.dtype(),
             "IPC schema disagrees with Vortex dtype"
@@ -306,7 +249,7 @@ fn write_pass(
         }
         if let Some(writer) = &mut writer {
             let batch = RecordBatch::try_new(schema.clone(), columns)?;
-            check_nulls(&batch)?;
+            Target::Vortex.check_values(&batch)?;
             writer.write(&batch)?;
         }
         rows = rows

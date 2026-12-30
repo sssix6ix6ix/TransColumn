@@ -8,17 +8,14 @@ use std::{
     path::Path,
 };
 
+use crate::arrow_stream::Target;
 use anyhow::{Context, Result, ensure};
-use arrow_array::{
-    RecordBatch, StringArray,
-    cast::AsArray,
-    types::{Decimal128Type, validate_decimal_precision_and_scale},
-};
+use arrow_array::{RecordBatch, StringArray};
 use arrow_ipc::{
     reader::{FileReader, read_footer_length},
     writer::FileWriter,
 };
-use arrow_schema::{DataType, Schema, TimeUnit};
+use arrow_schema::DataType;
 use parquet::{
     arrow::{
         ArrowWriter,
@@ -41,64 +38,6 @@ pub(crate) fn staged(output: &Path, write: impl FnOnce(&mut File) -> Result<()>)
         // PersistError owns the temporary file. Drop it before returning the I/O error.
         .map_err(|error| error.error)
         .with_context(|| format!("publishing {}", output.display()))?;
-    Ok(())
-}
-
-pub(crate) fn check_field_names(schema: &Schema) -> Result<()> {
-    ensure!(!schema.fields().is_empty(), "expected at least one column");
-    let mut names = HashSet::new();
-    for field in schema.fields() {
-        let name = field.name();
-        ensure!(names.insert(name), "duplicate column {name}");
-    }
-    Ok(())
-}
-
-fn check_schema(schema: &Schema) -> Result<()> {
-    use DataType::*;
-    check_field_names(schema)?;
-    for field in schema.fields() {
-        let ty = field.data_type();
-        if let Decimal128(p, s) = ty {
-            validate_decimal_precision_and_scale::<Decimal128Type>(*p, *s)
-                .with_context(|| format!("invalid decimal type for {}", field.name()))?;
-        }
-        let supported = ty.is_integer()
-            || ty.is_floating()
-            || matches!(
-                ty,
-                Boolean
-                    | Utf8
-                    | LargeUtf8
-                    | Binary
-                    | LargeBinary
-                    | FixedSizeBinary(1..)
-                    | Date32
-                    | Timestamp(
-                        TimeUnit::Millisecond | TimeUnit::Microsecond | TimeUnit::Nanosecond,
-                        _
-                    )
-                    | Decimal128(_, 0..)
-            );
-        ensure!(
-            supported && field.extension_type_name().is_none(),
-            "unsupported IPC field {field}"
-        );
-    }
-    Ok(())
-}
-
-// Arrow allows coefficients outside the declared precision. A narrow Parquet
-// physical type can discard their high bits before a reader ever sees them.
-fn check_decimals(batch: &RecordBatch) -> Result<()> {
-    for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
-        if let DataType::Decimal128(precision, _) = field.data_type() {
-            array
-                .as_primitive::<Decimal128Type>()
-                .validate_decimal_precision(*precision)
-                .with_context(|| format!("invalid decimal precision for {}", field.name()))?;
-        }
-    }
     Ok(())
 }
 
@@ -169,7 +108,13 @@ pub fn ipc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
     check_ipc_index(&mut file)?;
     let mut reader = FileReader::try_new_buffered(file, None)?;
     let schema = reader.schema();
-    check_schema(&schema)?;
+    ensure!(
+        reader.custom_metadata().is_empty(),
+        "cannot preserve IPC footer metadata in Parquet"
+    );
+    Target::Parquet
+        .check_schema(&schema)
+        .map_err(|e| anyhow::anyhow!("unsupported IPC {e}"))?;
     staged(output.as_ref(), |out| {
         let (mut writer, factory) =
             ArrowWriter::try_new(out, schema, None)?.into_serialized_writer()?;
@@ -179,7 +124,7 @@ pub fn ipc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
                 .next()
                 .context("missing IPC batch")?
                 .with_context(|| format!("reading IPC batch {i}"))?;
-            check_decimals(&batch)?;
+            Target::Parquet.check_values(&batch)?;
             for start in (0..batch.num_rows()).step_by(DEFAULT_MAX_ROW_GROUP_ROW_COUNT) {
                 let rows = (batch.num_rows() - start).min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT);
                 write_group(
@@ -263,7 +208,7 @@ pub fn parquet_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
     let footer = crate::read_parquet_footer_for_arrow(&mut file)?;
     let parquet = ParquetMetaDataReader::decode_metadata(&footer)?;
     let metadata = ArrowReaderMetadata::try_new(parquet.into(), Default::default())?;
-    check_schema(metadata.schema())?;
+    Target::Parquet.check_schema(metadata.schema())?;
     check_parquet_types(&metadata)?;
     staged(output.as_ref(), |out| {
         let mut writer = FileWriter::try_new_buffered(out, metadata.schema())?;
@@ -281,7 +226,7 @@ pub fn parquet_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resu
             .build()?;
             for batch in reader {
                 let batch = batch.with_context(|| format!("reading Parquet group {index}"))?;
-                check_decimals(&batch)?;
+                Target::Parquet.check_values(&batch)?;
                 remaining = remaining
                     .checked_sub(batch.num_rows())
                     .context("extra Parquet rows")?;
