@@ -1,8 +1,11 @@
-//! Flat ORC STRING streams to Parquet delta-length or dictionary pages.
+//! Flat Arrow to ORC, plus specialized ORC STRING to Parquet conversion.
 mod blocks;
 mod dictionary;
 mod proto;
 mod rle;
+mod writer;
+
+pub use writer::{OrcWriteOptions, write_orc};
 
 use std::{
     collections::HashSet,

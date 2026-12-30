@@ -645,6 +645,30 @@ jq -c '[.grid, .shard, .method, .median]' zarr.jsonl
 
 **Границы применимости.** Прямой перенос работает с локальными массивами Zarr v3 с единственным внешним кодеком `sharding_indexed`. Если меняются форма или границы внутренних чанков, тип данных, порядок байтов элементов, кодек сжатия или его параметры, нужна перекодировка. Изменения формы массива, `fill_value` и прочих сохраняемых метаданных также исключают этот путь.
 
+### Запись ORC из потока Arrow
+
+С возможностью `orc` функция [`transcolumn::write_orc`](crates/transcolumn/src/orc/writer.rs) принимает любой `RecordBatchReader`, путь нового файла и `OrcWriteOptions`. [Пример](crates/transcolumn/examples/write_orc.rs) открывает Parquet или файл Arrow IPC и задаёт число строк в полосе ORC.
+
+```sh
+cargo build --locked -p transcolumn --features orc --example write_orc
+target/debug/examples/write_orc parquet input.parquet from-parquet.orc 65536
+target/debug/examples/write_orc ipc input.arrow from-ipc.orc 65536
+python scripts/orc-write-check.py target/debug/examples/write_orc
+```
+
+Писатель проверяет параметры и плоскую схему до чтения пакетов. Поддерживается только `Compression::Uncompressed`. Параметр `stripe_rows` задаёт от 1 до 67 108 864 строк, по умолчанию 65 536. Полоса может пересекать границу пакета. Последняя полоса может быть короче. Пустая таблица сохраняет схему без полос. Писатель хранит потоки текущей полосы и описания полос для футера. Предел для каждого потока составляет 512 МиБ, для каждого футера — 64 МиБ. При ошибке путь результата остаётся свободным. Существующий файл не заменяется.
+
+| Arrow | ORC |
+|---|---|
+| Boolean, Int8, Int16, Int32, Int64 | BOOLEAN, BYTE, SHORT, INT, LONG |
+| Float32, Float64 | FLOAT, DOUBLE |
+| Utf8, Binary, Date32 | STRING, BINARY, DATE |
+| Decimal128(p, s) | DECIMAL(p, s) при `1 ≤ p ≤ 38` и `0 ≤ s ≤ p` |
+| Timestamp без часового пояса | TIMESTAMP, часовой пояс писателя UTC |
+| Timestamp с поясом UTC | TIMESTAMP_INSTANT |
+
+Значения времени должны помещаться в целое знаковое число наносекунд разрядности 64. Для отрицательных долей секунды писатель следует представлению PyArrow. Другие часовые пояса, расширения, вложенные типы, пустая схема и повторяющиеся имена полей отклоняются. В ORC поля допускают NULL, метаданные Arrow не переносятся. [Проверка совместимости](scripts/orc-write-check.py) требует Python с PyArrow и сверяет данные и схему для обоих источников.
+
 ### ORC → Parquet
 
 ```sh
