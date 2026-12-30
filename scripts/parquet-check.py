@@ -818,8 +818,49 @@ def check_groups(path, group_rows, expected):
             raise ValueError(f"unexpected group boundaries: {path}")
         if any(group.column(j).compression != "SNAPPY" for j in range(group.num_columns)):
             raise ValueError(f"unexpected codec: {path}")
-    if not pq.read_table(path).equals(expected):
-        raise ValueError(f"unexpected schema, values or row order: {path}")
+    check(path, expected)
+    return meta
+
+
+def column_stats(metadata):
+    columns = {}
+    for meta in metadata:
+        for i in range(meta.num_row_groups):
+            group = meta.row_group(i)
+            for j in range(group.num_columns):
+                chunk = group.column(j)
+                stats = columns.setdefault(chunk.path_in_schema, dict(bytes=0, encodings=set()))
+                stats["bytes"] += chunk.total_compressed_size
+                stats["encodings"].update(chunk.encodings)
+    for stats in columns.values():
+        stats["encodings"] = sorted(stats["encodings"])
+    return columns
+
+
+def chunk_bytes(stream, chunk):
+    # total_compressed_size includes the dictionary and all page headers.
+    offset = chunk.dictionary_page_offset if chunk.has_dictionary_page else chunk.data_page_offset
+    stream.seek(offset)
+    data = stream.read(chunk.total_compressed_size)
+    if len(data) != chunk.total_compressed_size:
+        raise ValueError(f"truncated {chunk.path_in_schema} chunk in {stream.name}")
+    return data
+
+
+def check_copied(inputs, output, meta, columns):
+    index = 0
+    with output.open("rb") as dest:
+        for path, source in inputs.items():
+            with path.open("rb") as src:
+                for i in range(source.num_row_groups):
+                    for j in columns:
+                        before = source.row_group(i).column(j)
+                        after = meta.row_group(index).column(j)
+                        if chunk_bytes(src, before) != chunk_bytes(dest, after):
+                            raise ValueError(f"changed bytes in group {index}, {before.path_in_schema}")
+                    index += 1
+    if index != meta.num_row_groups:
+        raise ValueError(f"changed group count in {output}")
 
 
 def check_rewrite_failure(root):
@@ -843,6 +884,41 @@ def check_rewrite_failure(root):
     print("parquet-rs damaged second input, retry and no overwrite OK", flush=True)
 
 
+# Linux wait4 can include the parent's resident set at fork, even after exec.
+# Fork from a fresh, single-threaded interpreter without the Arrow data or imports.
+GROUP_TIMER = """
+import os, sys, time
+start = time.perf_counter()
+pid = os.fork()
+if not pid:
+    os.execv(sys.argv[1], sys.argv[1:])
+_, status, usage = os.wait4(pid, 0)
+elapsed = time.perf_counter() - start
+if status:
+    sys.exit(1)
+print(elapsed, usage.ru_utime + usage.ru_stime, usage.ru_maxrss)
+"""
+
+
+def measure_group(command, output):
+    raw = subprocess.check_output([sys.executable, "-S", "-c", GROUP_TIMER, *command], text=True)
+    elapsed, cpu, rss = raw.split()
+    return dict(seconds=float(elapsed), cpu_seconds=float(cpu),
+                peak_rss_bytes=int(rss) * (1 if sys.platform == "darwin" else 1024),
+                output_bytes=output.stat().st_size)
+
+
+DUCKDB_GROUPS = """
+import sys
+import duckdb
+_, dest, rows, options, *paths = sys.argv
+with duckdb.connect(config={"threads": 1}) as db:
+    db.execute(f'''COPY (SELECT * FROM read_parquet(?)) TO ?
+                   (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE {int(rows)}{options})''',
+               [paths, dest])
+"""
+
+
 def benchmark_groups(root, runs, group_rows):
     directory = root / str(group_rows)
     directory.mkdir()
@@ -853,40 +929,78 @@ def benchmark_groups(root, runs, group_rows):
             select i, if(i%7=0,null,i%1000) as category, (hash(i) >> 1)::BIGINT as payload
             from range({rows_per_file * len(sources)}) t(i)
         """).to_arrow_table()
+    inputs = {}
     for i, source in enumerate(sources):
         table = data.slice(i * rows_per_file, rows_per_file)
         pq.write_table(table, source, compression="snappy", row_group_size=group_rows)
-        check_groups(source, group_rows, table)
+        inputs[source] = check_groups(source, group_rows, table)
 
     output = root / "merged.parquet"
     parts = root / "parts"
+    control = CLI.parent / "examples/parquet_encoding"
+    duckdb_options = {
+        "duckdb": "",
+        "duckdb-v2": "PARQUET_VERSION 'v2'",
+        "duckdb-v2-no-dict": "PARQUET_VERSION 'v2', DICTIONARY_SIZE_LIMIT 0",
+    }
+    control_settings = dict(data_page_version="1.0", page_row_limit=131072, statistics="chunk",
+                            page_index=False, use_dictionary=False)
+    delta_id = dict(encoding="DELTA_BINARY_PACKED", block_size=1024, mini_blocks=4)
+    delta_category = dict(encoding="DELTA_BINARY_PACKED", block_size=128, mini_blocks=1)
+    settings = {
+        "merge": dict(copy=data.column_names),
+        "compact": dict(copy=data.column_names, target_file_size="512MB"),
+        "parquet-rs": dict(writer="default"),
+        "rust-id": dict(**control_settings, i=delta_id, copy=["category", "payload"]),
+        "rust-all": dict(**control_settings, i=delta_id, category=delta_category,
+                         payload=dict(encoding="PLAIN")),
+    }
     commands = {
         "merge": [CLI, "merge", *sources, "-o", output],
         "compact": [CLI, "compact", directory, "-o", parts, "--target-file-size", "512MB"],
-        "duckdb": [sys.executable, "-c", """
-import sys
-import duckdb
-with duckdb.connect(config={"threads": 1}) as db:
-    db.read_parquet(sys.argv[3:]).write_parquet(
-        sys.argv[1], compression="snappy", row_group_size=int(sys.argv[2]))
-""", output, str(group_rows), *sources],
         "parquet-rs": [CLI.parent / "examples/parquet_rewrite", output, *sources],
+        "rust-id": [control, "id", output, *sources],
+        "rust-all": [control, "all", output, *sources],
     }
+    for key, options in duckdb_options.items():
+        settings[key] = dict(threads=1, copy_options=options or "default")
+        commands[key] = [sys.executable, "-c", DUCKDB_GROUPS, output, str(group_rows),
+                         ", " + options if options else "", *sources]
+    versions = dict(python=platform.python_version(), duckdb=duckdb.__version__, pyarrow=pa.__version__,
+                    rustc=subprocess.check_output(["rustc", "--version"], text=True).strip(),
+                    transcolumn=subprocess.check_output([CLI, "--version"], text=True).strip())
     results = {key: [] for key in commands}
+    layouts = {}
     order = list(commands)
     for i in range(runs + 1):
         for key in order:
             path = parts / "part-00000.parquet" if key == "compact" else output
-            sample = measure(commands[key], path)
-            check_groups(path, group_rows, data)
+            sample = measure_group(commands[key], path)
+            meta = check_groups(path, group_rows, data)
+            columns = column_stats([meta])
+            if columns != layouts.setdefault(key, columns):
+                raise ValueError(f"column sizes or encodings changed between runs for {key}")
+            if key == "parquet-rs":
+                versions["parquet_rs"] = meta.created_by
+            if key in ("rust-id", "rust-all"):
+                subprocess.run([control, "--check", commands[key][1], path], check=True)
+            if "copy" in settings[key]:
+                indexes = [data.column_names.index(name) for name in settings[key]["copy"]]
+                check_copied(inputs, path, meta, indexes)
             path.unlink()
             if key == "compact":
                 parts.rmdir()
             if i:
                 results[key].append(sample)
         order = order[1:] + order[:1]
-    report(results, rows=len(data), files=len(sources), group_rows=group_rows,
-           codec="snappy", input_bytes=sum(p.stat().st_size for p in sources))
+    sizes = [p.stat().st_size for p in sources]
+    source_columns = column_stats(inputs.values())
+    for key, samples in results.items():
+        report({key: samples}, rows=len(data), files=len(sources), rows_per_file=rows_per_file,
+               group_rows=group_rows, warmup_runs=1,
+               codec="snappy", input_bytes=sum(sizes), input_file_bytes=sizes,
+               input_columns=source_columns, columns=layouts[key], parameters=settings[key],
+               versions=versions, platform=platform.platform())
 
 
 if __name__ == "__main__":
@@ -894,7 +1008,8 @@ if __name__ == "__main__":
     parser.add_argument("--vortex", action="store_true", help="also check the run_end Vortex files")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--runs", type=int, default=0)
-    mode.add_argument("--group-runs", type=int, default=0, help="benchmark whole row groups")
+    mode.add_argument("--group-runs", type=int, default=0,
+                      help="benchmark whole row groups and per-column encodings")
     mode.add_argument("--orc-runs", type=int, default=0, help="compare ORC Direct with Arrow rewrite")
     parser.add_argument("--rows", type=int, help="convert or ORC benchmark rows (default 1000000)")
     args = parser.parse_args()
