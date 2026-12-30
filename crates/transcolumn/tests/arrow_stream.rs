@@ -255,3 +255,39 @@ mod routing;
 
 #[path = "arrow_stream/json_lines.rs"]
 mod json_lines;
+
+#[path = "arrow_stream/delimited.rs"]
+mod delimited;
+
+fn write_text_import(
+    reader: impl arrow_array::RecordBatchReader,
+    path: &Path,
+    format: transcolumn::routing::Format,
+) -> Result<()> {
+    use parquet::arrow::ArrowWriter;
+    use transcolumn::{arrow_stream::Target, routing::Format};
+    match format {
+        Format::Parquet => Target::Parquet.write_file(reader, path, |file, schema| {
+            Ok(ArrowWriter::try_new(file, schema, None)?)
+        }),
+        Format::IpcFile => Target::IpcFile.write_file(reader, path, |file, schema| {
+            Ok(FileWriter::try_new(file, &schema)?)
+        }),
+        _ => unreachable!(),
+    }
+}
+
+fn invalid_text_schemas() -> impl Iterator<Item = Arc<Schema>> {
+    let x = Field::new("x", DataType::Int64, true);
+    [
+        vec![x.clone(), x.clone()],
+        vec![Field::new("x", DataType::Float64, true)],
+        vec![Field::new("x", DataType::Binary, true)],
+        vec![Field::new("x", DataType::List(Arc::new(x.clone())), true)],
+        vec![Field::new("x", DataType::Decimal128(3, 4), true)],
+        vec![Field::new("x", DataType::Decimal128(3, -1), true)],
+        vec![x.with_metadata([("ARROW:extension:name", "opaque")])],
+    ]
+    .into_iter()
+    .map(|fields| Arc::new(Schema::new(fields)))
+}

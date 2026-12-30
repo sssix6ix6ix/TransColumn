@@ -10,9 +10,12 @@
 |---|---|---|---|
 | **Parquet** | `convert`, `merge`, `compact` | `parquet-to-ipc` | [Эксперимент `run_end` в PR #2](https://github.com/sssix6ix6ix/TransColumn/pull/2) |
 | **Arrow IPC** | `ipc-to-parquet` | — | [`ipc-to-vortex`](#arrow-ipc--vortex) |
+| **CSV и TSV** | [Библиотека Rust, нужна внешняя схема](#csv-и-tsv--parquet-и-arrow-ipc) | [Библиотека Rust, нужна внешняя схема](#csv-и-tsv--parquet-и-arrow-ipc) | — |
 | **PostgreSQL Binary COPY** | [`pg-copy-to-parquet`](#postgresql-binary-copy--parquet) | [Библиотека Rust](#binary-copy-в-ipc-и-vortex) | [Библиотека Rust, плоские типы](#binary-copy-в-ipc-и-vortex) |
 | **ORC Direct и Dictionary** | `orc-to-parquet` | — | — |
 | **Vortex** | `convert` через Arrow в v0.2 | [`vortex-to-ipc`](#arrow-ipc--vortex) | — |
+
+[Обратное преобразование в CSV и TSV](#csv-и-tsv--parquet-и-arrow-ipc) доступно в библиотеке для Parquet и Arrow IPC. Для повторного чтения текста сохраните схему Arrow и параметры диалекта.
 
 Пример `run_end` не входит в v0.1. Для преобразования Parquet → Vortex ему нужны плоская схема и непустые группы строк. Файлы Arrow IPC служат эталоном в тестах примера.
 
@@ -178,6 +181,53 @@ plan.execute("output.parquet")?;
 | `Target::Vortex` с возможностью `vortex` | Целые и вещественные числа, Boolean, строки и байты с обычными и большими смещениями или View, их неупорядоченные Dictionary и RunEndEncoded | Нужна хотя бы одна колонка. Адаптер сохраняет схему в сегменте `transcolumn.arrow.schema`. Вложенные контейнеры и расширения отклоняются. |
 
 Если поле несовместимо, ошибка содержит его имя, исходный тип, формат и причину отказа. До записи пакета проверяются также фактическая точность коэффициентов Decimal, обязательные поля и неизменность схемы. [Тесты](crates/transcolumn/tests/arrow_stream/schema.rs) проверяют границы чисел и отказ без публикации при ошибке в позднем пакете.
+
+#### CSV и TSV ↔ Parquet и Arrow IPC
+
+С возможностью `ipc` модуль [`transcolumn::delimited`](crates/transcolumn/src/delimited.rs) читает и пишет UTF-8 пакетами Arrow. Передайте читателю внешнюю схему даже при наличии заголовка. В текстовом файле нет сведений о типах, допустимости NULL, часовых поясах и метаданных. Например, тип `Utf8` сохраняет у идентификатора `0001` все четыре символа.
+
+```rust
+use std::{fs::File, io::BufReader, path::Path, sync::Arc};
+use arrow_schema::{DataType, Field, Schema};
+use transcolumn::{
+    arrow_stream::{Target, write_file},
+    delimited::{CSV, Reader, Writer},
+    routing::Format,
+};
+
+let schema = Arc::new(Schema::new(vec![
+    Field::new("id", DataType::Utf8, false),
+    Field::new("text", DataType::Utf8, true),
+]));
+let rows = Reader::try_new(BufReader::new(File::open("rows.csv")?), schema, CSV, 8192)?;
+Target::IpcFile.write_file(rows, "rows.arrow", |file, schema| {
+    Ok(arrow_ipc::writer::FileWriter::try_new(file, &schema)?)
+})?;
+let source = Format::IpcFile.reader().unwrap()(Path::new("rows.arrow"))?;
+write_file(source, "copy.csv", |file, schema| Writer::try_new(file, schema, CSV))?;
+```
+
+[Пример для TSV и Parquet](crates/transcolumn/src/delimited.rs) использует тот же адаптер. Параметры `Dialect` можно переопределить, например `Dialect { header: false, null: "NULL", ..TSV }`.
+
+| Параметр | По умолчанию | Правило |
+|---|---|---|
+| `delimiter` | Запятая для `CSV`, табуляция для `TSV` | Один печатный символ ASCII или табуляция. Должен отличаться от кавычки. |
+| `quote` | `"` | Один печатный символ ASCII. Внутри поля в кавычках эта кавычка удваивается. |
+| `header` | `true` | Первая запись содержит имена колонок в порядке схемы. Имена должны быть уникальны и совпадать со схемой. |
+| `null` | `\N` | Непустой маркер без разделителя, кавычек, CR и LF. Только точное совпадение без кавычек даёт NULL. |
+
+Пустое поле и `""` задают пустую строку, `"\N"` задаёт буквальную строку `\N`. Пробелы сохраняются. Писатель заключает в кавычки пустую строку, буквальный маркер и поля с разделителем, кавычкой, CR или LF. Записи завершаются LF. Читатель принимает также CRLF и последнюю запись без перевода строки. Переносы внутри кавычек сохраняются. Пустой файл и файл с одним заголовком дают ноль строк. Пустая запись задаёт одно пустое поле.
+
+Поддерживаются `Utf8`, `LargeUtf8`, `Boolean` (`true`, `false`), знаковые и беззнаковые целые всех разрядностей, `Date32` и `Timestamp` (целые дни и единицы времени схемы от 1970-01-01). Для Parquet доступны миллисекунды, микросекунды и наносекунды. Целые читаются сразу в заданном диапазоне и выводятся десятичными цифрами без ведущих нулей. Для `Decimal128(p, s)` требуется ровно `s` цифр после точки, при `s = 0` точка отсутствует. Знак плюс, лишние нули слева, отрицательный ноль и экспонента запрещены. Масштаб от 0 до `p`, точность от 1 до 38. Округления нет. Схемы без колонок, расширения Arrow и остальные типы отклоняются до чтения.
+
+Читатель собирает по одному пакету до заданного числа строк и использует повторно буфер отдельного поля. Номера записей и колонок в ошибках начинаются с единицы. Заголовок считается записью, перенос внутри поля не увеличивает номер. При ошибке `write_file` не публикует результат.
+
+[Тесты адаптера](crates/transcolumn/tests/arrow_stream/delimited.rs) входят в `arrow_stream`. Для [независимой проверки](crates/transcolumn/tests/arrow_stream/delimited.py) обеих сторон через Python `csv` и PyArrow выполните команду в окружении с `python3` и `pyarrow`.
+
+```sh
+cargo test --locked -p transcolumn --no-default-features --features ipc --test arrow_stream \
+  -- --ignored --exact delimited::independent_python_readers
+```
 
 #### JSON Lines ↔ Parquet и Arrow IPC
 
