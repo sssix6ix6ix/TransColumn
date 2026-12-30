@@ -17,6 +17,11 @@ arrow-schema = { version = "60.3", features = ["canonical_extension_types"] }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
+# Compare IPC and Parquet batches, including sliced nullable columns, independently of routing.
+arrow-array = "60.3"
+arrow-ipc = "60.3"
+# Check the external JSON headers in SafeTensors and Zarr output.
+serde_json = "1"
 # Isolate CLI outputs and verify them with an independent Parquet reader.
 tempfile = "3"
-parquet = { version = "60.3", default-features = false, features = ["snap"] }
+parquet = { version = "60.3", default-features = false, features = ["snap", "arrow"] }
