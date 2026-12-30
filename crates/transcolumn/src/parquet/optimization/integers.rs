@@ -57,6 +57,8 @@ pub struct IntegerTrial {
 /// when the file is finalized. These are local costs, not whole-file sizes.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IntegerChoice {
+    /// Whether the target codec differs from the source codec.
+    pub recompressed: bool,
     pub encoding: Option<Encoding>,
     pub block_size: Option<usize>,
     /// Number of mini-blocks per block.
@@ -117,7 +119,7 @@ pub fn optimize_integers_with_budget(
 ) -> Result<BTreeMap<Chunk, IntegerChoice>> {
     Ok(super::operation::run(
         inputs,
-        output.as_ref(),
+        Some(output.as_ref()),
         None,
         options,
         selected,
@@ -134,6 +136,7 @@ pub(in crate::parquet) struct TrialSelection {
     pending: Option<BTreeSet<Chunk>>,
     recorded: usize,
     all_types: bool,
+    pub(super) sources: Option<BTreeMap<Chunk, super::Source>>,
     pub(super) report: BTreeMap<Chunk, IntegerChoice>,
 }
 
@@ -172,6 +175,7 @@ impl TrialSelection {
             pending,
             recorded: 0,
             all_types,
+            sources: None,
             report: BTreeMap::new(),
         })
     }
@@ -202,17 +206,30 @@ impl TrialSelection {
                 Mode::Fast => target.map_or(Change::Copy, Change::Recompress),
                 _ => Change::Verify(target),
             };
+            let decision = selected.then(|| {
+                match super::decide(meta, field, self.limits, self.all_types.then_some(&writer)) {
+                    Decision::Compare(_) if self.budget.max_trial_bytes == Some(0) => {
+                        Decision::BaselineOnly(SkipReason::TrialByteLimit)
+                    }
+                    decision => decision,
+                }
+            });
+            if let (Some(sources), Some(decision)) = (&mut self.sources, decision) {
+                sources.insert(
+                    key,
+                    super::Source {
+                        path: meta.path_in_schema.clone(),
+                        encodings: meta.encodings.clone(),
+                        codec: meta.codec,
+                        target_codec: target.map_or(meta.codec, super::Compression::id),
+                        decision,
+                        allow_dictionary,
+                    },
+                );
+            }
             requests.push(Request {
                 key,
-                decision: selected.then(|| {
-                    match super::decide(meta, field, self.limits, self.all_types.then_some(&writer))
-                    {
-                        Decision::Compare(_) if self.budget.max_trial_bytes == Some(0) => {
-                            Decision::BaselineOnly(SkipReason::TrialByteLimit)
-                        }
-                        decision => decision,
-                    }
-                }),
+                decision,
                 change,
                 optional: field.repetition_type == Some(FieldRepetitionType::OPTIONAL),
                 smallest: self.options.mode == Mode::Smallest,

@@ -77,11 +77,13 @@ pub(in crate::parquet) fn choose(
     column: &mut ColumnChunk,
     index: &mut Option<OffsetIndex>,
     decision: Decision,
+    recompressed: bool,
     pages: Option<TrialPages>,
 ) -> Result<IntegerChoice> {
     let baseline_bytes = cost(column, index.as_ref())?;
     let meta = column.meta_data.as_ref().unwrap();
     let mut choice = IntegerChoice {
+        recompressed,
         encoding: None,
         block_size: None,
         mini_blocks: None,

@@ -64,7 +64,8 @@ pub(super) fn write_group(
             if meta.bloom_filter_offset.is_some() && meta.bloom_filter_length.is_none() {
                 bloom_filter::process(input, None, meta)?;
             }
-            let choice = pages::choose(out, column, &mut index, decision, pages)
+            let recompressed = matches!(change, Change::Recompress(_) | Change::Verify(Some(_)));
+            let choice = pages::choose(out, column, &mut index, decision, recompressed, pages)
                 .with_context(|| format!("column {i}"))?;
             report.insert(requests[i].key, choice);
         }

@@ -26,7 +26,7 @@
 
 mod integers;
 mod operation;
-pub use operation::{Operation, Outcome, Report, optimize};
+pub use operation::{Operation, Outcome, Report, Source, explain, optimize};
 mod rewrite;
 pub use integers::{
     IntegerBudget, IntegerChoice, IntegerEstimate, IntegerTrial, optimize_integers,

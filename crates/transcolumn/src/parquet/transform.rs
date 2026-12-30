@@ -38,7 +38,7 @@ pub(super) fn transform(
     output: &Path,
     operation: Operation<'_>,
 ) -> Result<()> {
-    let (files, _) = stage(paths, output, operation, None, None)?;
+    let (files, _) = stage(paths, Some(output), operation, None, None)?;
     files.publish(output, false)
 }
 
@@ -163,13 +163,20 @@ impl<'a> Output<'a> {
 // boundaries and index spools are independent. Neither publishes while reading.
 pub(super) fn stage(
     paths: &[impl AsRef<Path>],
-    output: &Path,
+    output: Option<&Path>,
     operation: Operation<'_>,
     target: Option<u64>,
     candidate: Option<&mut TrialSelection>,
 ) -> Result<(Staged, Option<Staged>)> {
     ensure!(!paths.is_empty(), "no Parquet inputs");
-    let parent = output.parent().context("missing output name")?;
+    let temp;
+    let parent = match output {
+        Some(path) => path.parent().context("missing output name")?,
+        None => {
+            temp = std::env::temp_dir();
+            temp.as_path()
+        }
+    };
     let mut baseline = Output::new(operation);
     let mut candidate = candidate.map(|selection| Output::new(Operation::Optimize(selection)));
     let mut row_group = 0usize;

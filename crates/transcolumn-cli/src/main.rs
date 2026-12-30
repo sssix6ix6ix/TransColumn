@@ -1,9 +1,13 @@
+mod optimization;
+
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit, extension::Uuid};
 use clap::{
     CommandFactory, Parser, Subcommand, ValueEnum,
     builder::{PossibleValue, PossibleValuesParser, TypedValueParser},
 };
+use optimization::{Explain, Level};
 use std::{fs::File, io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
+use transcolumn::parquet_optimization::{Operation, optimize};
 use transcolumn::{
     Compression,
     routing::{
@@ -57,6 +61,9 @@ enum Command {
         inputs: Vec<PathBuf>,
         #[arg(short, long)]
         output: PathBuf,
+        /// Compare Parquet encodings and report final sizes on stderr.
+        #[arg(long, value_enum)]
+        optimize: Option<Level>,
     },
     /// Pack .parquet files in filename order into a new directory.
     Compact {
@@ -67,7 +74,12 @@ enum Command {
         /// Approximate compressed chunk bytes per file, e.g. 512MB.
         #[arg(long,default_value="512MB",value_parser=parse_size)]
         target_file_size: u64,
+        /// Compare Parquet encodings and report totals for all parts on stderr.
+        #[arg(long, value_enum)]
+        optimize: Option<Level>,
     },
+    /// Measure Parquet trials or preview Parquet to Vortex without publishing files.
+    Explain(Explain),
 }
 
 #[derive(clap::Args)]
@@ -82,6 +94,9 @@ struct Convert {
         conflicts_with = "native_revision"
     )]
     compression: Option<Codec>,
+    /// Parquet to Parquet only. Report savings against fast on stderr.
+    #[arg(long, value_enum)]
+    optimize: Option<Level>,
     /// Input format (default: file signature, then extension).
     #[arg(long, value_parser = formats(), value_name = "FORMAT")]
     from: Option<FileFormat>,
@@ -280,6 +295,11 @@ impl Convert {
             Err(error) if error.is::<io::Error>() => return Err(error),
             Err(error) => invalid_conversion(&format!("{error:#}, check --from")),
         };
+        if self.optimize.is_some()
+            && (source != FileFormat::Parquet || target != FileFormat::Parquet)
+        {
+            invalid_conversion("--optimize requires Parquet input and Parquet output");
+        }
         if self.compression.is_some() && !source.accepts_compression(target) {
             invalid_conversion(&format!(
                 "--compression is not supported for {source:?} to {target:?}"
@@ -296,10 +316,20 @@ impl Convert {
             column: self.column,
             chunks: self.chunks,
         };
-        options
-            .plan(&self.input, source, target)?
-            .execute(self.output)
-            .map(|_| ())
+        let compression = options.table.compression;
+        let plan = options.plan(&self.input, source, target)?;
+        if let Some(level) = self.optimize {
+            return optimize(
+                &[self.input],
+                self.output,
+                optimization::file_operation(compression),
+                level.options(compression),
+                None,
+                Default::default(),
+            )
+            .map(optimization::report);
+        }
+        plan.execute(self.output).map(|_| ())
     }
 }
 
@@ -344,15 +374,45 @@ fn execute(command: Command, timing: bool) -> Result<(), String> {
             })
         }
         Command::ParquetToIpc { input, output } => transcolumn::parquet_to_ipc(input, output),
-        Command::Merge { inputs, output } => transcolumn::merge(&inputs, output),
+        Command::Merge {
+            inputs,
+            output,
+            optimize: level,
+        } => match level {
+            None => transcolumn::merge(&inputs, output),
+            Some(level) => optimize(
+                &inputs,
+                output,
+                Operation::Merge,
+                level.options(None),
+                None,
+                Default::default(),
+            )
+            .map(optimization::report),
+        },
         Command::Compact {
             input,
             output,
             target_file_size,
+            optimize: level,
         } => {
             let destination = output.unwrap_or_else(|| input.join("compacted"));
-            transcolumn::compact(input, destination, target_file_size)
+            match level {
+                None => transcolumn::compact(input, destination, target_file_size),
+                Some(level) => optimize(
+                    &[input],
+                    destination,
+                    Operation::Compact {
+                        target_bytes: target_file_size,
+                    },
+                    level.options(None),
+                    None,
+                    Default::default(),
+                )
+                .map(optimization::report),
+            }
         }
+        Command::Explain(args) => return args.run(timing),
     }
     .map_err(|error| format!("{error:#}"))
 }

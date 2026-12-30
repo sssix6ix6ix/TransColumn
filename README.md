@@ -173,6 +173,29 @@ python3 scripts/safetensors-check.py --binary target/debug/transcolumn --memory
 
 `merge` и `compact` переносят группы строк целиком и сохраняют исходные кодеки колонок.
 
+#### Предварительное сравнение и отчёт CLI
+
+`--optimize` доступен в `convert` из Parquet в Parquet, `merge` и `compact`. Без него команды работают как раньше и не выводят отчёт. Режим `fast` сохраняет кодировки, `balanced` отбирает варианты по выборке, `smallest` проверяет все допустимые варианты в пределах бюджета. Если `--compression` не задан, сохраняется кодек каждого фрагмента, даже когда они различаются между группами.
+
+Команда `explain` по умолчанию использует `balanced`. Она измеряет полные временные записи в системном каталоге временных файлов и удаляет их без публикации. Затраты CPU и дискового пространства сопоставимы с выполнением самой операции. Для одного файла можно задать новый кодек. Несколько файлов обрабатываются в порядке аргументов, каталог — по правилам `compact`.
+
+```sh
+transcolumn explain input.parquet --compression snappy --optimize balanced
+transcolumn convert input.parquet snappy.parquet --compression snappy --optimize balanced
+transcolumn explain input.parquet --compression zstd --optimize smallest
+transcolumn convert input.parquet zstd.parquet --compression zstd --optimize smallest
+transcolumn explain a.parquet b.parquet --optimize fast
+transcolumn merge a.parquet b.parquet -o merged.parquet --optimize fast
+transcolumn explain parts --target-file-size 64MiB
+transcolumn compact parts -o smaller --target-file-size 64MiB --optimize balanced
+```
+
+В первой строке отчёта `fast_bytes` и `measured_bytes` учитывают полные файлы со всеми индексами и футерами. Для `compact` это суммы по всем частям. `saved_bytes` показывает разницу в байтах, `fallback=true` — возврат к базовой записи. `copied` считает сохранённые фрагменты, `changed` — перекодированные (`recoded`) и только пересжатые (`recompressed`). При смене и кодировки, и кодека фрагмент учитывается один раз в `recoded`. Команды записи отправляют итог в stderr после успешной публикации.
+
+В `explain` после итога идут группы и колонки с нуля. `source` содержит исходный список кодировок из футера. `selected` показывает выбранную кодировку данных или исходный список, когда сохранена базовая запись. `estimated_payload_bytes` — прогноз для сжатых значений по выборке. `measured_local_bytes` и `baseline_bytes` — локальные замеры с предварительными смещениями, `measured_bytes` у колонки — размер после размещения индексов. Рядом указаны причины отказа от альтернатив. Значения строк и статистика границ в отчёт не попадают. Обычно `explain` выводит отчёт в stdout. С флагом `--timing` в stdout остаётся только число секунд, отчёт уходит в stderr.
+
+Для отдельного сценария `transcolumn explain input.parquet --to vortex` выполняется автоматический выбор пути для каждой колонки, запись и контрольное чтение временного файла Vortex. Здесь не применяются `--optimize`, `--compression` и параметры разбиения Parquet.
+
 В Rust [`transcolumn::parquet_optimization::plan`](crates/transcolumn/src/parquet/optimization.rs) строит план для одного файла без записи результата. Для каждого фрагмента он показывает исходные кодировки, целевой кодек, базовое действие и допустимые пробы либо причину отказа от них. В `Fast` по умолчанию остаётся только базовое действие. По умолчанию `Balanced` допускает две кодировки, а `Smallest` — две для FLOAT и DOUBLE, три для целых чисел и времени и четыре для строк и двоичных данных. Оба режима проверяют сжатые страницы и имеющиеся CRC даже при отказе от проб. Сам вызов `plan` не кодирует данные и не оценивает выигрыш.
 
 Для явного выбора фрагментов доступна [`parquet_optimization::rewrite_byte_stream_split`](crates/transcolumn/src/parquet/optimization/rewrite.rs). Функция объединяет файлы в порядке аргументов. В `Chunk { row_group, column }` группы нумеруются с нуля сквозным счётом по всем файлам, включая пустые группы. Колонки нумеруются с нуля в порядке листьев схемы. У выбранных плоских `INT64` без словаря функция меняет `PLAIN` на `BYTE_STREAM_SPLIT` по одной странице, сохраняя кодек, уровни NULL и границы страниц. Размеры вариантов не сравниваются. Соседние фрагменты переносятся побайтово. Для неподдерживаемого случая отчёт возвращает `Rewrite::Copied` с причиной. Ошибки чтения, записи, проверки CRC и неверные координаты прерывают публикацию.

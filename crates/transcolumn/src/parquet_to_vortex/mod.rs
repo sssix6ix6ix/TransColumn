@@ -337,7 +337,20 @@ pub fn convert(
     output: impl AsRef<std::path::Path>,
     mode: Mode,
 ) -> Result<Report> {
-    let output = output.as_ref();
+    Ok(run(input.as_ref(), Some(output.as_ref()), mode)?.0)
+}
+
+/// Measure automatic conversion and readback without publishing a Vortex file.
+/// The second return value is the staged file length in bytes.
+pub fn explain(input: impl AsRef<std::path::Path>) -> Result<(Report, u64)> {
+    run(input.as_ref(), None, Mode::Auto)
+}
+
+fn run(
+    input: &std::path::Path,
+    output: Option<&std::path::Path>,
+    mode: Mode,
+) -> Result<(Report, u64)> {
     let runtime = SingleThreadRuntime::default();
     let session = VortexSession::default().with_handle(runtime.handle());
     let start = Instant::now();
@@ -371,7 +384,11 @@ pub fn convert(
         writer = writer.with_strategy(column_layout());
     }
     runtime.block_on(writer.write(&mut bytes, array.to_array_stream()))?;
-    let mut staged = tempfile::NamedTempFile::new_in(output.parent().context("output path")?)?;
+    let mut staged = match output {
+        Some(path) => tempfile::NamedTempFile::new_in(path.parent().context("output path")?)?,
+        None => tempfile::NamedTempFile::new()?,
+    };
+    let size = u64::try_from(bytes.len())?;
     staged
         .write_all(&bytes)
         .context("writing staged Vortex file")?;
@@ -390,7 +407,9 @@ pub fn convert(
         "Vortex row count mismatch"
     );
     verify(restored, &plans, &session)?;
-    staged.persist_noclobber(output)?;
+    if let Some(output) = output {
+        staged.persist_noclobber(output)?;
+    }
     let mut decisions = Vec::new();
     for (g, group) in plans.iter().enumerate() {
         for (i, p) in group.iter().enumerate() {
@@ -398,13 +417,27 @@ pub fn convert(
                 OutputColumn::Direct(dict) => dict.description(),
                 OutputColumn::Arrow(reason) => format!("Arrow {reason}"),
             };
-            decisions.push(format!("{g} {} {reason}", schema.field(i).name()));
+            let name = schema.field(i).name();
+            if output.is_some() {
+                decisions.push(format!("{g} {name} {reason}"));
+            } else {
+                let source = metadata.metadata().row_group(g).column(i);
+                decisions.push(format!(
+                    "group={g} column={i} path={name:?} source_codec={:?} source={:?} source_bytes={} selected={reason}",
+                    source.compression(),
+                    source.encodings().collect::<Vec<_>>(),
+                    source.compressed_size(),
+                ));
+            }
         }
     }
-    Ok(Report {
-        decisions,
-        write_seconds: elapsed,
-    })
+    Ok((
+        Report {
+            decisions,
+            write_seconds: elapsed,
+        },
+        size,
+    ))
 }
 
 #[cfg(test)]
