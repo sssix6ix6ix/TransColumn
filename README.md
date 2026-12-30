@@ -35,25 +35,74 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 
 ## Матрица преобразований
 
-Строка задаёт исходный формат, столбец — целевой. Прочерк означает, что прямого преобразования нет.
+Команда `transcolumn formats` печатает маршруты текущей сборки без чтения файлов. Ниже показана стандартная сборка `transcolumn-cli`. Она включает возможности библиотеки `ipc`, `lance`, `orc`, `vortex`, `pg-copy-parquet`, `clickhouse-native` и `zarr`. Отдельные эксперименты с кодировками в матрицу не входят.
 
-| Вход ↓ / Выход → | Parquet | Arrow IPC | Vortex |
-|---|---|---|---|
-| **Parquet** | `convert`, `merge`, `compact` | `convert`, `parquet-to-ipc` | `convert --to vortex` |
-| **Arrow IPC** | `convert`, `ipc-to-parquet` | `convert --to ipc` | [`ipc-to-vortex`](#arrow-ipc--vortex) |
-| **CSV и TSV** | [Библиотека Rust, нужна внешняя схема](#csv-и-tsv--parquet-и-arrow-ipc) | [Библиотека Rust, нужна внешняя схема](#csv-и-tsv--parquet-и-arrow-ipc) | — |
-| **PostgreSQL Binary COPY** | [`pg-copy-to-parquet`](#postgresql-binary-copy--parquet) | [`convert --schema`](#binary-copy-в-ipc-и-vortex) | [`convert --schema`, плоские типы](#binary-copy-в-ipc-и-vortex) |
-| **ORC Direct и Dictionary** | `orc-to-parquet` | — | — |
-| **[Отдельный файл Lance 2.2](#отдельный-файл-lance-22)** | `convert --from lance --to parquet` | `convert --from lance --to ipc` | `convert --to vortex`, совместимые плоские поля |
-| **[Один тензор SafeTensors](#safetensors--arrow-ipc-и-parquet)** | `convert --from safetensors --to parquet --tensor NAME` | `convert --from safetensors --to ipc --tensor NAME` | — |
-| **[Массив Zarr v3](#локальный-массив-zarr-v3)** | `convert --from zarr --to parquet` | `convert --from zarr --to ipc` | — |
-| **Vortex** | `convert` через Arrow в v0.2 | [`vortex-to-ipc`](#arrow-ipc--vortex) | — |
+<!-- formats:start -->
+Для доступных пар запустите `transcolumn convert INPUT OUTPUT --from ВХОД --to ВЫХОД` с именами из строки и столбца. Для чтения `pg-copy` добавьте схему, например `--schema id:INTEGER`. Для `safetensors` укажите `--tensor NAME`, для записи `zarr` — размер чанка, например `--chunks 1024x32`.
 
-Чтобы записать [отдельный файл Lance 2.2](#отдельный-файл-lance-22) из Parquet или Arrow IPC, укажите в `convert` соответственно `--from parquet` или `--from ipc` вместе с `--to lance`. Наборы данных Lance и векторные поля `FixedSizeList` не поддерживаются.
+| Вход ↓ / Выход →  | parquet | ipc | orc | vortex | pg-copy | avro | clickhouse-native | lance | jsonl | safetensors | zarr |
+|-------------------|---------|-----|-----|--------|---------|------|-------------------|-------|-------|-------------|------|
+| parquet           |    П    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |      А      |  А   |
+| ipc               |    Ч    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |      А      |  А   |
+| orc               |    Ч    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |      —      |  —   |
+| vortex            |    А    |  Ч  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
+| pg-copy           |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
+| avro              |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
+| clickhouse-native |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
+| lance             |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |      —      |  —   |
+| jsonl             |    —    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |      —      |  —   |
+| safetensors       |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |      —      |  —   |
+| zarr              |    А    |  А  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |      —      |  —   |
 
-[Обратное преобразование в CSV и TSV](#csv-и-tsv--parquet-и-arrow-ipc) доступно в библиотеке для Parquet и Arrow IPC. Для повторного чтения текста сохраните схему Arrow и параметры диалекта.
+В Rust передайте пару в `routing::files::FileOptions::plan`, затем вызовите `Plan::execute`.
 
-Пример `run_end` не входит в v0.1. Для преобразования Parquet → Vortex ему нужны плоская схема и непустые группы строк. Файлы Arrow IPC служат эталоном в тестах примера.
+- **П** — прямой перенос закодированных страниц Parquet с возможностью сменить сжатие.
+- **Ч** — частичная оптимизация. По возможности используются буферы UTF-8, словари или серии. Решение зависит от конкретных колонок.
+- **А** — перекодирование через пакеты Arrow в памяти.
+- **—** — нет маршрута для этой пары в общем файловом API. Отдельные операции перечислены ниже.
+
+Схема должна подходить и читателю, и писателю.
+
+- `ipc` означает файл Arrow IPC. При записи словарь каждой колонки фиксирован. Обычный обмен IPC ↔ Parquet требует плоской схемы без расширений Arrow.
+- `avro` принимает плоскую запись OCF без сжатия с примитивами и полями, допускающими NULL, без логических типов.
+- В файловой матрице `jsonl` доступен только для записи. Поддержаны целые, строки, Boolean, Decimal128, Date32 и Timestamp.
+- `safetensors` переносит одну именованную двумерную числовую матрицу через колонку FixedSizeList без NULL.
+- `zarr` работает с одним локальным числовым массивом v3 в порядке C, без шардов. В таблице нужна одна колонка FixedSizeList без NULL.
+- `lance` поддерживает отдельный файл 2.2 с плоскими числами, Utf8 и Binary, без векторов и метаданных схемы.
+- `orc` читает плоские колонки STRING с кодировками Direct и Dictionary.
+- Vortex требует плоской схемы. При записи через Arrow допускаются числа, Boolean, строки, байты, их словари и серии. Для Parquet → Vortex нужны непустые группы строк. Пример `cargo run -p transcolumn --features vortex --example run_end -- INPUT OUTPUT` показывает решения по колонкам.
+- `pg-copy` требует внешней схемы PostgreSQL Binary COPY в порядке выгрузки. Для обмена с IPC доступны, например, INTEGER, TEXT, UUID и BYTEA.
+- `clickhouse-native` поддерживает ревизию 0 без сжатия, числа, String как Binary и Nullable.
+
+**Отдельные операции Rust**. Пакет Arrow (`RecordBatch`) находится в памяти. Промежуточный файл IPC не требуется.
+
+| Формат ↔ пакеты Arrow | Чтение | Запись |
+|---|---|---|
+| Файл IPC | `open_ipc` | `write_ipc` |
+| Parquet | `open_parquet` | `write_parquet` |
+| CSV и TSV, плоская схема без вещественных чисел | `delimited::Reader::try_new` со схемой и диалектом | `delimited::Writer::try_new` |
+| JSON Lines | `json_lines::Reader::try_new` со схемой | `json_lines::Writer::try_new` |
+| Avro OCF | `avro::Reader::try_new` | `avro::Writer::try_new` |
+| SafeTensors | `safetensors::open` | `safetensors::write` |
+| Vortex | `open_vortex` | `write_vortex` |
+| Lance | `lance::FILE.reader()` | `lance::FILE.writer()` |
+| Zarr v3 | `zarr::table::open` | `zarr::table::write` |
+| ORC, плоская схема | — | `write_orc` без сжатия |
+| ClickHouse Native, ревизия 0 | `clickhouse_native::read_block` | `clickhouse_native::write_block` |
+| Binary COPY | `pg_copy::binary_copy_reader` со схемой | `pg_copy::write_binary_copy` с типами полей |
+
+Для записи ORC из Parquet или IPC запустите `cargo run -p transcolumn --features orc --example write_orc -- parquet INPUT OUTPUT 65536`. Для IPC замените `parquet` на `ipc`.
+
+Пример `cargo run -p transcolumn --features ipc,pg-copy-arrow --example pg_copy_export -- ipc INPUT OUTPUT` принимает IPC или `parquet` с фиксированной схемой из шести полей.
+<!-- formats:end -->
+
+Чтобы обновить таблицы, замените блок между маркерами `formats:start` и `formats:end` выводом первой команды. Вторая команда показывает библиотеку только с `ipc`, третья проверяет минимальную сборку.
+
+```sh
+cargo run --locked -q -p transcolumn-cli -- formats
+cargo run --locked -q -p transcolumn --no-default-features --features ipc --example formats
+cargo test --locked -p transcolumn --no-default-features --test formats
+```
 
 ### Локальный массив Zarr v3
 

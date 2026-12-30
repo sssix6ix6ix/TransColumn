@@ -21,6 +21,9 @@ use anyhow::{Result, bail, ensure};
 
 use crate::Compression;
 
+mod capabilities;
+pub use capabilities::Capabilities;
+
 #[cfg(feature = "ipc")]
 mod batches;
 #[cfg(feature = "ipc")]

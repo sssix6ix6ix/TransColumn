@@ -124,10 +124,34 @@ impl FileFormat {
         })
     }
 
+    fn table_conversion(self, target: Self) -> Result<super::Conversion> {
+        self.table()?.to(target.table()?)
+    }
+
+    /// Best available file route before opening the input. Matrix containers
+    /// project one array to a FixedSizeList column, outside flat table routing.
+    pub fn preferred_route(self, target: Self) -> Option<Route> {
+        use FileFormat::*;
+        match (self, target) {
+            (SafeTensors, Ipc | Parquet) | (Ipc | Parquet, SafeTensors) => Some(Route::Arrow),
+            #[cfg(feature = "zarr")]
+            (Zarr, Ipc | Parquet) | (Ipc | Parquet, Zarr) => Some(Route::Arrow),
+            _ => {
+                // A generic writer can reuse encodings that a particular reader
+                // never emits. Native strings are Binary, not Utf8.
+                let route = self.table_conversion(target).ok()?.preferred_route();
+                Some(match (self, route) {
+                    (ClickHouseNative, Route::Utf8Buffers)
+                    | (ClickHouseNative | Avro | Lance, Route::VortexEncodings) => Route::Arrow,
+                    _ => route,
+                })
+            }
+        }
+    }
+
     /// Check codec applicability using the same routes as explicit table plans.
     pub fn accepts_compression(self, target: Self) -> bool {
-        self.table()
-            .and_then(|source| source.to(target.table()?))
+        self.table_conversion(target)
             .is_ok_and(super::Conversion::accepts_compression)
     }
 }
@@ -186,7 +210,7 @@ impl FileOptions {
             ensure!(self.tensor.is_none(), "tensor requires SafeTensors");
             ensure!(self.column.is_none(), "column requires Zarr or SafeTensors");
             ensure!(self.chunks.is_none(), "chunks require Zarr output");
-            return from.table()?.to(to.table()?)?.plan(input, self.table);
+            return from.table_conversion(to)?.plan(input, self.table);
         }
         ensure!(
             self.table.compression.is_none(),

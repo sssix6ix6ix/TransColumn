@@ -30,6 +30,8 @@ enum Command {
     IpcToParquet { input: PathBuf, output: PathBuf },
     /// Preserve dictionaries and run ends from an Arrow IPC file in Vortex.
     IpcToVortex { input: PathBuf, output: PathBuf },
+    /// Show input and output routes, API examples and type limits for this build.
+    Formats,
     /// Write flat Vortex columns to an Arrow IPC file.
     VortexToIpc { input: PathBuf, output: PathBuf },
     /// Convert flat ORC Direct and Dictionary string columns to Parquet.
@@ -105,6 +107,8 @@ struct Convert {
     #[arg(long, conflicts_with_all = ["native_revision", "tensor"], value_name="ROWSxCOLS", value_parser=parse_chunks)]
     chunks: Option<[usize; 2]>,
 }
+
+mod formats;
 
 fn formats() -> impl TypedValueParser<Value = FileFormat> {
     let choices = FileFormat::NAMES.iter().map(|&(name, format)| {
@@ -304,6 +308,9 @@ fn execute(command: Command, timing: bool) -> Result<(), String> {
         Command::Convert(args) => return args.run().map_err(|error| format!("{error:#}")),
         Command::IpcToParquet { input, output } => transcolumn::ipc_to_parquet(input, output),
         Command::IpcToVortex { input, output } => transcolumn::ipc_to_vortex(input, output),
+        Command::Formats => {
+            return formats::show(io::stdout().lock()).map_err(|error| error.to_string());
+        }
         Command::VortexToIpc { input, output } => transcolumn::vortex_to_ipc(input, output),
         Command::PgCopyToParquet {
             input,
