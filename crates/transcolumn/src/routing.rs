@@ -24,6 +24,8 @@ use crate::Compression;
 #[cfg(feature = "ipc")]
 mod batches;
 #[cfg(feature = "ipc")]
+pub mod files;
+#[cfg(feature = "ipc")]
 pub use batches::{Adapter, Reader, Writer};
 
 /// File formats remain addressable even when disabled. Use [`Format::to`]

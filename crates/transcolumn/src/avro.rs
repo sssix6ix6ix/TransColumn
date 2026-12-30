@@ -25,7 +25,7 @@ use crate::routing::{Adapter, Format, Writer as Destination};
 pub use reader::Reader;
 pub use writer::Writer;
 
-const MAGIC: &[u8; 4] = b"Obj\x01";
+pub(crate) const MAGIC: &[u8; 4] = b"Obj\x01";
 const SCHEMA_LIMIT: usize = 1 << 20;
 const BLOCK_LIMIT: usize = 16 << 20;
 

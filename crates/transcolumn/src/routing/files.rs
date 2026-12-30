@@ -1,0 +1,259 @@
+//! Resolve built-in file formats from short signatures or a filename.
+//! The selected reader remains responsible for validating the whole file.
+
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use super::{Format, Options, Plan, Route};
+
+/// Named file endpoints, including adapters and single-matrix containers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum FileFormat {
+    Parquet,
+    Ipc,
+    Orc,
+    Vortex,
+    PostgresCopy,
+    Avro,
+    ClickHouseNative,
+    Lance,
+    JsonLines,
+    SafeTensors,
+    Zarr,
+}
+
+impl FileFormat {
+    /// Names for explicit format selection, independent of path suffixes.
+    pub const NAMES: &[(&str, Self)] = &[
+        ("parquet", Self::Parquet),
+        ("ipc", Self::Ipc),
+        ("orc", Self::Orc),
+        ("vortex", Self::Vortex),
+        ("pg-copy", Self::PostgresCopy),
+        ("avro", Self::Avro),
+        ("clickhouse-native", Self::ClickHouseNative),
+        ("lance", Self::Lance),
+        ("jsonl", Self::JsonLines),
+        ("safetensors", Self::SafeTensors),
+        ("zarr", Self::Zarr),
+    ];
+
+    fn extension(path: &Path) -> Option<Self> {
+        let suffix = path.extension()?.to_str()?.to_ascii_lowercase();
+        Some(match suffix.as_str() {
+            "parquet" | "pq" => Self::Parquet,
+            "arrow" | "ipc" | "feather" => Self::Ipc,
+            "orc" => Self::Orc,
+            "vortex" | "vtx" => Self::Vortex,
+            "copy" | "pgcopy" => Self::PostgresCopy,
+            "avro" => Self::Avro,
+            "native" => Self::ClickHouseNative,
+            "lance" => Self::Lance,
+            "jsonl" | "ndjson" => Self::JsonLines,
+            "safetensors" => Self::SafeTensors,
+            "zarr" => Self::Zarr,
+            _ => return None,
+        })
+    }
+
+    /// A signature takes priority over a suffix. For Native and SafeTensors
+    /// there is no magic to verify. An explicit request must let that reader
+    /// validate its data, even when payload bytes resemble another signature.
+    pub fn input(path: &Path, explicit: Option<Self>) -> Result<Self> {
+        if let Some(format @ (Self::ClickHouseNative | Self::SafeTensors)) = explicit {
+            return Ok(format);
+        }
+        let hint = explicit.or_else(|| Self::extension(path));
+        let detected = signature(path, hint)
+            .with_context(|| format!("checking input signature of {}", path.display()))?;
+        if let Some(actual) = detected {
+            if let Some(expected) = explicit {
+                ensure!(
+                    actual == expected,
+                    "input signature identifies {actual:?}, expected {expected:?}"
+                );
+            }
+            return Ok(actual);
+        }
+        let format = hint.with_context(|| {
+            format!(
+                "cannot infer input format of {}: no known signature or extension",
+                path.display()
+            )
+        })?;
+        ensure!(
+            matches!(
+                format,
+                Self::ClickHouseNative | Self::SafeTensors | Self::JsonLines
+            ),
+            "missing {format:?} signature in {}",
+            path.display()
+        );
+        Ok(format)
+    }
+
+    /// Resolve the destination without opening or creating it.
+    pub fn output(path: &Path, explicit: Option<Self>) -> Result<Self> {
+        explicit.or_else(|| Self::extension(path)).with_context(|| {
+            format!(
+                "cannot infer output format of {}: missing or unknown extension",
+                path.display()
+            )
+        })
+    }
+
+    fn table(self) -> Result<Format> {
+        Ok(match self {
+            Self::Ipc => Format::IpcFile,
+            Self::Parquet => Format::Parquet,
+            Self::Orc => Format::Orc,
+            Self::Vortex => Format::Vortex,
+            Self::PostgresCopy => Format::PostgresCopy,
+            Self::ClickHouseNative => Format::ClickHouseNative,
+            Self::Avro => crate::avro::FORMAT,
+            Self::JsonLines => crate::json_lines::OUTPUT,
+            #[cfg(feature = "lance")]
+            Self::Lance => crate::lance::FILE,
+            _ => bail!("{self:?} is not a table format in this build"),
+        })
+    }
+
+    /// Check codec applicability using the same routes as explicit table plans.
+    pub fn accepts_compression(self, target: Self) -> bool {
+        self.table()
+            .and_then(|source| source.to(target.table()?))
+            .is_ok_and(super::Conversion::accepts_compression)
+    }
+}
+
+fn signature(path: &Path, hint: Option<FileFormat>) -> Result<Option<FileFormat>> {
+    use FileFormat::*;
+    let info = path.metadata()?;
+    if info.is_dir() {
+        return Ok(path.join("zarr.json").is_file().then_some(Zarr));
+    }
+    ensure!(info.is_file(), "expected a regular file");
+    let mut file = File::open(path)?;
+    let mut prefix = [0; crate::pg_copy::SIGNATURE.len()];
+    let n = info.len().min(prefix.len() as u64) as usize;
+    file.read_exact(&mut prefix[..n])?;
+    let header = [
+        (b"PAR1".as_slice(), Parquet),
+        (b"ARROW1", Ipc),
+        (b"VTXF", Vortex),
+        (b"ORC", Orc),
+        (crate::pg_copy::SIGNATURE, PostgresCopy),
+        (crate::avro::MAGIC, Avro),
+    ]
+    .into_iter()
+    .find_map(|(magic, format)| prefix[..n].starts_with(magic).then_some(format));
+    // A Lance file may start with arbitrary column data. Conversely, a Native
+    // block or a tensor's payload can end in bytes resembling a Lance footer.
+    if info.len() >= 40
+        && (hint == Some(Lance)
+            || (header.is_none() && !matches!(hint, Some(SafeTensors | ClickHouseNative))))
+    {
+        let mut trailer = [0; 8];
+        file.seek(SeekFrom::End(-8))?;
+        file.read_exact(&mut trailer)?;
+        if &trailer == b"\x02\0\x02\0LANC" {
+            return Ok(Some(Lance));
+        }
+    }
+    Ok(header)
+}
+
+/// Options for tables and for selecting one matrix in an array container.
+#[derive(Default)]
+pub struct FileOptions {
+    pub table: Options,
+    pub tensor: Option<String>,
+    pub column: Option<String>,
+    pub chunks: Option<[usize; 2]>,
+}
+
+impl FileOptions {
+    /// Keep matrix projection separate from flat table schema validation.
+    pub fn plan(self, input: &Path, from: FileFormat, to: FileFormat) -> Result<Plan> {
+        use FileFormat::*;
+        if !matches!(from, SafeTensors | Zarr) && !matches!(to, SafeTensors | Zarr) {
+            ensure!(self.tensor.is_none(), "tensor requires SafeTensors");
+            ensure!(self.column.is_none(), "column requires Zarr or SafeTensors");
+            ensure!(self.chunks.is_none(), "chunks require Zarr output");
+            return from.table()?.to(to.table()?)?.plan(input, self.table);
+        }
+        ensure!(
+            self.table.compression.is_none(),
+            "matrix conversion does not accept compression"
+        );
+        #[cfg(feature = "clickhouse-native")]
+        ensure!(
+            self.table.native_revision.is_none(),
+            "matrix conversion does not accept a Native revision"
+        );
+        #[cfg(feature = "pg-copy-arrow")]
+        ensure!(
+            self.table.copy.is_none(),
+            "matrix conversion does not accept a COPY schema"
+        );
+        ensure!(
+            self.chunks.is_none() || to == Zarr,
+            "chunks require Zarr output"
+        );
+
+        const ROWS: usize = 8192;
+        let input = input.to_owned();
+        if from == SafeTensors || to == SafeTensors {
+            use crate::safetensors;
+            let tensor = self
+                .tensor
+                .context("a tensor name is required for SafeTensors")?;
+            let column = self.column.unwrap_or_else(|| tensor.clone());
+            return Ok(match (from, to) {
+                (SafeTensors, Ipc) => Plan::new(Route::Arrow, move |out| {
+                    crate::write_ipc(safetensors::open(input, &tensor, &column, ROWS)?, out)
+                }),
+                (SafeTensors, Parquet) => Plan::new(Route::Arrow, move |out| {
+                    safetensors::open(input, &tensor, &column, ROWS)?.write_parquet(out)
+                }),
+                (Ipc, SafeTensors) => Plan::new(Route::Arrow, move |out| {
+                    safetensors::from_ipc(input, out, &tensor, &column)
+                }),
+                (Parquet, SafeTensors) => Plan::new(Route::Arrow, move |out| {
+                    safetensors::from_parquet(input, out, &tensor, &column, ROWS)
+                }),
+                _ => bail!("SafeTensors requires IPC or Parquet"),
+            });
+        }
+        ensure!(self.tensor.is_none(), "tensor requires SafeTensors");
+        #[cfg(feature = "zarr")]
+        {
+            use crate::zarr::table;
+            let column = self.column.unwrap_or_else(|| "values".to_owned());
+            Ok(match (from, to, self.chunks) {
+                (Zarr, Ipc, _) => Plan::new(Route::Arrow, move |out| {
+                    table::to_ipc(input, out, &column, ROWS)
+                }),
+                (Zarr, Parquet, _) => Plan::new(Route::Arrow, move |out| {
+                    table::to_parquet(input, out, &column, ROWS)
+                }),
+                (Ipc, Zarr, Some(shape)) => Plan::new(Route::Arrow, move |out| {
+                    table::from_ipc(input, out, &column, shape)
+                }),
+                (Parquet, Zarr, Some(shape)) => Plan::new(Route::Arrow, move |out| {
+                    table::from_parquet(input, out, &column, shape, ROWS)
+                }),
+                (_, Zarr, None) => bail!("Zarr output requires chunk dimensions"),
+                _ => bail!("Zarr requires IPC or Parquet"),
+            })
+        }
+        #[cfg(not(feature = "zarr"))]
+        bail!("Zarr support is disabled")
+    }
+}

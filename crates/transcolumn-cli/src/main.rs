@@ -1,9 +1,15 @@
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit, extension::Uuid};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{
+    CommandFactory, Parser, Subcommand, ValueEnum,
+    builder::{PossibleValue, PossibleValuesParser, TypedValueParser},
+};
 use std::{fs::File, io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 use transcolumn::{
     Compression,
-    routing::{Format, Options},
+    routing::{
+        Options,
+        files::{FileFormat, FileOptions},
+    },
 };
 
 #[derive(Parser)]
@@ -18,7 +24,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write Parquet with --compression or convert Avro OCF, ClickHouse Native, Lance, Zarr v3 or SafeTensors with --from and --to.
+    /// Convert files by signature and extension, or specify --from and --to.
     Convert(Convert),
     /// Encode Arrow IPC file batches as Parquet row groups.
     IpcToParquet { input: PathBuf, output: PathBuf },
@@ -66,33 +72,59 @@ enum Command {
 struct Convert {
     input: PathBuf,
     output: PathBuf,
-    /// Recompress Parquet pages or encode flat Vortex data as Parquet.
+    /// Parquet or Vortex to Parquet only. Without --from and --to this always writes Parquet.
     #[arg(
         long,
         value_enum,
         ignore_case = true,
-        required_unless_present = "from",
-        conflicts_with_all = ["from", "to", "native_revision"]
+        conflicts_with = "native_revision"
     )]
     compression: Option<Codec>,
-    /// Explicit input format. One side must be avro, clickhouse-native, lance, zarr or safetensors.
-    #[arg(long, value_enum, requires = "to")]
+    /// Input format (default: file signature, then extension).
+    #[arg(long, value_parser = formats(), value_name = "FORMAT")]
     from: Option<FileFormat>,
-    /// Explicit output format.
-    #[arg(long, value_enum, requires = "from")]
+    /// Output format (default: extension).
+    #[arg(long, value_parser = formats(), value_name = "FORMAT")]
     to: Option<FileFormat>,
+    /// PostgreSQL binary COPY columns in wire order, as for pg-copy-to-parquet.
+    #[arg(long, value_parser = parse_copy_schema, value_name = "NAME:TYPE,...")]
+    schema: Vec<Fields>,
+    /// Maximum COPY rows per Arrow batch.
+    #[arg(long, requires = "schema", default_value = "8192")]
+    batch_size: NonZeroUsize,
     /// ClickHouse Native revision (default and only supported value: 0).
-    #[arg(long, requires = "from")]
+    #[arg(long)]
     native_revision: Option<u64>,
     /// Select one named 2D SafeTensors tensor or name the sole tensor in a new file.
-    #[arg(long, requires = "from", conflicts_with = "native_revision", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    #[arg(long, conflicts_with = "native_revision", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     tensor: Option<String>,
     /// FixedSizeList column in IPC or Parquet (defaults to "values" for Zarr or the tensor name).
-    #[arg(long, requires = "from", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
     column: Option<String>,
     /// Positive chunk dimensions for the new Zarr v3 array (required with --to zarr).
-    #[arg(long, requires = "from", conflicts_with_all = ["native_revision", "tensor"], value_name="ROWSxCOLS", value_parser=parse_chunks)]
+    #[arg(long, conflicts_with_all = ["native_revision", "tensor"], value_name="ROWSxCOLS", value_parser=parse_chunks)]
     chunks: Option<[usize; 2]>,
+}
+
+fn formats() -> impl TypedValueParser<Value = FileFormat> {
+    let choices = FileFormat::NAMES.iter().map(|&(name, format)| {
+        let value = PossibleValue::new(name);
+        match format {
+            FileFormat::Lance => value.help("Standalone Lance 2.2 file."),
+            FileFormat::SafeTensors => value.help("One named numeric matrix (--tensor required)."),
+            FileFormat::Zarr => value.help("Local Zarr v3 array directory."),
+            FileFormat::PostgresCopy => value.help("Binary COPY input (--schema required)."),
+            FileFormat::Orc => value.help("ORC string columns as input to Parquet."),
+            FileFormat::JsonLines => value.help("JSON Lines output."),
+            _ => value,
+        }
+    });
+    PossibleValuesParser::new(choices).map(|value| {
+        FileFormat::NAMES
+            .iter()
+            .find_map(|&(name, format)| (name == value).then_some(format))
+            .expect("validated by PossibleValuesParser")
+    })
 }
 
 fn parse_chunks(text: &str) -> Result<[usize; 2], &'static str> {
@@ -106,40 +138,10 @@ fn parse_chunks(text: &str) -> Result<[usize; 2], &'static str> {
     Ok([dimension(rows)?, dimension(columns)?])
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum FileFormat {
-    Avro,
-    #[value(name = "clickhouse-native")]
-    ClickHouseNative,
-    /// Standalone Lance 2.2 file.
-    Lance,
-    /// One named numeric matrix (--tensor required).
-    #[value(name = "safetensors")]
-    SafeTensors,
-    /// Local Zarr v3 array directory.
-    Zarr,
-    Parquet,
-    Ipc,
-}
-
 fn invalid_conversion(message: &str) -> ! {
     Cli::command()
         .error(clap::error::ErrorKind::InvalidValue, message)
         .exit()
-}
-
-impl FileFormat {
-    fn table(self) -> Format {
-        match self {
-            Self::Avro => transcolumn::avro::FORMAT,
-            Self::ClickHouseNative => Format::ClickHouseNative,
-            Self::Lance => transcolumn::lance::FILE,
-            Self::Zarr => invalid_conversion("zarr requires ipc or parquet"),
-            Self::SafeTensors => invalid_conversion("--tensor is required for safetensors"),
-            Self::Parquet => Format::Parquet,
-            Self::Ipc => Format::IpcFile,
-        }
-    }
 }
 
 #[derive(Clone, ValueEnum)]
@@ -256,80 +258,43 @@ fn parse_size(value: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("invalid file size {value}"))
 }
 
+fn copy_schema(schema: Vec<Fields>) -> arrow_schema::SchemaRef {
+    Schema::new(schema.iter().flatten().cloned().collect::<Fields>()).into()
+}
+
 impl Convert {
     fn run(self) -> Result<(), impl std::fmt::Display> {
-        use FileFormat::{Ipc, Parquet, SafeTensors, Zarr};
-        use transcolumn::{safetensors, zarr::table};
-        const BATCH_ROWS: usize = 8192;
-        let Self {
-            input,
-            output,
-            compression,
-            from,
-            to,
-            native_revision,
-            tensor,
-            column,
-            chunks,
-        } = self;
-        if let Some(codec) = compression {
-            return transcolumn::convert(input, output, codec.into());
-        }
-        let (Some(from), Some(to)) = (from, to) else {
-            unreachable!("clap requires --compression or both formats")
+        // The original --compression command wrote Parquet even to paths like "out.arrow".
+        let target = if self.compression.is_some() && self.from.is_none() && self.to.is_none() {
+            FileFormat::Parquet
+        } else {
+            FileFormat::output(&self.output, self.to)
+                .unwrap_or_else(|error| invalid_conversion(&format!("{error}, specify --to")))
         };
-        if let Some(tensor) = tensor {
-            let name = column.as_deref().unwrap_or(&tensor);
-            return match (from, to) {
-                (SafeTensors, Ipc) => safetensors::open(input, &tensor, name, BATCH_ROWS)
-                    .and_then(|reader| transcolumn::write_ipc(reader, output)),
-                (SafeTensors, Parquet) => safetensors::open(input, &tensor, name, BATCH_ROWS)
-                    .and_then(|reader| reader.write_parquet(output)),
-                (Ipc, SafeTensors) => safetensors::from_ipc(input, output, &tensor, name),
-                (Parquet, SafeTensors) => {
-                    safetensors::from_parquet(input, output, &tensor, name, BATCH_ROWS)
-                }
-                _ => invalid_conversion("--tensor requires safetensors paired with ipc or parquet"),
-            };
-        }
-        if chunks.is_some() && !matches!(to, Zarr) {
-            invalid_conversion("--chunks requires --to zarr");
-        }
-        if matches!(from, Zarr) || matches!(to, Zarr) {
-            if native_revision.is_some() {
-                invalid_conversion("--native-revision is incompatible with zarr");
-            }
-            let name = column.as_deref().unwrap_or("values");
-            return match (from, to, chunks) {
-                (Zarr, Ipc, _) => table::to_ipc(input, output, name, BATCH_ROWS),
-                (Zarr, Parquet, _) => table::to_parquet(input, output, name, BATCH_ROWS),
-                (Ipc, Zarr, Some(shape)) => table::from_ipc(input, output, name, shape),
-                (Parquet, Zarr, Some(shape)) => {
-                    table::from_parquet(input, output, name, shape, BATCH_ROWS)
-                }
-                (_, Zarr, None) => invalid_conversion("--to zarr requires --chunks ROWSxCOLS"),
-                _ => invalid_conversion("zarr requires ipc or parquet"),
-            };
-        }
-        if column.is_some() {
-            invalid_conversion("--column requires zarr or --tensor");
-        }
-        if [from, to]
-            .iter()
-            .all(|format| matches!(format, Parquet | Ipc))
-        {
-            invalid_conversion(
-                "--from or --to must be avro, clickhouse-native, lance, zarr or safetensors",
-            );
-        }
-        let options = Options {
-            native_revision,
-            ..Default::default()
+        let source = match FileFormat::input(&self.input, self.from) {
+            Ok(source) => source,
+            Err(error) if error.is::<io::Error>() => return Err(error),
+            Err(error) => invalid_conversion(&format!("{error:#}, check --from")),
         };
-        from.table()
-            .to(to.table())
-            .and_then(|conversion| conversion.plan(input, options))
-            .and_then(|plan| plan.execute(output))
+        if self.compression.is_some() && !source.accepts_compression(target) {
+            invalid_conversion(&format!(
+                "--compression is not supported for {source:?} to {target:?}"
+            ));
+        }
+        let options = FileOptions {
+            table: Options {
+                compression: self.compression.map(Into::into),
+                native_revision: self.native_revision,
+                copy: (!self.schema.is_empty())
+                    .then(|| (copy_schema(self.schema), self.batch_size.get())),
+            },
+            tensor: self.tensor,
+            column: self.column,
+            chunks: self.chunks,
+        };
+        options
+            .plan(&self.input, source, target)?
+            .execute(self.output)
             .map(|_| ())
     }
 }
@@ -346,7 +311,7 @@ fn execute(command: Command, timing: bool) -> Result<(), String> {
             schema,
             batch_size,
         } => {
-            let schema = Schema::new(schema.iter().flatten().cloned().collect::<Fields>()).into();
+            let schema = copy_schema(schema);
             if input.as_os_str() == "-" {
                 transcolumn::pg_copy::copy_to_parquet(
                     io::stdin().lock(),

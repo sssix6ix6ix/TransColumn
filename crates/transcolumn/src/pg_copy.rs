@@ -26,7 +26,7 @@ pub use writer::copy_to_parquet;
 
 /// Maximum input request and field chunk size, in bytes.
 pub const CHUNK_SIZE: usize = 8192;
-const SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
+pub(crate) const SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
 const WITH_OIDS: u32 = 1 << 16;
 
 /// A borrowed piece of the export, valid during the callback.
