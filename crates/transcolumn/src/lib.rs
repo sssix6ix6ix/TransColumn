@@ -41,7 +41,7 @@ pub use ipc::{ipc_to_parquet, parquet_to_ipc};
 #[cfg(all(feature = "ipc", feature = "vortex"))]
 mod ipc_vortex;
 #[cfg(all(feature = "ipc", feature = "vortex"))]
-pub use ipc_vortex::{ipc_to_vortex, vortex_to_ipc};
+pub use ipc_vortex::{ipc_to_vortex, open_vortex, vortex_to_ipc, write_vortex};
 
 #[cfg(feature = "orc")]
 mod orc;
