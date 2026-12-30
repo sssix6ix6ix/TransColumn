@@ -8,6 +8,8 @@ pub mod run_end;
 #[cfg(feature = "ipc")]
 pub mod arrow_stream;
 #[cfg(feature = "ipc")]
+pub mod delimited;
+#[cfg(feature = "ipc")]
 pub mod json_lines;
 
 #[cfg(feature = "clickhouse-native")]

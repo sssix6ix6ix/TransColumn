@@ -48,17 +48,7 @@ fn fields(schema: &Schema) -> Result<HashMap<String, usize>> {
     for (i, field) in schema.fields().iter().enumerate() {
         let ty = field.data_type();
         ensure!(
-            field.extension_type_name().is_none()
-                && (ty.is_integer()
-                    || matches!(
-                        ty,
-                        DataType::Boolean
-                            | DataType::Utf8
-                            | DataType::LargeUtf8
-                            | DataType::Decimal128(_, 0..)
-                            | DataType::Timestamp(..)
-                            | DataType::Date32
-                    )),
+            crate::arrow_stream::text::supported(field),
             "unsupported JSON Lines field {} ({ty} or Arrow extension)",
             path(field.name())
         );

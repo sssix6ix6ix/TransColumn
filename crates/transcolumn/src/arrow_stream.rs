@@ -1,6 +1,7 @@
 //! Synchronous file conversion through Arrow record batches.
 
 mod schema;
+pub(crate) mod text;
 pub use schema::Target;
 
 use std::{collections::HashMap, fs::File, path::Path};

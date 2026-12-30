@@ -4,9 +4,7 @@ use anyhow::Result;
 use arrow_array::{Decimal128Array, RecordBatch, RecordBatchReader, RecordBatchWriter};
 use arrow_ipc::writer::FileWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use parquet::arrow::ArrowWriter;
 use transcolumn::{
-    arrow_stream::Target,
     json_lines::{OUTPUT, Reader, Writer},
     routing::Format,
 };
@@ -36,15 +34,7 @@ fn schema() -> SchemaRef {
 
 fn import(input: &[u8], path: &Path, format: Format) -> Result<()> {
     let reader = Reader::try_new(BufReader::with_capacity(5, input), schema(), 2)?;
-    match format {
-        Format::Parquet => Target::Parquet.write_file(reader, path, |file, schema| {
-            Ok(ArrowWriter::try_new(file, schema, None)?)
-        }),
-        Format::IpcFile => Target::IpcFile.write_file(reader, path, |file, schema| {
-            Ok(FileWriter::try_new(file, &schema)?)
-        }),
-        _ => unreachable!(),
-    }
+    super::write_text_import(reader, path, format)
 }
 
 fn round_trip(dir: &Path, rows: &str) -> Result<()> {
@@ -228,15 +218,7 @@ fn escaped_keys_integer_widths_and_temporal_slices() -> Result<()> {
 #[test]
 fn unsupported_schemas_fail_before_the_first_row() {
     assert!(Reader::try_new(&b""[..], schema(), 0).is_err());
-    let x = Field::new("x", DataType::Int64, true);
-    for fields in [
-        vec![x.clone(), x.clone()],
-        vec![Field::new("x", DataType::List(Arc::new(x.clone())), true)],
-        vec![Field::new("x", DataType::Decimal128(3, 4), true)],
-        vec![Field::new("x", DataType::Decimal128(3, -1), true)],
-        vec![x.with_metadata([("ARROW:extension:name", "opaque")])],
-    ] {
-        let schema = Arc::new(Schema::new(fields));
+    for schema in super::invalid_text_schemas() {
         assert!(Reader::try_new(&b""[..], schema.clone(), 10).is_err());
         assert!(Writer::try_new(Vec::new(), schema).is_err());
     }

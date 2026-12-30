@@ -4,14 +4,14 @@ use anyhow::{Context, Result, ensure};
 use arrow_array::{
     RecordBatch, RecordBatchOptions, RecordBatchReader,
     builder::{
-        ArrayBuilder, BooleanBuilder, Decimal128Builder, LargeStringBuilder, PrimitiveBuilder,
-        StringBuilder, make_builder,
+        ArrayBuilder, BooleanBuilder, Decimal128Builder, LargeStringBuilder, StringBuilder,
+        make_builder,
     },
-    types::{Decimal128Type, DecimalType},
 };
 use arrow_schema::{ArrowError, DataType, Field, SchemaRef};
 
 use super::{fields, path};
+use crate::arrow_stream::text::{append_integer, builder, decimal};
 
 /// A pull-based reader. An error is terminal, even when it follows valid batches.
 pub struct Reader<R> {
@@ -183,26 +183,6 @@ impl Line<'_> {
     }
 }
 
-fn decimal(text: &str, precision: u8, scale: i8) -> Result<i128> {
-    let value = text.replace('.', "").parse::<i128>()?;
-    ensure!(
-        Decimal128Type::is_valid_decimal_precision(value, precision),
-        "Decimal128 exceeds precision {precision}"
-    );
-    ensure!(
-        Decimal128Type::format_decimal(value, precision, scale) == text,
-        "expected canonical Decimal128 string at scale {scale}"
-    );
-    Ok(value)
-}
-
-fn builder<T: ArrayBuilder>(column: &mut dyn ArrayBuilder) -> &mut T {
-    column
-        .as_any_mut()
-        .downcast_mut()
-        .expect("builder matches checked schema")
-}
-
 fn append(
     column: &mut dyn ArrayBuilder,
     ty: &DataType,
@@ -237,18 +217,7 @@ fn append(
             let n = value
                 .map(|v| serde_json::from_slice::<i128>(v.scalar()))
                 .transpose()?;
-            macro_rules! integer {
-                ($t:ty) => {
-                    builder::<PrimitiveBuilder<$t>>(column).append_option(
-                        n.map(TryInto::try_into)
-                            .transpose()
-                            .with_context(|| format!("integer outside {ty}"))?,
-                    )
-                };
-            }
-            arrow_array::downcast_integer!(ty => (integer),
-                _ => arrow_array::downcast_temporal!(ty => (integer), _ => unreachable!())
-            );
+            append_integer(column, ty, n)?;
         }
     }
     Ok(())
