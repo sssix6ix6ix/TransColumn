@@ -61,8 +61,13 @@ impl TrialPages {
                     request.byte_limit,
                     request.source_writer,
                 )),
-                _ => Values::Integers {
-                    width: if meta.type_ == Type::INT32 { 4 } else { 8 },
+                _ => Values::Fixed {
+                    width: if matches!(meta.type_, Type::INT32 | Type::FLOAT) {
+                        4
+                    } else {
+                        8
+                    },
+                    integer: matches!(meta.type_, Type::INT32 | Type::INT64),
                     data: Vec::new(),
                     dictionary: None,
                 },
@@ -91,7 +96,7 @@ impl TrialPages {
             );
             let count = dict.num_values.try_into()?;
             match &mut self.values {
-                Values::Integers {
+                Values::Fixed {
                     width, dictionary, ..
                 } => {
                     let mut values = Vec::new();
@@ -113,21 +118,24 @@ impl TrialPages {
         let start = self.values.len();
         match &mut self.values {
             Values::Bytes(values) => values.decode(data, count, *encoding)?,
-            Values::Integers {
+            Values::Fixed {
                 width,
                 data: values,
+                integer,
                 dictionary,
             } => match *encoding {
                 Encoding::PLAIN => plain(data, count, *width, values)?,
                 Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                     let dict = dictionary
                         .as_deref()
-                        .context("missing integer dictionary")?;
+                        .context("missing fixed-width dictionary")?;
                     dictionary::decode(data, count, dict, values)?;
                 }
-                Encoding::DELTA_BINARY_PACKED => delta::decode(data, count, *width, values)?,
+                Encoding::DELTA_BINARY_PACKED if *integer => {
+                    delta::decode(data, count, *width, values)?
+                }
                 Encoding::BYTE_STREAM_SPLIT => unsplit(data, count, *width, values)?,
-                other => bail!("invalid integer encoding {other:?}"),
+                other => bail!("invalid fixed-width encoding {other:?}"),
             },
         }
         // Numerous tiny pages can cost more in cloned headers than in
@@ -149,7 +157,7 @@ impl TrialPages {
 fn plain(data: &[u8], count: usize, width: usize, out: &mut Vec<i64>) -> Result<()> {
     ensure!(
         count.checked_mul(width) == Some(data.len()),
-        "incorrect PLAIN integer page length"
+        "incorrect fixed-width PLAIN page length"
     );
     if width == 4 {
         out.extend(
@@ -197,8 +205,11 @@ fn unsplit(data: &[u8], count: usize, width: usize, out: &mut Vec<i64>) -> Resul
 }
 
 enum Values {
-    Integers {
+    // Store IEEE 754 bits in the same words as integers. Sign extension
+    // of a 32-bit word is discarded when writing its four low bytes.
+    Fixed {
         width: usize,
+        integer: bool,
         data: Vec<i64>,
         dictionary: Option<Vec<i64>>,
     },
@@ -208,16 +219,14 @@ enum Values {
 impl Values {
     fn len(&self) -> usize {
         match self {
-            Self::Integers { data, .. } => data.len(),
+            Self::Fixed { data, .. } => data.len(),
             Self::Bytes(values) => values.ranges.len(),
         }
     }
 
     fn slice(&self, range: Range<usize>) -> Slice<'_> {
         match self {
-            Self::Integers { data, width, .. } => {
-                Slice::Integers(*width, Cow::Borrowed(&data[range]))
-            }
+            Self::Fixed { data, width, .. } => Slice::Fixed(*width, Cow::Borrowed(&data[range])),
             Self::Bytes(values) => Slice::Bytes(&values.data, Cow::Borrowed(&values.ranges[range])),
         }
     }
@@ -226,14 +235,14 @@ impl Values {
 // A whole chunk or a page borrows its values. Sampling copies only offsets
 // for BYTE_ARRAY, regardless of the lengths of the selected values.
 enum Slice<'a> {
-    Integers(usize, Cow<'a, [i64]>),
+    Fixed(usize, Cow<'a, [i64]>),
     Bytes(&'a [u8], Cow<'a, [Range<u32>]>),
 }
 
 impl Slice<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::Integers(_, values) => values.len(),
+            Self::Fixed(_, values) => values.len(),
             Self::Bytes(_, ranges) => ranges.len(),
         }
     }
@@ -241,7 +250,7 @@ impl Slice<'_> {
     fn dictionary(&self) -> Option<dictionary::Dictionary> {
         const MAX: usize = 1 << 20;
         match self {
-            Self::Integers(width, values) => {
+            Self::Fixed(width, values) => {
                 dictionary::Dictionary::build(values.iter().copied(), |value, entries| {
                     if entries.len() + width > MAX {
                         return None;
@@ -264,10 +273,16 @@ impl Slice<'_> {
 
     fn encode(&self, encoding: Encoding, block: usize, minis: usize, body: &mut Vec<u8>) {
         match self {
-            Self::Integers(width, values) if encoding == Encoding::DELTA_BINARY_PACKED => {
+            Self::Fixed(width, values) if encoding == Encoding::DELTA_BINARY_PACKED => {
                 delta::encode(values, *width, block, minis, body)
             }
-            Self::Integers(width, values) => encode_plain(values, *width, body),
+            Self::Fixed(width, values) if encoding == Encoding::BYTE_STREAM_SPLIT => {
+                body.reserve(values.len() * width);
+                for lane in 0..*width {
+                    body.extend(values.iter().map(|v| v.to_le_bytes()[lane]));
+                }
+            }
+            Self::Fixed(width, values) => encode_plain(values, *width, body),
             Self::Bytes(data, ranges) => byte_array::encode(data, ranges, encoding, body),
         }
     }

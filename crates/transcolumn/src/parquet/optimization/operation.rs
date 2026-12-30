@@ -47,8 +47,10 @@ pub struct Report {
     pub choices: BTreeMap<Chunk, IntegerChoice>,
 }
 
-/// Optimize flat integer, time, string and binary chunks (all for `None`). Stage Fast
-/// with the same inputs, requested codec and split target. Balanced and
+/// Optimize flat integer, time, floating-point, string and binary chunks
+/// (all for `None`). FLOAT and DOUBLE trials preserve raw IEEE 754 bits and
+/// compare BYTE_STREAM_SPLIT and PLAIN. Existing ALP pages stay on the baseline.
+/// Stage Fast with the same inputs, requested codec and split target. Balanced and
 /// Smallest also stage a complete candidate using the same per-chunk limits
 /// as [super::optimize_integers_with_budget]. Only strict savings win.
 ///
@@ -114,9 +116,9 @@ pub(super) fn run(
     options: Options,
     selected: Option<&[Chunk]>,
     budget: IntegerBudget,
-    include_bytes: bool,
+    all_types: bool,
 ) -> Result<Report> {
-    let requested = TrialSelection::new(options, selected, budget, include_bytes)?;
+    let requested = TrialSelection::new(options, selected, budget, all_types)?;
     let (mut fast, mut trials) = if options.mode == Mode::Fast {
         (requested, None)
     } else {
@@ -125,7 +127,7 @@ pub(super) fn run(
             ..Options::default()
         };
         (
-            TrialSelection::new(fast, selected, IntegerBudget::default(), include_bytes)?,
+            TrialSelection::new(fast, selected, IntegerBudget::default(), all_types)?,
             Some(requested),
         )
     };

@@ -73,7 +73,7 @@ impl TrialPages {
         let codec = Compression::from_id(meta.codec).context("unsupported target codec")?;
         let seed = self.budget.seed;
         let values = match &self.values {
-            Values::Integers { width, data, .. } => Slice::Integers(*width, sample(data, seed)),
+            Values::Fixed { width, data, .. } => Slice::Fixed(*width, sample(data, seed)),
             Values::Bytes(values) => Slice::Bytes(&values.data, sample(&values.ranges, seed)),
         };
         choice.sampled_values = values.len();

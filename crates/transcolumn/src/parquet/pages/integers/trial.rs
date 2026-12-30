@@ -12,7 +12,7 @@ use super::{Page, TrialPages, Values, dictionary::Dictionary};
 use crate::parquet::{
     Compression,
     format::{ColumnChunk, ColumnMetaData, PageHeader, ThriftValue},
-    optimization::{Decision, IntegerChoice, IntegerTrial, SkipReason},
+    optimization::{Decision, IntegerChoice, IntegerTrial, SkipReason, alp_exclusion},
     pages::encode_payload,
 };
 
@@ -80,6 +80,7 @@ pub(in crate::parquet) fn choose(
     pages: Option<TrialPages>,
 ) -> Result<IntegerChoice> {
     let baseline_bytes = cost(column, index.as_ref())?;
+    let meta = column.meta_data.as_ref().unwrap();
     let mut choice = IntegerChoice {
         encoding: None,
         block_size: None,
@@ -92,6 +93,7 @@ pub(in crate::parquet) fn choose(
         estimates: Vec::new(),
         trial_bytes: 0,
         skip_reason: None,
+        alp_exclusion: alp_exclusion(meta.type_),
         trials: Vec::new(),
     };
     let encodings = match decision {
@@ -102,9 +104,8 @@ pub(in crate::parquet) fn choose(
         Decision::Compare(encodings) => encodings,
     };
     let mut pages = pages.context("missing trial pages")?;
-    let meta = column.meta_data.as_ref().unwrap();
     let skip = match &mut pages.values {
-        Values::Integers { dictionary, .. } => {
+        Values::Fixed { dictionary, .. } => {
             *dictionary = None;
             None
         }

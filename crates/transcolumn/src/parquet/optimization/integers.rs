@@ -75,6 +75,8 @@ pub struct IntegerChoice {
     /// One more sample or page can be compressed and rejected at the limit.
     pub trial_bytes: u64,
     pub skip_reason: Option<SkipReason>,
+    /// As in [super::ColumnPlan], independent of the winning encoding.
+    pub alp_exclusion: Option<&'static str>,
     pub trials: Vec<IntegerTrial>,
 }
 
@@ -131,7 +133,7 @@ pub(in crate::parquet) struct TrialSelection {
     limits: Option<TrialLimits>,
     pending: Option<BTreeSet<Chunk>>,
     recorded: usize,
-    include_bytes: bool,
+    all_types: bool,
     pub(super) report: BTreeMap<Chunk, IntegerChoice>,
 }
 
@@ -152,7 +154,7 @@ impl TrialSelection {
         options: Options,
         selected: Option<&[Chunk]>,
         budget: IntegerBudget,
-        include_bytes: bool,
+        all_types: bool,
     ) -> Result<Self> {
         ensure!(
             options.mode != Mode::Fast || budget == IntegerBudget::default(),
@@ -169,7 +171,7 @@ impl TrialSelection {
             limits: options.trial_limits()?,
             pending,
             recorded: 0,
-            include_bytes,
+            all_types,
             report: BTreeMap::new(),
         })
     }
@@ -203,12 +205,8 @@ impl TrialSelection {
             requests.push(Request {
                 key,
                 decision: selected.then(|| {
-                    match super::decide(
-                        meta,
-                        field,
-                        self.limits,
-                        self.include_bytes.then_some(&writer),
-                    ) {
+                    match super::decide(meta, field, self.limits, self.all_types.then_some(&writer))
+                    {
                         Decision::Compare(_) if self.budget.max_trial_bytes == Some(0) => {
                             Decision::BaselineOnly(SkipReason::TrialByteLimit)
                         }
