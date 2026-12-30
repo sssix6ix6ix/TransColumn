@@ -1,6 +1,7 @@
 --only-binary=:all:
 duckdb==2.0.1
 pyarrow==27.0.0
+-r hdf5-zarr-requirements.txt
 # Write independent nested and empty fixtures for --vortex.
 vortex-data==0.99.0
 # Write and independently reload dense NPY and SafeTensors references for Arrow.

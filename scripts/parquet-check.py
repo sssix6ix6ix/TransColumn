@@ -921,6 +921,8 @@ if __name__ == "__main__":
         check_orc(Path(tmp))
         if args.vortex:
             vortex_interoperability(Path(tmp))
+        # Keep HDF5 filter registration local to the chunk transfer test.
+        subprocess.run([sys.executable, Path(__file__).with_name("hdf5_zarr.py")], check=True)
         if args.orc_runs:
             benchmark_orc(Path(tmp), args.orc_runs, args.rows)
         if args.group_runs:

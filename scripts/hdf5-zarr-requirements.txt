@@ -1,0 +1,9 @@
+--only-binary=:all:
+# Generate the reference matrix and compare its exact Int32 values.
+numpy==2.5.5
+# Read raw and decoded HDF5 chunks, including Blosc and standalone Bitshuffle.
+h5py==3.16.0
+hdf5plugin==7.1.0
+# Write Zarr v3 metadata and read back the array and padded Blosc blocks.
+zarr==3.5.0
+numcodecs==0.18.0
