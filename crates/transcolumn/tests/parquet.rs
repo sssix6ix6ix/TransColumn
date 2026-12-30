@@ -214,6 +214,10 @@ fn reject_orc(invalid: &[u8]) -> Result<String> {
     let input = dir.path().join("input.orc");
     let output = dir.path().join("output.parquet");
     fs::write(&input, invalid)?;
+    if let Ok(mut reader) = transcolumn::open_orc(&input) {
+        assert!(reader.by_ref().any(|batch| batch.is_err()));
+        assert!(reader.next().is_none());
+    }
     let error = transcolumn::orc_to_parquet(&input, &output).unwrap_err();
     assert!(!output.exists());
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);

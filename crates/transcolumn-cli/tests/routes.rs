@@ -46,11 +46,10 @@ impl Pair {
     fn supported(self) -> bool {
         matches!(
             self,
-            Self(Orc, Parquet)
-                | Self(Hdf5 | Npy | SafeTensors | Zarr, Ipc | Parquet)
+            Self(Hdf5 | Npy | SafeTensors | Zarr, Ipc | Parquet)
                 | Self(Ipc | Parquet, Hdf5 | Npy | SafeTensors | Zarr)
                 | Self(
-                    Parquet | Ipc | Vortex | ClickHouseNative | Lance | Avro | PostgresCopy,
+                    Parquet | Ipc | Vortex | ClickHouseNative | Lance | Avro | PostgresCopy | Orc,
                     Parquet | Ipc | Vortex | ClickHouseNative | Lance | Avro | JsonLines
                 )
         )
@@ -66,6 +65,9 @@ impl Pair {
     }
 
     fn source(self, root: &Path) -> PathBuf {
+        if self.0 == Orc && self.1 != Parquet {
+            return root.join("integers.orc");
+        }
         let folder = if self.matrix() && matches!(self.0, Parquet | Ipc) {
             root.join("matrix")
         } else {

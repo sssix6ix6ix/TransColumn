@@ -121,7 +121,7 @@ impl Display for Capabilities {
         #[cfg(feature = "orc")]
         writeln!(
             f,
-            "- `orc` читает плоские колонки STRING с кодировками Direct и Dictionary."
+            "- `orc` читает плоские таблицы. Для схем только из STRING сохраняется специальный путь в Parquet с кодировками Direct и Dictionary."
         )?;
         #[cfg(feature = "vortex")]
         writeln!(
@@ -177,7 +177,10 @@ fn memory(f: &mut Formatter<'_>) -> fmt::Result {
         "| Zarr v3 | `zarr::table::open` | `zarr::table::write` |"
     )?;
     #[cfg(feature = "orc")]
-    writeln!(f, "| ORC, плоская схема | — | `write_orc` без сжатия |")?;
+    writeln!(
+        f,
+        "| ORC, плоская схема | `open_orc` | `write_orc` без сжатия |"
+    )?;
     #[cfg(feature = "clickhouse-native")]
     writeln!(
         f,

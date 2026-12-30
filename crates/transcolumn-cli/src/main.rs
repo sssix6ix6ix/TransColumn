@@ -138,7 +138,7 @@ fn formats() -> impl TypedValueParser<Value = FileFormat> {
             FileFormat::Npy => value.help("One 2D numeric NumPy array in C order."),
             FileFormat::Zarr => value.help("Local Zarr v3 array directory."),
             FileFormat::PostgresCopy => value.help("Binary COPY input (--schema required)."),
-            FileFormat::Orc => value.help("ORC string columns as input to Parquet."),
+            FileFormat::Orc => value.help("Flat ORC table input."),
             FileFormat::JsonLines => value.help("JSON Lines output."),
             _ => value,
         }

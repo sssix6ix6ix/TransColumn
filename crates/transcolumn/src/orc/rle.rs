@@ -1,4 +1,4 @@
-//! ORC byte RLE (PRESENT) and unsigned integer RLE (LENGTH and dictionary DATA).
+//! ORC byte RLE and signed/unsigned integer RLEv1 and RLEv2.
 use anyhow::{Context, Result, ensure};
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use prost::encoding::decode_varint;
@@ -12,26 +12,33 @@ fn byte(input: &mut &[u8]) -> Result<u8> {
 }
 
 // Byte runs expand to a big-endian bit stream. Arrow bitmaps are little-endian.
-pub(super) fn present(mut input: &[u8], rows: usize) -> Result<NullBuffer> {
-    let size = rows.div_ceil(8);
-    let mut map = Vec::with_capacity(size);
-    while !input.is_empty() {
-        let header = byte(&mut input)? as i8;
-        if header < 0 {
-            let literal = take(&mut input, header.unsigned_abs() as usize)?;
-            map.extend(literal.iter().map(|b| b.reverse_bits()));
-        } else {
-            let value = byte(&mut input)?.reverse_bits();
-            map.resize(map.len() + header as usize + 3, value);
-        }
-        ensure!(map.len() <= size, "excess ORC PRESENT bytes");
+pub(super) fn present(input: &[u8], rows: usize) -> Result<NullBuffer> {
+    let mut map = bytes(input, rows.div_ceil(8))?;
+    for value in &mut map {
+        *value = value.reverse_bits();
     }
-    ensure!(map.len() == size, "short ORC PRESENT stream");
     Ok(NullBuffer::new(arrow_buffer::BooleanBuffer::new(
         map.into(),
         0,
         rows,
     )))
+}
+
+pub(super) fn bytes(mut input: &[u8], size: usize) -> Result<Vec<u8>> {
+    let mut map = Vec::with_capacity(size);
+    while !input.is_empty() {
+        let header = byte(&mut input)? as i8;
+        if header < 0 {
+            let literal = take(&mut input, header.unsigned_abs() as usize)?;
+            map.extend_from_slice(literal);
+        } else {
+            let value = byte(&mut input)?;
+            map.resize(map.len() + header as usize + 3, value);
+        }
+        ensure!(map.len() <= size, "excess ORC byte RLE values");
+    }
+    ensure!(map.len() == size, "short ORC byte RLE stream");
+    Ok(map)
 }
 
 const WIDTHS: [usize; 32] = [
@@ -61,14 +68,39 @@ fn unpack(input: &mut &[u8], width: usize, out: &mut [u64]) -> Result<()> {
     Ok(())
 }
 
-fn v1(input: &mut &[u8], header: i8, run: &mut [u64]) -> Result<()> {
+// Bias signed values into [0, u64::MAX] so checked deltas work across zero.
+// Only literals and the first value of a delta run use zigzag encoding.
+const SIGN: u64 = 1 << 63;
+
+fn zigzag(raw: u64) -> i64 {
+    ((raw >> 1) as i64) ^ -((raw & 1) as i64)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Encoding {
+    Unsigned,
+    Signed,
+    // PyArrow writes negative fractions as two's complement, without zigzag.
+    // A delta run may cross zero just as for signed integers.
+    Nanos,
+}
+
+fn literal(raw: u64, encoding: Encoding) -> u64 {
+    match encoding {
+        Encoding::Unsigned => raw,
+        Encoding::Signed => zigzag(raw) as u64 ^ SIGN,
+        Encoding::Nanos => raw ^ SIGN,
+    }
+}
+
+fn v1(input: &mut &[u8], header: i8, run: &mut [u64], encoding: Encoding) -> Result<()> {
     if header < 0 {
         for value in run {
-            *value = decode_varint(input)?;
+            *value = literal(decode_varint(input)?, encoding);
         }
     } else {
         let delta = i128::from(byte(input)? as i8);
-        let base = i128::from(decode_varint(input)?);
+        let base = i128::from(literal(decode_varint(input)?, encoding));
         for (i, value) in run.iter_mut().enumerate() {
             *value = (base + delta * i as i128).try_into()?;
         }
@@ -76,10 +108,9 @@ fn v1(input: &mut &[u8], header: i8, run: &mut [u64]) -> Result<()> {
     Ok(())
 }
 
-fn delta(input: &mut &[u8], width: usize, run: &mut [u64]) -> Result<()> {
-    let first = decode_varint(input)?;
-    let raw = decode_varint(input)?;
-    let step = ((raw >> 1) as i64) ^ -((raw & 1) as i64);
+fn delta(input: &mut &[u8], width: usize, run: &mut [u64], encoding: Encoding) -> Result<()> {
+    let first = literal(decode_varint(input)?, encoding);
+    let step = zigzag(decode_varint(input)?);
     run[0] = first;
     if width == 1 {
         // Width code 0 denotes a fixed delta, including a constant run.
@@ -139,7 +170,12 @@ fn patches(
     Ok(())
 }
 
-fn patched_base(input: &mut &[u8], width: usize, run: &mut [u64]) -> Result<()> {
+fn patched_base(
+    input: &mut &[u8],
+    width: usize,
+    run: &mut [u64],
+    encoding: Encoding,
+) -> Result<()> {
     let header = byte(input)?;
     let base_bytes = usize::from(header >> 5) + 1;
     let patch = WIDTHS[usize::from(header & 31)];
@@ -153,13 +189,24 @@ fn patched_base(input: &mut &[u8], width: usize, run: &mut [u64]) -> Result<()> 
     };
     unpack(input, width, run)?;
     patches(input, run, width, patch, list)?;
+    let base = base
+        + if encoding != Encoding::Unsigned {
+            i128::from(SIGN)
+        } else {
+            0
+        };
     for v in run {
         *v = (base + i128::from(*v)).try_into()?;
     }
     Ok(())
 }
 
-fn decode_run(input: &mut &[u8], v2: bool, buf: &mut [u64; 512]) -> Result<usize> {
+fn decode_run(
+    input: &mut &[u8],
+    v2: bool,
+    encoding: Encoding,
+    buf: &mut [u64; 512],
+) -> Result<usize> {
     let h = byte(input)?;
     if !v2 {
         let n = if h < 128 {
@@ -167,20 +214,30 @@ fn decode_run(input: &mut &[u8], v2: bool, buf: &mut [u64; 512]) -> Result<usize
         } else {
             256 - h as usize
         };
-        v1(input, h as i8, &mut buf[..n])?;
+        v1(input, h as i8, &mut buf[..n], encoding)?;
         return Ok(n);
     }
     if h >> 6 == 0 {
         let n = usize::from(h & 7) + 3;
-        buf[..n].fill(big_endian(input, usize::from(h >> 3) + 1)?);
+        buf[..n].fill(literal(
+            big_endian(input, usize::from(h >> 3) + 1)?,
+            encoding,
+        ));
         return Ok(n);
     }
     let n = ((usize::from(h & 1) << 8) | usize::from(byte(input)?)) + 1;
     let width = WIDTHS[usize::from((h >> 1) & 31)];
     match h >> 6 {
-        1 => unpack(input, width, &mut buf[..n])?,
-        2 => patched_base(input, width, &mut buf[..n])?,
-        _ => delta(input, width, &mut buf[..n])?,
+        1 => {
+            unpack(input, width, &mut buf[..n])?;
+            if encoding != Encoding::Unsigned {
+                for v in &mut buf[..n] {
+                    *v = literal(*v, encoding);
+                }
+            }
+        }
+        2 => patched_base(input, width, &mut buf[..n], encoding)?,
+        _ => delta(input, width, &mut buf[..n], encoding)?,
     }
     Ok(n)
 }
@@ -190,6 +247,7 @@ fn decode_run(input: &mut &[u8], v2: bool, buf: &mut [u64; 512]) -> Result<usize
 pub(super) struct Integers<'a> {
     input: &'a [u8],
     v2: bool,
+    encoding: Encoding,
     run: [u64; 512],
     next: usize,
     count: usize,
@@ -200,15 +258,35 @@ impl<'a> Integers<'a> {
         Self {
             input,
             v2,
+            encoding: Encoding::Unsigned,
             run: [0; 512],
             next: 0,
             count: 0,
         }
     }
 
+    pub(super) fn signed(input: &'a [u8], v2: bool) -> Self {
+        Self {
+            encoding: Encoding::Signed,
+            ..Self::new(input, v2)
+        }
+    }
+
+    pub(super) fn nanos(input: &'a [u8], v2: bool) -> Self {
+        Self {
+            encoding: Encoding::Nanos,
+            ..Self::new(input, v2)
+        }
+    }
+
+    pub(super) fn read_signed(&mut self) -> Result<i64> {
+        debug_assert!(self.encoding != Encoding::Unsigned);
+        Ok((self.read()? ^ SIGN) as i64)
+    }
+
     pub(super) fn read(&mut self) -> Result<u64> {
         if self.next == self.count {
-            self.count = decode_run(&mut self.input, self.v2, &mut self.run)?;
+            self.count = decode_run(&mut self.input, self.v2, self.encoding, &mut self.run)?;
             self.next = 0;
         }
         let value = self.run[self.next];
@@ -277,6 +355,30 @@ mod tests {
         );
         for end in 0..input.len() {
             assert!(offsets(&input[..end], true, expected.len(), None).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_runs_cross_zero_and_patched_base_uses_sign_magnitude() -> Result<()> {
+        for (v2, data, expected) in [
+            (false, &[0, 1, 1, 254, 2, 3][..], &[-1, 0, 1, 1, -2][..]),
+            (
+                true,
+                &[0, 1, 0x42, 2, 0x6c, 0xc0, 2, 2, 1],
+                &[-1, -1, -1, -1, 1, -2, 1, 0, -1],
+            ),
+            (
+                true,
+                &[0x82, 3, 1, 0x21, 0x82, 0x1b, 0xb0],
+                &[-2, -1, 12, 1],
+            ),
+        ] {
+            let mut values = Integers::signed(data, v2);
+            for &n in expected {
+                assert_eq!(values.read_signed()?, n);
+            }
+            assert!(values.exhausted());
         }
         Ok(())
     }

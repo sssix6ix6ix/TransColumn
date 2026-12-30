@@ -152,7 +152,9 @@ impl FileFormat {
                 let route = self.table_conversion(target).ok()?.preferred_route();
                 Some(match (self, route) {
                     (ClickHouseNative, Route::Utf8Buffers)
-                    | (ClickHouseNative | Avro | Lance, Route::VortexEncodings) => Route::Arrow,
+                    | (ClickHouseNative | Avro | Lance | Orc, Route::VortexEncodings) => {
+                        Route::Arrow
+                    }
                     _ => route,
                 })
             }

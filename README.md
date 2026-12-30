@@ -23,7 +23,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 |---|---|---|
 | `parquet` | `.parquet`, `.pq` | Для смены кодека см. [сжатие Parquet](#сжатие-parquet-в-convert) |
 | `ipc` | `.arrow`, `.ipc`, `.feather` | Файл Arrow IPC |
-| `orc` | `.orc` | Чтение поддержанных строковых колонок в Parquet |
+| `orc` | `.orc` | Чтение плоских таблиц, включая смешанные типы |
 | `vortex` | `.vortex`, `.vtx` | Ограничения зависят от выбранного пути |
 | `pg-copy` | `.copy`, `.pgcopy` | Вход PostgreSQL Binary COPY |
 | `avro` | `.avro` | Контейнер Avro OCF |
@@ -46,7 +46,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 |-------------------|---------|-----|-----|--------|---------|------|-------------------|-------|-------|------|-----|-------------|------|
 | parquet           |    П    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А   |  А  |      А      |  А   |
 | ipc               |    Ч    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А   |  А  |      А      |  А   |
-| orc               |    Ч    |  —  |  —  |   —    |    —    |  —   |         —         |   —   |   —   |  —   |  —  |      —      |  —   |
+| orc               |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
 | vortex            |    А    |  Ч  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
 | pg-copy           |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
 | avro              |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
@@ -75,7 +75,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 - `hdf5` переносит один двумерный числовой массив. Укажите абсолютный путь к dataset. В таблице нужна колонка FixedSizeList без NULL.
 - `zarr` работает с одним локальным числовым массивом v3 в порядке C, без шардов. В таблице нужна одна колонка FixedSizeList без NULL.
 - `lance` поддерживает отдельный файл 2.2 с плоскими числами, Utf8 и Binary, без векторов и метаданных схемы.
-- `orc` читает плоские колонки STRING с кодировками Direct и Dictionary.
+- `orc` читает плоские таблицы. Для схем только из STRING сохраняется специальный путь в Parquet с кодировками Direct и Dictionary.
 - Vortex требует плоской схемы. При записи через Arrow допускаются числа, Boolean, строки, байты, их словари и серии. Для Parquet → Vortex нужны непустые группы строк. Пример `cargo run -p transcolumn --features vortex --example run_end -- INPUT OUTPUT` показывает решения по колонкам.
 - `pg-copy` требует внешней схемы PostgreSQL Binary COPY в порядке выгрузки. Для обмена с IPC доступны, например, INTEGER, TEXT, UUID и BYTEA.
 - `clickhouse-native` поддерживает ревизию 0 без сжатия, числа, String как Binary и Nullable.
@@ -95,7 +95,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 | HDF5 | `hdf5::open` | `hdf5::write` |
 | Lance | `lance::FILE.reader()` | `lance::FILE.writer()` |
 | Zarr v3 | `zarr::table::open` | `zarr::table::write` |
-| ORC, плоская схема | — | `write_orc` без сжатия |
+| ORC, плоская схема | `open_orc` | `write_orc` без сжатия |
 | ClickHouse Native, ревизия 0 | `clickhouse_native::read_block` | `clickhouse_native::write_block` |
 | Binary COPY | `pg_copy::binary_copy_reader` со схемой | `pg_copy::write_binary_copy` с типами полей |
 
@@ -1344,6 +1344,31 @@ python scripts/orc-write-check.py target/debug/examples/write_orc
 ```sh
 python scripts/orc-write-check.py target/debug/examples/write_orc --orc-tools /path/to/orc-tools-2.3.1-uber.jar
 ```
+
+### Чтение ORC в поток Arrow
+
+```sh
+transcolumn convert events.orc events.arrow
+transcolumn convert events.orc events.parquet
+```
+
+С возможностью `orc` функция [`transcolumn::open_orc`](crates/transcolumn/src/orc/reader.rs) возвращает `RecordBatchReader`. Корень ORC 0.11 или 0.12 должен быть непустой плоской структурой с уникальными именами. Все поля допускают NULL. Каждая непустая полоса даёт один пакет в исходном порядке строк и колонок. Словари действуют в пределах одной полосы и раскрываются в строки UTF-8. Если все поля имеют тип STRING и выходом служит Parquet, `convert` выбирает специализированный путь из следующего раздела.
+
+| ORC | Arrow | Условия |
+|---|---|---|
+| BOOLEAN | Boolean | Биты данных пропускают NULL |
+| BYTE, SHORT, INT, LONG | Int8, Int16, Int32, Int64 | Знаковые целые в пределах разрядности |
+| FLOAT, DOUBLE | Float32, Float64 | Исходная разрядность |
+| STRING | Utf8 | Direct или Dictionary, корректный UTF-8 |
+| BINARY | Binary | Произвольные байты, включая нулевую длину |
+| DATE | Date32 | Дни от 1970-01-01 по пролептическому григорианскому календарю |
+| DECIMAL(p, s) | Decimal128(p, s) | Явные `1 ≤ p ≤ 38` и `0 ≤ s ≤ p`, изменение масштаба без округления |
+| TIMESTAMP | Timestamp(ns) без пояса | Во всех полосах задан пояс писателя UTC, Etc/UTC, GMT или Etc/GMT |
+| TIMESTAMP_INSTANT | Timestamp(ns, UTC) | Момент по UTC без пересчёта в местный пояс |
+
+Для дат и времени принимается пролептический григорианский календарь или отсутствие флага, как у PyArrow. Время должно помещаться в Int64 наносекунд. До начала эпохи поддерживается знаковая дробная часть PyArrow. Разные знаки ненулевых секунд и дробной части считаются неоднозначными. Неподдерживаемый тип, неизвестный пояс для TIMESTAMP, потеря точности либо повреждение данных прерывают преобразование до публикации файла.
+
+На одну полосу допускается до 67 108 864 строк. Размер каждого потока и суммарный объём буферов выходного пакета ограничены 512 МиБ каждый. При декодировании дополнительно нужны временные буферы колонки. [Проверка совместимости](scripts/orc_fixtures.py) в составе `scripts/parquet-check.py` сравнивает IPC и Parquet с чтением через PyArrow ORC.
 
 ### ORC → Parquet
 

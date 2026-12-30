@@ -35,7 +35,7 @@ fn directions_and_parameters_follow_the_build() -> Result<()> {
     use Format::*;
     assert!(Parquet.to(Parquet)?.accepts_compression());
     assert!(Parquet.to(Orc).is_err());
-    assert!(Orc.to(IpcFile).is_err());
+    assert_eq!(Orc.to(IpcFile).is_ok(), cfg!(feature = "orc"));
     assert_eq!(Orc.to(Parquet).is_ok(), cfg!(feature = "orc"));
     assert_eq!(IpcFile.to(Vortex).is_ok(), cfg!(feature = "vortex"));
     assert_eq!(Vortex.to(Parquet).is_ok(), cfg!(feature = "vortex"));
