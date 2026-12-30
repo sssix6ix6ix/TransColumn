@@ -2,31 +2,25 @@
 use std::{fs::File, io::Seek, num::NonZeroUsize, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchReader, cast::AsArray};
-use arrow_ipc::{
-    convert::try_schema_from_flatbuffer_bytes,
-    writer::{DictionaryTracker, FileWriter, IpcDataGenerator},
-};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
+use arrow_ipc::{convert::try_schema_from_flatbuffer_bytes, writer::FileWriter};
+use arrow_schema::{ArrowError, DataType, Field, Schema};
 use vortex::{
     VortexSessionDefault,
     array::{
         ArrayRef as VortexArray, ExecutionCtx, VortexSessionExecute,
-        arrays::{Dict, RunEnd, StructArray, dict::DictArraySlotsExt, struct_::StructArrayExt},
+        arrays::{
+            Dict, RunEnd, Slice, StructArray, dict::DictArraySlotsExt, slice::SliceArraySlotsExt,
+            struct_::StructArrayExt,
+        },
     },
     arrow::{ArrowSessionExt, ExecuteArrowExt},
-    file::{OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt},
+    file::{OpenOptionsSessionExt, VortexFile},
     io::{
         runtime::{BlockingRuntime, single::SingleThreadRuntime},
         session::RuntimeSessionExt,
     },
-    layout::{
-        layouts::{
-            chunked::writer::ChunkedLayoutStrategy, flat::writer::FlatLayoutStrategy,
-            struct_::StructStrategy,
-        },
-        scan::split_by::SplitBy,
-    },
+    layout::scan::split_by::SplitBy,
     session::VortexSession,
 };
 
@@ -35,55 +29,23 @@ use crate::{
     ipc::{open_ipc, staged},
 };
 
+mod reader;
+mod writer;
+pub use reader::open_vortex;
+pub use writer::write_vortex;
+
 // A Vortex dtype describes the values, not code widths, offsets or encodings.
 // Store just the IPC schema message, never the data or a second copy of a dictionary.
 const IPC_SCHEMA: &str = "transcolumn.arrow.schema";
 
+fn arrow_error(error: anyhow::Error) -> ArrowError {
+    ArrowError::ExternalError(error.into_boxed_dyn_error())
+}
+
 /// Write a flat Arrow IPC file to Vortex. Each nonempty batch is a separate
 /// chunk, preserving dictionary order, code types, run boundaries and NULLs.
 pub fn ipc_to_vortex(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
-    let reader = open_ipc(input.as_ref())?;
-    Target::Vortex.check_schema(&reader.schema())?;
-    write_vortex(reader, output.as_ref())
-}
-
-pub(crate) fn write_vortex(reader: impl RecordBatchReader, output: &Path) -> Result<()> {
-    let schema = reader.schema();
-    let runtime = SingleThreadRuntime::default();
-    let session = VortexSession::default().with_handle(runtime.handle());
-    let dtype = session.arrow().from_arrow_schema(&schema)?;
-    let message = IpcDataGenerator {}.schema_to_bytes_with_dictionary_tracker(
-        &schema,
-        &mut DictionaryTracker::new(true),
-        &Default::default(),
-    );
-    let column = Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
-    let options = session
-        .write_options()
-        .with_strategy(Arc::new(StructStrategy::new(column.clone(), column)))
-        .with_metadata_segment(IPC_SCHEMA, message.ipc_message);
-    staged(output, |out| {
-        let mut writer = options.blocking(&runtime).writer(out, dtype);
-        let mut dictionaries = Default::default();
-        let mut rows = 0u64;
-        for (i, batch) in reader.enumerate() {
-            let batch = batch.with_context(|| format!("reading Arrow batch {i}"))?;
-            Target::Vortex.check_batch(&schema, &batch, &mut dictionaries)?;
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            rows = rows
-                .checked_add(batch.num_rows() as u64)
-                .context("row count overflow")?;
-            let chunk = session.arrow().from_arrow_record_batch(batch, &schema)?;
-            writer.push(chunk)?;
-        }
-        ensure!(
-            writer.finish()?.row_count() == rows,
-            "Vortex row count mismatch"
-        );
-        Ok(())
-    })
+    write_vortex(open_ipc(input.as_ref())?, output)
 }
 
 fn native_field(session: &VortexSession, field: &Field, array: &VortexArray) -> Result<Field> {
@@ -107,7 +69,6 @@ fn native_field(session: &VortexSession, field: &Field, array: &VortexArray) -> 
 fn export_column(
     array: &VortexArray,
     field: &Field,
-    domain: &mut Option<ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> Result<Option<ArrayRef>> {
     match field.data_type() {
@@ -124,27 +85,36 @@ fn export_column(
                 return Ok(None);
             }
         }
-        DataType::RunEndEncoded(..) if !array.is::<RunEnd>() => return Ok(None),
+        DataType::RunEndEncoded(..) => {
+            // A scan split inside a large block may defer slicing the runs.
+            let physical = array.as_opt::<Slice>().map_or(array, |slice| slice.child());
+            if !physical.is::<RunEnd>() {
+                return Ok(None);
+            }
+        }
         _ => {}
     }
     let column = array
         .clone()
         .execute_arrow(Some(field), ctx)
         .with_context(|| format!("exporting {}", field.name()))?;
-    if let Some(dict) = column.as_any_dictionary_opt() {
-        let first = domain.get_or_insert_with(|| dict.values().clone());
-        if first.as_ref() != dict.values().as_ref() {
-            return Ok(None);
-        }
-    }
     Ok(Some(column))
 }
 
-/// Convert a flat Vortex file to Arrow IPC. Without an embedded Arrow schema,
-/// preserve compatible physical encodings and decode block-local dictionaries.
-pub fn vortex_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
-    let runtime = SingleThreadRuntime::default();
-    let session = VortexSession::default().with_handle(runtime.handle());
+// Only IPC files require the same dictionary for every batch of a column.
+fn same_domain(domain: &mut Option<ArrayRef>, column: &ArrayRef) -> bool {
+    let Some(dict) = column.as_any_dictionary_opt() else {
+        return true;
+    };
+    let first = domain.get_or_insert_with(|| dict.values().clone());
+    Arc::ptr_eq(first, dict.values()) || first.as_ref() == dict.values().as_ref()
+}
+
+fn open_file(
+    input: &Path,
+    runtime: &SingleThreadRuntime,
+    session: &VortexSession,
+) -> Result<(VortexFile, Schema, Option<Schema>)> {
     let file = runtime.block_on(session.open_options().include_metadata().open_path(input))?;
     ensure!(
         !file.dtype().is_nullable(),
@@ -157,7 +127,6 @@ pub fn vortex_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resul
         );
     }
     let plain = session.arrow().to_arrow_schema(file.dtype())?;
-    Target::Vortex.check_schema(&plain)?;
     let hint = file
         .metadata_segment(IPC_SCHEMA)
         .map(|bytes| try_schema_from_flatbuffer_bytes(bytes))
@@ -169,6 +138,16 @@ pub fn vortex_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Resul
             "IPC schema disagrees with Vortex dtype"
         );
     }
+    Ok((file, plain, hint))
+}
+
+/// Convert a flat Vortex file to Arrow IPC. Without an embedded Arrow schema,
+/// preserve compatible physical encodings and decode block-local dictionaries.
+pub fn vortex_to_ipc(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
+    let runtime = SingleThreadRuntime::default();
+    let session = VortexSession::default().with_handle(runtime.handle());
+    let (file, plain, hint) = open_file(input.as_ref(), &runtime, &session)?;
+    Target::Vortex.check_schema(&plain)?;
     staged(output.as_ref(), |out| {
         if let Some(revised) = write_pass(out, &file, &runtime, &session, &plain, hint)? {
             // A schema change after the first batch needs one replay. Discard
@@ -227,7 +206,8 @@ fn write_pass(
             if writer.is_none() && fields[i] == plain.fields()[i] {
                 continue;
             }
-            if let Some(column) = export_column(array, &fields[i], &mut dictionaries[i], &mut ctx)?
+            if let Some(column) = export_column(array, &fields[i], &mut ctx)?
+                .filter(|column| same_domain(&mut dictionaries[i], column))
             {
                 columns.push(column);
             } else {

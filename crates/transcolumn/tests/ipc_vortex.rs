@@ -1,5 +1,11 @@
 #![cfg(all(feature = "ipc", feature = "vortex"))]
 
+#[cfg(target_os = "linux")]
+#[path = "ipc_vortex/measure.rs"]
+mod measure;
+#[path = "ipc_vortex/stream.rs"]
+mod stream;
+
 use std::{
     fs::{self, File},
     path::Path,

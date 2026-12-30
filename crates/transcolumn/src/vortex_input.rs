@@ -15,6 +15,7 @@ use parquet::{
 use tempfile::NamedTempFile;
 use vortex::{
     VortexSessionDefault,
+    array::ArrayRef,
     arrow::ArrowSessionExt,
     dtype::DType,
     file::{OpenOptionsSessionExt, VortexFile},
@@ -22,7 +23,10 @@ use vortex::{
         runtime::{BlockingRuntime, single::SingleThreadRuntime},
         session::RuntimeSessionExt,
     },
-    layout::scan::split_by::{DEFAULT_MAX_SPLIT_ROWS, SplitBy},
+    layout::scan::{
+        scan_builder::ScanBuilder,
+        split_by::{DEFAULT_MAX_SPLIT_ROWS, SplitBy},
+    },
     session::VortexSession,
 };
 
@@ -51,7 +55,7 @@ pub(super) fn convert(input: &Path, output: &Path, compression: Compression) -> 
     // when the encoded dictionary is small. Bound the raw rows as well.
     let group_rows = rows_for_bytes(&read_schema, GROUP_BYTES as u64)
         .min(DEFAULT_MAX_ROW_GROUP_ROW_COUNT as u64);
-    let max_rows = rows_for_bytes(&read_schema, WRITE_BYTES).min(DEFAULT_MAX_SPLIT_ROWS);
+    let max_rows = split_rows(&read_schema);
     let ranges = scan_ranges(file.row_count(), max_rows)?;
     let mut properties = WriterProperties::builder()
         .set_compression(parquet_codec(compression)?)
@@ -118,14 +122,30 @@ fn rows_for_bytes(schema: &Schema, budget: u64) -> u64 {
     (budget / width.max(1)).max(1)
 }
 
+pub(super) fn split_rows(schema: &Schema) -> u64 {
+    rows_for_bytes(schema, WRITE_BYTES).min(DEFAULT_MAX_SPLIT_ROWS)
+}
+
 // Vortex eagerly plans splits for the entire requested range, even with
 // one split in flight. Limit both the number of splits and the rows scanned.
-fn scan_ranges(rows: u64, max_rows: u64) -> Result<impl Iterator<Item = Range<u64>>> {
-    i64::try_from(rows).context("Vortex row count exceeds Parquet limit")?;
+pub(super) fn scan_ranges(rows: u64, max_rows: u64) -> Result<impl Iterator<Item = Range<u64>>> {
+    i64::try_from(rows).context("Vortex row count exceeds i64")?;
     let window = (max_rows * 64).min(1 << 20);
     Ok((0..rows)
         .step_by(window as usize)
         .map(move |start| start..(start + window).min(rows)))
+}
+
+pub(super) fn scan(
+    file: &VortexFile,
+    range: Range<u64>,
+    max_rows: u64,
+) -> Result<ScanBuilder<ArrayRef>> {
+    Ok(file
+        .scan()?
+        .with_row_range(range)
+        .with_split_by(SplitBy::LayoutSubSplitting { max_rows })
+        .with_some_max_splits_in_flight(NonZeroUsize::new(1)))
 }
 
 fn read_batches(
@@ -135,12 +155,7 @@ fn read_batches(
     range: Range<u64>,
     max_rows: u64,
 ) -> Result<impl RecordBatchReader + 'static> {
-    Ok(file
-        .scan()?
-        .with_row_range(range)
-        .with_split_by(SplitBy::LayoutSubSplitting { max_rows })
-        .with_some_max_splits_in_flight(NonZeroUsize::new(1))
-        .into_record_batch_reader(schema, runtime)?)
+    Ok(scan(file, range, max_rows)?.into_record_batch_reader(schema, runtime)?)
 }
 
 // ArrowWriter estimates a group's remaining capacity from earlier rows.

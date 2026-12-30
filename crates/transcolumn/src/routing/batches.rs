@@ -42,6 +42,8 @@ impl Format {
         match self {
             Self::IpcFile => Some(|path| Ok(Box::new(ipc::open_ipc(path)?))),
             Self::Parquet => Some(|path| Ok(Box::new(ipc::open_parquet(path)?))),
+            #[cfg(feature = "vortex")]
+            Self::Vortex => Some(|path| Ok(Box::new(crate::open_vortex(path)?))),
             #[cfg(feature = "clickhouse-native")]
             Self::ClickHouseNative => Some(crate::clickhouse_native::open),
             Self::Adapter(adapter) => adapter.reader,

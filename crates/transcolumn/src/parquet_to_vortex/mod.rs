@@ -323,6 +323,13 @@ pub struct Report {
     pub write_seconds: f64,
 }
 
+// Keep the per-tree buffer limit local to one column of one block. The
+// caller compresses ordinary fields before handing over the encoded arrays.
+pub(crate) fn column_layout() -> Arc<StructStrategy> {
+    let column = Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+    Arc::new(StructStrategy::new(column.clone(), column))
+}
+
 /// Convert nonempty flat Parquet groups and publish only after readback.
 /// Existing destinations are never replaced.
 pub fn convert(
@@ -359,11 +366,9 @@ pub fn convert(
         "file row count mismatch"
     );
     let mut bytes = ByteBufferMut::empty();
-    // The per-tree Vortex buffer limit applies independently to each field.
     let mut writer = session.write_options();
     if mode != Mode::Stock {
-        let column = Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
-        writer = writer.with_strategy(Arc::new(StructStrategy::new(column.clone(), column)));
+        writer = writer.with_strategy(column_layout());
     }
     runtime.block_on(writer.write(&mut bytes, array.to_array_stream()))?;
     let mut staged = tempfile::NamedTempFile::new_in(output.parent().context("output path")?)?;
