@@ -15,6 +15,7 @@
 | **ORC Direct и Dictionary** | `orc-to-parquet` | — | — |
 | **[Отдельный файл Lance 2.2](#отдельный-файл-lance-22)** | `convert --from lance --to parquet` | `convert --from lance --to ipc` | Библиотека Rust, совместимые плоские поля |
 | **[Один тензор SafeTensors](#safetensors--arrow-ipc-и-parquet)** | `convert --from safetensors --to parquet --tensor NAME` | `convert --from safetensors --to ipc --tensor NAME` | — |
+| **[Массив Zarr v3](#локальный-массив-zarr-v3)** | `convert --from zarr --to parquet` | `convert --from zarr --to ipc` | — |
 | **Vortex** | `convert` через Arrow в v0.2 | [`vortex-to-ipc`](#arrow-ipc--vortex) | — |
 
 Чтобы записать [отдельный файл Lance 2.2](#отдельный-файл-lance-22) из Parquet или Arrow IPC, укажите в `convert` соответственно `--from parquet` или `--from ipc` вместе с `--to lance`. Наборы данных Lance и векторные поля `FixedSizeList` не поддерживаются.
@@ -22,6 +23,35 @@
 [Обратное преобразование в CSV и TSV](#csv-и-tsv--parquet-и-arrow-ipc) доступно в библиотеке для Parquet и Arrow IPC. Для повторного чтения текста сохраните схему Arrow и параметры диалекта.
 
 Пример `run_end` не входит в v0.1. Для преобразования Parquet → Vortex ему нужны плоская схема и непустые группы строк. Файлы Arrow IPC служат эталоном в тестах примера.
+
+### Локальный массив Zarr v3
+
+Укажите путь к каталогу выбранного двумерного массива, например `store.zarr/weights`. Ось 0 задаёт строки, ось 1 — ширину числовой колонки `FixedSizeList`. Имя колонки по умолчанию — `values`. Для восстановления из Parquet нужна встроенная схема Arrow с фиксированной шириной списка. Пропуски в списках и их элементах не допускаются.
+
+```sh
+transcolumn convert store.zarr/weights w.arrow --from zarr --to ipc --column features
+transcolumn convert w.arrow result.zarr --from ipc --to zarr --column features --chunks 1024x32
+transcolumn convert store.zarr/weights w.parquet --from zarr --to parquet
+transcolumn convert w.parquet copy.zarr --from parquet --to zarr --chunks 512x16
+```
+
+При чтении поддерживаются регулярные чанки в порядке C, ключи `c/0/0` с разделителем `/`, кодек `bytes` с младшим байтом вперёд и необязательный Zstd. Типы — целые со знаком и без знака шириной 8, 16, 32 и 64 бита, а также Float16/32/64. Для отсутствующего чанка используется `fill_value`. Повреждённый чанк, неизвестный кодек, транспонирование и шарды вызывают ошибку. Запись внутрь исходного массива запрещена.
+
+При экспорте `--chunks` задаёт высоту и ширину чанка в элементах. Создаётся новый массив без сжатия с нулевым заполнением за пределами формы. Атрибуты, имена осей и соседние массивы не переносятся. Каталог публикуется после проверки всех пакетов, занятый путь сохраняется.
+
+В [`transcolumn::zarr::table`](crates/transcolumn/src/zarr/table.rs) с возможностями `zarr` и `ipc` доступны `open` и `write` для потока Arrow, `to_ipc`, `from_ipc`, `to_parquet` и `from_parquet` для файлов. При чтении обрабатывается полоса высотой в один чанк по всей ширине массива. Полосы свыше 8 МиБ переходят во временный файл. Дополнительно нужны пакет Arrow, строка чанка и буферы кодека. При записи чанки пополняются из последовательных пакетов.
+
+[Независимая проверка](scripts/zarr-table-check.py) использует zarr-python 3.5.0, NumPy 2.5.5 и PyArrow 27.0.0. Она сверяет форму, тип и биты значений, включая пустые оси, неполные чанки и границы пакетов внутри чанка. На Linux для матриц Float32 шириной 32 с пакетами по 8192 строки получены следующие пики RSS отдельного процесса CLI в КиБ.
+
+| Строки | Zarr → IPC | IPC → Zarr | Zarr → Parquet | Parquet → Zarr |
+|---:|---:|---:|---:|---:|
+| 32 768 | 28 892 | 27 604 | 41 456 | 37 760 |
+| 262 144 | 28 716 | 27 532 | 41 756 | 37 340 |
+
+```sh
+cargo build --locked --workspace --all-features --bin transcolumn
+python3 scripts/zarr-table-check.py --binary target/debug/transcolumn --memory
+```
 
 ### Выбор тензора в CLI
 

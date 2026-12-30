@@ -24,6 +24,7 @@
 //! ```
 
 use std::{
+    fs::File,
     io::{Read, Write},
     ops::Range,
     path::Path,
@@ -38,7 +39,7 @@ use arrow_array::{
 use arrow_buffer::MutableBuffer;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
-    arrow::ArrowWriter,
+    arrow::{ArrowWriter, ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder},
     file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, WriterProperties},
 };
 
@@ -303,6 +304,32 @@ pub(crate) fn column_index(schema: &Schema, column: &str) -> Result<usize> {
         "ambiguous matrix column {column:?}"
     );
     Ok(index)
+}
+
+/// Project one matrix and check the declared row count before creating a container.
+pub(crate) fn open_parquet(
+    input: &Path,
+    column: &str,
+    batch_rows: usize,
+) -> Result<(impl RecordBatchReader + use<>, usize)> {
+    ensure!(batch_rows > 0, "matrix batch size must be positive");
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(input)?)?;
+    let index = column_index(builder.schema(), column)?;
+    let projection = ProjectionMask::roots(builder.parquet_schema(), [index]);
+    let rows = usize::try_from(builder.metadata().file_metadata().num_rows())?;
+    let groups = builder
+        .metadata()
+        .row_groups()
+        .iter()
+        .try_fold(0usize, |n, group| {
+            n.checked_add(usize::try_from(group.num_rows()).ok()?)
+        });
+    ensure!(groups == Some(rows), "invalid Parquet row count");
+    let source = builder
+        .with_projection(projection)
+        .with_batch_size(batch_rows)
+        .build()?;
+    Ok((source, rows))
 }
 
 impl<W: Write> Writer<W> {

@@ -24,7 +24,6 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::RecordBatchReader;
 use arrow_schema::DataType;
-use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
@@ -262,22 +261,6 @@ pub fn from_parquet(
     column: &str,
     batch_rows: usize,
 ) -> Result<()> {
-    ensure!(batch_rows > 0, "matrix batch size must be positive");
-    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(input)?)?;
-    let index = matrix::column_index(builder.schema(), column)?;
-    let projection = ProjectionMask::roots(builder.parquet_schema(), [index]);
-    let rows = usize::try_from(builder.metadata().file_metadata().num_rows())?;
-    let groups = builder
-        .metadata()
-        .row_groups()
-        .iter()
-        .try_fold(0usize, |n, group| {
-            n.checked_add(usize::try_from(group.num_rows()).ok()?)
-        });
-    ensure!(groups == Some(rows), "invalid Parquet row count");
-    let source = builder
-        .with_projection(projection)
-        .with_batch_size(batch_rows)
-        .build()?;
+    let (source, rows) = matrix::open_parquet(input.as_ref(), column, batch_rows)?;
     write(source, output, tensor, column, Some(rows))
 }

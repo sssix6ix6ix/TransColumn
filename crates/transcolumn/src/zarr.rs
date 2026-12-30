@@ -1,7 +1,9 @@
-//! Locate and regroup encoded inner chunks of regular Zarr v3 arrays.
+//! Read, write and regroup regular Zarr v3 arrays.
 //! Index inspection never reads payloads. Resharding copies them as opaque bytes.
 
 mod reshard;
+#[cfg(feature = "ipc")]
+pub mod table;
 pub use reshard::{ReshardStats, reshard};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -9,6 +11,26 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
+use std::path::Path;
+
+fn output_parent(output: &Path) -> Result<&Path> {
+    let parent = output.parent().context("missing output name")?;
+    Ok(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })
+}
+
+// Even a previously absent key inside an array can be a fill chunk.
+fn separate_parent<'a>(input: &Path, output: &'a Path) -> Result<&'a Path> {
+    let parent = output_parent(output)?;
+    ensure!(
+        !parent.canonicalize()?.starts_with(input.canonicalize()?),
+        "output inside source array"
+    );
+    Ok(parent)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]

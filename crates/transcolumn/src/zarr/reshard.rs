@@ -28,18 +28,9 @@ pub fn reshard(
     output: impl AsRef<Path>,
     target_json: &[u8],
 ) -> Result<ReshardStats> {
-    let input = input.as_ref().canonicalize()?;
+    let input = input.as_ref();
     let output = output.as_ref();
-    let parent = output.parent().context("missing output directory name")?;
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    ensure!(
-        !parent.canonicalize()?.starts_with(&input),
-        "output inside source array"
-    );
+    let parent = super::separate_parent(input, output)?;
 
     let source_json = fs::read(input.join("zarr.json"))?;
     let source = ShardLayout::from_json(&source_json)?;
@@ -53,7 +44,7 @@ pub fn reshard(
     // Visit only objects present on disk. The logical grid can be much larger
     // than the number of stored chunks. Read each source index once.
     let mut plan = BTreeMap::new();
-    let files = shard_files(&input, source.shape.len(), separator)?;
+    let files = shard_files(input, source.shape.len(), separator)?;
     for (coord, path) in &files {
         let mut file = File::open(path)?;
         let index = source
