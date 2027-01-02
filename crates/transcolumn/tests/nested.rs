@@ -148,8 +148,7 @@ fn flat_converter_rejects_each_field_before_publication() -> Result<()> {
     let input = dir.path().join("single.arrow");
     let output = dir.path().join("out.parquet");
     // A stream would fail the file signature check, hiding the schema error.
-    // Use one dictionary per IPC file and isolate each unsupported field.
-    for batch in colors()?.into_iter().chain(nested()?) {
+    for batch in nested()? {
         for (i, field) in batch.schema().fields().iter().enumerate() {
             let single = batch.project(&[i])?;
             let mut writer = FileWriter::try_new(File::create(&input)?, &single.schema())?;
@@ -163,5 +162,27 @@ fn flat_converter_rejects_each_field_before_publication() -> Result<()> {
             assert!(!output.exists());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn enum_batches_convert_separately_but_cannot_replace_the_dictionary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("single.arrow");
+    let batches = colors()?;
+    for (i, batch) in batches.iter().enumerate() {
+        let output = dir.path().join(format!("{i}.parquet"));
+        let mut writer = FileWriter::try_new(File::create(&input)?, &batch.schema())?;
+        writer.write(batch)?;
+        writer.finish()?;
+        ipc_to_parquet(&input, &output)?;
+        assert_eq!(&transcolumn::open_parquet(output)?.next().unwrap()?, batch);
+    }
+    let combined = dir.path().join("combined.parquet");
+    let reader =
+        arrow_array::RecordBatchIterator::new(batches.iter().cloned().map(Ok), batches[0].schema());
+    let err = transcolumn::write_parquet(reader, &combined).unwrap_err();
+    assert!(err.to_string().contains("replacement dictionary"), "{err}");
+    assert!(!combined.exists());
     Ok(())
 }

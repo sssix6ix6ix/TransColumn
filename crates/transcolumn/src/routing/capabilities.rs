@@ -13,7 +13,11 @@ fn symbol(route: Option<Route>) -> &'static str {
     match route {
         Some(Route::ParquetPages) => "П",
         Some(
-            Route::OrcStrings | Route::VortexColumns | Route::VortexEncodings | Route::Utf8Buffers,
+            Route::OrcStrings
+            | Route::VortexColumns
+            | Route::VortexEncodings
+            | Route::Utf8Buffers
+            | Route::ParquetDictionary,
         ) => "Ч",
         Some(Route::Arrow) => "А",
         None => "—",

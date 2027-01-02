@@ -6,10 +6,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arrow_array::{
-    ArrayRef, RecordBatch,
+    Array, ArrayRef, DictionaryArray, RecordBatch,
     cast::AsArray,
     types::{
-        Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
+        ArrowDictionaryKeyType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
         validate_decimal_precision_and_scale,
     },
 };
@@ -77,14 +77,13 @@ impl Target {
     }
 
     fn check_field(self, field: &Field, nested: bool) -> Result<()> {
-        let ty = field.data_type();
         ensure!(
             self == Self::IpcFile || field.extension_type_name().is_none(),
             "unsupported Arrow extension"
         );
         match self {
             Self::IpcFile => check_ipc(field, nested),
-            Self::Parquet => check_parquet(ty),
+            Self::Parquet => check_parquet(field),
             #[cfg(feature = "vortex")]
             Self::Vortex => check_vortex(field),
         }
@@ -125,8 +124,18 @@ impl Target {
                 "schema field {field} disagrees with array type {}",
                 column.data_type()
             );
-            if self == Self::IpcFile && matches!(field.data_type(), DataType::Dictionary(..)) {
+            if matches!(self, Self::IpcFile | Self::Parquet)
+                && matches!(field.data_type(), DataType::Dictionary(..))
+            {
                 let dict = column.as_any_dictionary();
+                if self == Self::Parquet && !dictionaries.contains_key(&i) {
+                    let array = column.as_ref();
+                    arrow_array::downcast_dictionary_array! {
+                        array => { check_dictionary(array) }
+                        _ => unreachable!("checked by Target::Parquet"),
+                    }
+                    .map_err(|e| anyhow!("invalid dictionary for {field}: {e}"))?;
+                }
                 let first = dictionaries
                     .entry(i)
                     .or_insert_with(|| dict.values().clone());
@@ -168,8 +177,48 @@ impl Target {
     }
 }
 
-fn check_parquet(ty: &DataType) -> Result<()> {
+// A Parquet dictionary page cannot represent NULL entries. Duplicate
+// entries are unsafe too: some readers deduplicate without remapping codes.
+fn check_dictionary<K: ArrowDictionaryKeyType>(dict: &DictionaryArray<K>) -> Result<()> {
+    let values = dict.values();
+    // parquet-rs checks the entry count itself against the embedded key
+    // type, even if the highest used index would fit.
+    ensure!(
+        K::Native::from_usize(values.len()).is_some(),
+        "dictionary too large for index type {}",
+        dict.keys().data_type()
+    );
+    ensure!(values.null_count() == 0, "NULL dictionary entry");
+    let mut seen = HashSet::new();
+    let unique = match values.data_type() {
+        DataType::Utf8 => values
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .all(|s| seen.insert(s.as_bytes())),
+        DataType::Binary => values
+            .as_binary::<i32>()
+            .iter()
+            .flatten()
+            .all(|b| seen.insert(b)),
+        _ => unreachable!("checked by Target::Parquet"),
+    };
+    ensure!(unique, "duplicate dictionary entry");
+    Ok(())
+}
+
+fn check_parquet(field: &Field) -> Result<()> {
     use DataType::*;
+    let ty = field.data_type();
+    if let Dictionary(key, value) = ty {
+        ensure!(
+            key.is_dictionary_key_type()
+                && matches!(value.as_ref(), Utf8 | Binary)
+                && field.dict_is_ordered() != Some(true),
+            "expected an unordered Utf8 or Binary dictionary with integer keys"
+        );
+        return Ok(());
+    }
     check_scalar(ty)?;
     if ty.is_integer() || ty.is_floating() {
         return Ok(());

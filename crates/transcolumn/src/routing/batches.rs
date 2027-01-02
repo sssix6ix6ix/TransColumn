@@ -80,7 +80,13 @@ impl Writer {
                     .fields()
                     .iter()
                     .any(|f| f.data_type() == &DataType::Utf8);
-                let route = if reuse {
+                let route = if schema
+                    .fields()
+                    .iter()
+                    .any(|f| matches!(f.data_type(), DataType::Dictionary(..)))
+                {
+                    Route::ParquetDictionary
+                } else if reuse {
                     Route::Utf8Buffers
                 } else {
                     Route::Arrow
