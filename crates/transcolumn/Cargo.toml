@@ -146,3 +146,7 @@ required-features = ["orc"]
 [[example]]
 name = "ipc_dictionary"
 required-features = ["ipc"]
+
+[[example]]
+name = "arrow_rewrite"
+required-features = ["ipc"]

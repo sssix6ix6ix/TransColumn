@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Бенчмарки · TransColumn</title>
+<style>
+:root { --ink:#142638; --muted:#52647a; --line:#dce4ec; --accent:#007c68; --paper:#f5f8fa }
+* { box-sizing:border-box }
+body { margin:0; color:var(--ink); background:var(--paper); font:15px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums }
+header { background:white; border-bottom:1px solid var(--line) }
+.wrap { max-width:1160px; margin:auto; padding:0 28px }
+.row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap }
+header .row { min-height:68px }
+.brand { display:flex; gap:10px; align-items:center; font-size:19px; letter-spacing:-.7px; font-weight:750 }
+a,button,select { color:inherit; font:inherit; cursor:pointer }
+a,select { display:flex; align-items:center; gap:8px; border:1px solid #cbd6df; border-radius:8px; background:white;
+           font-size:14px; font-weight:550; padding:8px 13px; text-decoration:none }
+a:hover,select:hover { border-color:var(--accent); color:var(--accent) }
+h1,h2,h3,p { margin:0 }
+h1 { font-size:clamp(30px,4vw,40px); letter-spacing:-.045em; line-height:1.2 }
+h2 { font-size:22px; letter-spacing:-.035em }
+h3 { font-size:17px; letter-spacing:-.02em }
+.intro { padding:34px 0 22px }
+.intro .row { align-items:baseline }
+#date,p,footer,.hint { color:var(--muted); font-size:14px }
+#meta { display:flex; gap:7px 20px; flex-wrap:wrap; margin-top:12px; color:var(--muted); font-size:14px }
+code { font:13px ui-monospace,monospace }
+#filters { position:sticky; top:0; z-index:1; padding:12px 0; border-bottom:1px solid var(--line); background:var(--paper) }
+nav { display:flex; gap:4px; flex-wrap:wrap }
+button { display:flex; align-items:center; gap:7px; background:transparent; color:var(--muted); padding:8px 12px; border:0;
+         border-radius:8px; font-size:14px; font-weight:600 }
+button[hidden] { display:none }
+button small { font-size:12px; font-weight:500; opacity:.87 }
+button:hover { background:#e2ebef }
+button[aria-pressed=true] { background:var(--ink); color:white }
+#views { border-bottom:1px solid var(--line); gap:18px }
+#views button { border-radius:0; border-bottom:3px solid transparent; padding:9px 2px }
+#views button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); background:none }
+#scenario { min-width:0; max-width:100%; text-overflow:ellipsis }
+.trend { margin:18px 0; display:block; width:100%; height:192px; background:repeating-linear-gradient(0deg,#edf2f6 0 1px, transparent 1px 25%) }
+.latest { margin-top:16px; color:var(--muted); font-size:14px }
+.latest span { border-left:4px solid; padding-left:8px }
+label { font-size:14px; color:var(--muted); display:flex; align-items:center; gap:10px }
+select { color:var(--ink); min-width:170px }
+.hint { margin-top:12px; font-size:13px }
+section { margin-top:30px }
+section p { margin:3px 0 16px; max-width:90ch }
+.grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; align-items:start }
+article { padding:20px 22px 14px; border-radius:14px; background:white; border:1px solid var(--line); box-shadow:0 2px 4px #20324904 }
+article small { color:var(--muted); font-size:13px }
+.chart { padding:18px 0; display:grid; align-items:center; grid-template-columns:auto 1fr auto; gap:11px 16px; font-size:14px }
+.value { display:contents }
+.chart strong { text-align:right; font-weight:600; grid-column:3 }
+.chart { grid-auto-flow:row dense }
+.track { border-radius:4px; background:#eff3f7; height:12px }
+.bar { border-radius:4px; height:100%; min-width:1px }
+summary { color:var(--muted); cursor:pointer; font-size:13px; font-weight:500 }
+summary:hover { color:var(--accent) }
+article details { border-top:1px solid #e8edf2; padding-top:11px }
+.table { overflow:auto }
+table { font-size:13px; border-collapse:collapse; width:100%; margin-top:12px; text-align:right; white-space:nowrap }
+td,th { padding:5px 0 5px 12px; border-bottom:1px solid var(--line) }
+th:first-child { padding-left:0; text-align:left; font-weight:500 }
+footer { margin:40px 0 60px; padding-top:18px; border-top:1px solid var(--line) }
+@media (max-width:920px) {
+  .grid { grid-template-columns:minmax(0,1fr) }
+  #filters { position:static }
+}
+@media (max-width:600px) {
+  #views { gap:10px }
+  #views button { font-size:13px; gap:4px }
+  .wrap { padding:0 15px }
+  .intro { padding:22px 0 8px }
+  #meta { gap:4px 12px }
+  article { padding:16px 13px 12px }
+  .track { height:8px }
+  .chart { display:block; font-size:13px; padding:4px 0 18px }
+  .chart .value { display:flex; align-items:baseline; justify-content:space-between; margin:9px 0 4px }
+  button { padding:6px 9px }
+  article .row { gap:3px 12px }
+}
+@media print {
+  #filters,#download { display:none }
+  article { break-inside:avoid }
+  * { print-color-adjust:exact }
+}
+</style>
+<header><div class="wrap row">
+  <div class="brand">
+    <svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="#142638"/>
+      <path d="M8 9v14m8-17v20m8-17v14" stroke="#64e3c2" stroke-width="4" stroke-linecap="round"/>
+    </svg>TransColumn
+  </div>
+  <a id="download" download="results.json"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M10 2v11m-5-5 5 5 5-5M3 14v4h14v-4"/></svg>Скачать JSON</a>
+</div></header>
+<main class="wrap">
+  <div class="intro">
+    <div class="row"><h1>Бенчмарки</h1><span id="date"></span></div>
+    <div id="meta"></div>
+  </div>
+  <nav id="views" aria-label="Раздел отчёта"></nav>
+  <div class="row" id="filters">
+    <nav id="formats" aria-label="Группа бенчмарков"></nav>
+    <label>Метрика<select id="metric">
+      <option value="time">Время</option><option value="conversion_seconds">Преобразование</option>
+      <option value="seconds">Весь процесс</option>
+      <option value="cpu_seconds">Время CPU</option><option value="peak_rss_bytes">Пиковый RSS</option>
+      <option value="output_bytes">Размер выхода</option><option value="rate">Млн строк/с</option>
+      <option value="gbps">ГБ входа/с</option>
+    </select></label>
+  </div>
+  <div class="hint" aria-live="polite" id="hint"></div>
+  <div id="results"></div>
+  <footer><details open><summary>Как читать отчёт</summary>
+    <p>Показаны медианы. У каждой диаграммы своя шкала от нуля. Сравнивайте варианты внутри одного сценария.
+    Скорость — число строк или размер входных файлов (1 ГБ = 10⁹ байт), делённый на медиану времени. «Время» и скорость используют таймер преобразования, а если он недоступен — время процесса. «Весь процесс» включает запуск программы и импорт Python. CPU и RSS относятся к процессу, если не указано иное. Условия замеров указаны в каждом разделе.</p>
+    <p>В Parquet Polars сохраняет строковые значения как UTF-8, но меняет тип в метаданных Arrow на LargeUtf8. Для сопоставления значений это различие учтено. В файлах IPC проверяется точное совпадение схемы.</p>
+    <p>В JSON доступны исходные повторы и медианы в секундах и байтах. Сравнение запусков на разных машинах не показывает регрессию само по себе.</p>
+    <p id="versions"></p>
+  </details></footer>
+</main>
+<script type="application/json" id="data">__REPORT_JSON__</script>
+<script>
+const raw = document.getElementById('data').textContent;
+const {info, cases, history: runs} = JSON.parse(raw);
+const suites = {
+  convert: ['Parquet','Пересжатие Parquet','V1 и V2: Snappy → ZSTD 3, словарь по городу. TransColumn сохраняет кодировки страниц, остальные писатели могут выбрать другие.'],
+  groups: ['Parquet','Объединение Parquet','Четыре файла Snappy. Merge и compact переносят целые группы, другие инструменты заново кодируют значения. Один выходной файл с теми же границами групп.'],
+  orc: ['ORC','ORC → Parquet','UTF-8 без сжатия: одна полоса — одна группа строк. Контроль по PyArrow и DuckDB.'],
+  to_ipc: ['Arrow IPC','Parquet → Arrow IPC','Выход — IPC-файл без сжатия. DuckDB, DataFusion и Polars передают данные писателю PyArrow. У Polars приведение LargeUtf8 к Utf8 включено в таймер.'],
+  from_ipc: ['Arrow IPC','Arrow IPC → Parquet','Без сжатия. Для DuckDB файл IPC читает PyArrow. Границы выходных групп совпадают с пакетами входа.'],
+  to_vortex: ['Vortex','Parquet → Vortex','Штатный Vortex получает пакеты PyArrow. Время преобразования TransColumn исключает контрольное чтение и публикацию, время процесса включает их.'],
+  from_vortex: ['Vortex','Vortex → Parquet','Сравнение с чтением через vortex-data и записью PyArrow. Размер групп определяет писатель.'],
+  streaming: ['Parquet','Потоковое пересжатие','Проверка по пакетам после каждого запуска. Размер в названии синтетического набора — объём несжатых значений. Границы групп у других писателей могут отличаться.'],
+  compression: ['Vortex','Parquet → Vortex · Сжатие','Автоматический выбор, плоская запись и штатный писатель Vortex. Время процесса включает проверку результата с диска и публикацию.'],
+  packed: ['Vortex','Parquet → Vortex · Словарь','Одни и те же строки в случайном порядке. Сравниваются упакованные индексы, индексы u32 и штатный писатель. Измеряется весь процесс.'],
+  run_end: ['Vortex','Parquet → Vortex · Серии','Доля упаковки — процент групп с битовыми кодами. Время от открытия Parquet до записи байтов Vortex, без контрольного чтения и публикации.'],
+  lance: ['Lance','Lance → Parquet Delta','Чтение и запись, включая старт Rust, но без импорта Python. RSS учитывает библиотеки.'],
+  fsst: ['Кодеки','Vortex → Lance · FSST','В памяти, без контейнера. Время на одно из 20 преобразований. RSS включает подготовку входа.'],
+  alp: ['Кодеки','Parquet → Vortex · ALP','В памяти, без записи файла. Время на одно из 500 преобразований. RSS включает подготовку входа.']
+};
+const names = {polars:'Polars', datafusion:'DataFusion', merge:'TC · merge', compact:'TC · compact', vortex:'Vortex + PyArrow', transcolumn:'TransColumn', pyarrow:'PyArrow', pyarrow_stream:'PyArrow Stream', duckdb:'DuckDB',
+  auto:'Auto', stock:'Vortex Stock', flat:'Flat', packed:'Packed', arrow:'Arrow', direct:'Прямой путь',
+  full:'Перекодировка', shared:'Перенос кодов', split:'Две страницы', conflict:'Одна страница'};
+const metrics = {
+  seconds:['Время процесса',1000,'мс'], conversion_seconds:['Преобразование',1000,'мс'], cpu_seconds:['CPU',1000,'мс'],
+  peak_rss_bytes:['Пик RSS',1/1048576,'МиБ'], output_bytes:['Выход',1/1048576,'МиБ'], rate:['Скорость',1,'млн/с'],
+  gbps:['Поток входа',1,'ГБ/с'],
+  patches:['Исключения',1,''], reused_bytes:['Переиспользовано',1/1048576,'МиБ'], length_seconds:['Длины',1000,'мс']
+};
+const colors = ['#008473','#5274d5','#9a69bd','#ba792b','#cc5a6e','#4389ad','#676991'];
+function label(item,tool) {
+  if (item.suite==='lance') return tool==='direct' ? 'TransColumn' : 'Lance + PyArrow';
+  if (tool==='parquet-rs' && item.suite.includes('ipc')) return 'arrow-rs';
+  if ((item.suite==='to_ipc' && ['polars','duckdb','datafusion'].includes(tool)) ||
+      (item.suite==='from_ipc' && tool==='duckdb')) return names[tool]+' + PyArrow';
+  return names[tool] || tool;
+}
+function clock(item) {
+  return 'conversion_seconds' in Object.values(item.tools)[0].median ? 'conversion_seconds' : 'seconds';
+}
+function values(item,median) {
+  const elapsed = median[clock(item)];
+  const result = {...median, rate:item.input.rows/1e6/elapsed};
+  if (item.input.input_bytes) result.gbps = item.input.input_bytes/1e9/elapsed;
+  return result;
+}
+const higher = key => key==='rate' || key==='gbps';
+const number = (n, digits=2) => n.toLocaleString('ru-RU', {maximumFractionDigits:digits});
+function add(parent,tag,text='',cls='') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = cls;
+  parent.append(node);
+  return node;
+}
+const $ = selector => document.querySelector(selector);
+$('#download').href = URL.createObjectURL(new Blob([raw], {type:'application/json'}));
+$('#date').textContent = new Date(info.timestamp).toLocaleString('ru-RU',{dateStyle:'long',timeStyle:'short',timeZone:'UTC'})+' UTC';
+add($('#meta'),'span',[info.system,info.cpu,info.profile].join(' · '));
+add($('#meta'),'span',`Повторов: ${info.runs}`);
+add($('#meta'),'code',info.commit.slice(0,9)+(info.dirty ? ' + локальные изменения' : ''));
+$('#versions').textContent = [info.rust, 'Python '+info.python,...Object.entries(info.packages).map(parts=>parts.join(' '))].join(' · ');
+
+function details(card, item, paths) {
+  const panel = add(card,'details');
+  add(panel,'summary','Таблица медиан');
+  const table = add(add(panel,'div','','table'),'table');
+  const head = add(table,'tr');
+  add(head,'th','Медиана');
+  for (const [tool] of paths) add(head,'th',label(item,tool));
+  for (const [key,[title,factor,unit]] of Object.entries(metrics)) {
+    if (!paths.some(([,s]) => key in s)) continue;
+    const row = add(table,'tr');
+    const bytes = key === 'output_bytes';
+    add(row,'th',title+(unit ? ', '+(bytes?'байт':unit) : ''));
+    for (const [,s] of paths) add(row,'td',key in s ? number(s[key]*(bytes?1:factor),3) : '—');
+  }
+}
+function chart(grid,item,metric) {
+  const card = add(grid,'article');
+  const top = add(card,'div','','row');
+  add(top,'h3',item.title);
+  add(top,'small',number(item.input.rows)+' строк'+(item.input.input_bytes?' · '+number(item.input.input_bytes/1e6,1)+' МБ':''));
+  if (item.suite==='streaming') {
+    const target = item.input.compression==='zstd' ? 'ZSTD 3' : 'Snappy';
+    add(card,'p',item.input.source_codecs.join(', ')+' → '+target);
+  }
+  const paths = Object.entries(item.tools).map(([tool,{median}])=>[tool,values(item,median)]);
+  const key = metric==='time' ? clock(item) : metric;
+  const [title,scale,unit] = metrics[key];
+  const best = Math[higher(key)?'max':'min'](...paths.map(([,s])=>s[key]));
+  const leaders = paths.filter(([,s])=>s[key]===best);
+  const metricName = higher(key) ? title+' · '+metrics[clock(item)][0].toLowerCase() : title;
+  add(card,'small',metricName+(leaders.length===1 ? ' · лучший результат: '+label(item,leaders[0][0]) : ''));
+  const bars = add(card,'div','','chart');
+  const max = Math.max(...paths.map(([,s])=>s[key]));
+  paths.forEach(([tool,s],i)=>{
+    const line = add(bars,'div','','value');
+    add(line,'span',label(item,tool));
+    const value = s[key]*scale;
+    add(line,'strong',number(value,value<1?3:2)+' '+unit);
+    const track = add(bars,'div','','track');
+    if (s[key]>0) {
+      const bar = add(track,'div','','bar');
+      bar.style.width = 100*s[key]/max+'%';
+      bar.style.background = colors[i];
+    }
+  });
+  details(card,item,paths);
+}
+function historyView(results,shown,metric) {
+  const select = add(results,'select');
+  select.id = 'scenario';
+  select.setAttribute('aria-label','Сценарий');
+  for (const item of shown) {
+    add(select,'option',`${suites[item.suite][1]} · ${item.title}`).value = cases.indexOf(item);
+  }
+  if (shown.includes(cases[selected])) select.value = selected;
+  select.onchange = () => {selected=Number(select.value); render()};
+  const index = Number(select.value);
+  const item = cases[index];
+  const key = metric==='time' ? clock(item) : metric;
+  const [title,scale,unit] = metrics[key];
+  const tools = Object.keys(item.tools);
+  const series = runs.map(run=>tools.map(tool=>values(item,run.medians[index][tool])[key]*scale));
+  const section = add(results,'section');
+  add(section,'h2',`${title}, ${unit} · ${number(item.input.rows)} строк`);
+  add(section,'p',runs.length===1 ? 'Первый замер. После следующего сопоставимого запуска появится график.' :
+      'До 30 последних запусков в одинаковом окружении. Шаг по горизонтали — один запуск, шкала от нуля. Звёздочка означает локальные изменения.');
+  const panel = add(section,'article');
+  if (runs.length>1) {
+    const high = Math.max(...series.flat()) || 1;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('class','trend');
+    svg.setAttribute('viewBox','0 0 1000 200');
+    svg.setAttribute('preserveAspectRatio','none');
+    panel.append(svg);
+    tools.forEach((tool,i)=>{
+      const line = document.createElementNS(svg.namespaceURI,'polyline');
+      line.setAttribute('points',series.map((row,j)=>`${j*1000/(runs.length-1)},${199-197*row[i]/high}`).join(' '));
+      line.setAttribute('stroke',colors[i]);
+      line.setAttribute('fill','none');
+      line.setAttribute('stroke-width',2.5);
+      line.setAttribute('vector-effect','non-scaling-stroke');
+      svg.append(line);
+    });
+    const axis = add(panel,'div','','row');
+    for (const index of [0,runs.length-1]) add(axis,'small',runs[index].timestamp.slice(0,16).replace('T',' ')+' UTC');
+    const legend = add(panel,'div','','row latest');
+    tools.forEach((tool,i)=>{
+      const prev = series.at(-2)[i];
+      const diff = prev ? 100*(series.at(-1)[i]/prev-1) : null;
+      add(legend,'span',label(item,tool)+(diff===null?'':` ${diff>0?'+':''}${number(diff,1)}%`)).style.borderColor = colors[i];
+    });
+    add(panel,'small','Изменение относительно предыдущего запуска');
+  }
+  const table = add(add(panel,'div','','table'),'table');
+  const head = add(table,'tr');
+  for (const text of ['Дата и время UTC','Коммит',...tools.map(t=>label(item,t))]) add(head,'th',text);
+  for (let j=runs.length-1; j>=0; j--) {
+    const row = add(table,'tr');
+    add(row,'th',runs[j].timestamp.slice(0,19).replace('T',' '));
+    add(row,'td',runs[j].commit.slice(0,9)+(runs[j].dirty?'*':''));
+    for (const value of series[j]) add(row,'td',number(value,3));
+  }
+}
+let view = 'external', group = 'Все', selected = 0;
+const categories = {external:'Сравнения', internal:'Оптимизации', history:'История'};
+const views = new Map();
+for (const [key,name] of Object.entries(categories)) {
+  const count = key==='history' ? runs.length : cases.filter(c=>c.category===key).length;
+  if (!count) continue;
+  const button = add($('#views'),'button',name);
+  add(button,'small',count);
+  views.set(key,button);
+  button.onclick = () => {view=key; group='Все'; render()};
+}
+const buttons = new Map();
+for (const name of new Set(['Все', ...cases.map(c=>suites[c.suite][0])])) {
+  const button = add($('#formats'),'button',name);
+  const count = add(button,'small');
+  buttons.set(name,{button,count});
+  button.onclick = () => {group=name; render()};
+}
+function render() {
+  const metric = $('#metric').value;
+  for (const [key,button] of views) button.setAttribute('aria-pressed',view===key);
+  const pool = cases.filter(c=>view==='history' || view===c.category);
+  const available = pool.filter(c=>metric==='time' || Object.values(c.tools).every(s=>metric in values(c,s.median)));
+  const select = name => available.filter(c=>name==='Все' || name===suites[c.suite][0]);
+  for (const [name,{button,count}] of buttons) {
+    button.hidden = name!=='Все' && !pool.some(c=>suites[c.suite][0]===name);
+    count.textContent = select(name).length;
+    button.setAttribute('aria-pressed',name===group);
+  }
+  const shown = select(group);
+  $('#hint').textContent = shown.length ? `Доступно сценариев: ${shown.length} из ${pool.length}. ${higher(metric)?'Больше':'Меньше'} — лучше. Шкала своя у каждой диаграммы.` : 'В этой группе нет замеров для выбранной метрики. Выберите другую метрику или группу.';
+  const results = $('#results');
+  results.replaceChildren();
+  if (!shown.length) return;
+  if (view==='history') return historyView(results,shown,metric);
+  for (const [suite,[,title,note]] of Object.entries(suites)) {
+    const items = shown.filter(c=>c.suite===suite);
+    if (!items.length) continue;
+    const section = add(results,'section');
+    add(section,'h2',title);
+    add(section,'p',note);
+    const grid = add(section,'div','','grid');
+    for (const item of items) chart(grid,item,metric);
+  }
+}
+$('#metric').onchange = render;
+render();
+</script>
+</html>

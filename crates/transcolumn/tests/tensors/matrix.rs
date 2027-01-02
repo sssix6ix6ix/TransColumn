@@ -1,10 +1,4 @@
-use std::{
-    fs::File,
-    io::{Cursor, Read},
-    path::Path,
-    process::Command,
-    sync::Arc,
-};
+use std::{fs::File, io::Cursor, path::Path, process::Command, sync::Arc};
 
 use anyhow::Result;
 use arrow_array::{
@@ -90,6 +84,8 @@ fn independent_python_readers() -> Result<()> {
 #[test]
 #[ignore = "run each size in its own process with --ignored --exact --nocapture"]
 fn peak_rss() -> Result<()> {
+    use std::io::Read;
+
     let batches = std::env::var("TRANSCOLUMN_BATCHES")?.parse::<usize>()?;
     let layout = layout(DataType::Float32, [batches.checked_mul(1024).unwrap(), 32])?;
     let bytes = layout.byte_range(0, layout.shape()[0])?.len();

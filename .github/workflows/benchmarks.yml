@@ -1,0 +1,100 @@
+name: Benchmarks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Suite (release needs BENCHMARK_RELEASE_RUNNER on main)'
+        type: choice
+        options: [standard, smoke, extended, release]
+        default: standard
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}-${{ inputs.profile || (github.event_name == 'schedule' && 'extended') || 'standard' }}
+  cancel-in-progress: true
+
+env:
+  PROFILE: ${{ inputs.profile || (github.event_name == 'pull_request' && 'smoke') || (github.event_name == 'schedule' && 'extended') || 'standard' }}
+
+jobs:
+  report:
+    if: inputs.profile != 'release' || (github.ref == 'refs/heads/main' && vars.BENCHMARK_RELEASE_RUNNER != '')
+    runs-on: ${{ inputs.profile == 'release' && vars.BENCHMARK_RELEASE_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ inputs.profile == 'release' && 360 || 90 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-cache
+        if: env.PROFILE != 'release'
+        with:
+          profile: release
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.16'
+          cache: pip
+          cache-dependency-path: scripts/*requirements.txt
+      - name: Install comparison engines
+        run: |
+          python -m pip install -r scripts/benchmark-requirements.txt
+          if [[ "$PROFILE" != smoke ]]; then python -m pip install pylance==15.0.0; fi
+      - name: Set profile output and CPU key
+        id: suite
+        run: |
+          dir=target/benchmarks
+          if [[ "$PROFILE" != standard ]]; then dir="$dir-$PROFILE"; fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "cpu=$(grep -m1 '^model name' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore history and save it after a successful run on main
+        if: github.ref == 'refs/heads/main' && env.PROFILE != 'smoke'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.suite.outputs.dir }}/results.json
+          key: benchmark-v1-${{ env.PROFILE }}-${{ steps.suite.outputs.cpu }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: benchmark-v1-${{ env.PROFILE }}-${{ steps.suite.outputs.cpu }}-
+      - name: Measure and verify release builds
+        run: |
+          case "$PROFILE" in
+            smoke) args=(--runs 1) ;;
+            extended) args=(--runs 3 --linux-experiments) ;;
+            *) args=(--runs 5 --linux-experiments) ;;
+          esac
+          python scripts/benchmark_report.py --profile "$PROFILE" "${args[@]}"
+      - name: Upload offline report and measurements
+        id: report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmarks
+          path: ${{ steps.suite.outputs.dir }}/
+          if-no-files-found: error
+      - name: Link report from run summary
+        env:
+          REPORT_URL: ${{ steps.report.outputs.artifact-url }}
+        run: echo "[Скачать HTML и JSON]($REPORT_URL) · Откройте index.html из архива." >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare Pages site
+        if: github.ref == 'refs/heads/main' && env.PROFILE == 'standard' && vars.BENCHMARK_PAGES == 'true'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: target/benchmarks/
+
+  pages:
+    needs: report
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.profile == 'standard') && vars.BENCHMARK_PAGES == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
