@@ -6,7 +6,7 @@ use std::{fs::File, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{
-    RecordBatch, RecordBatchReader,
+    ArrayRef, RecordBatch, RecordBatchReader,
     cast::AsArray,
     types::{Date32Type, Decimal128Type, validate_decimal_precision_and_scale},
 };
@@ -14,7 +14,9 @@ use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit};
 use prost::Message;
 
 use super::{
-    Column, MAX_METADATA, MAX_ROWS, MAX_STREAM, Streams, StripeFooter, columns, footer,
+    Column, MAX_METADATA, MAX_ROWS, MAX_STREAM, Streams, StripeFooter, columns,
+    dictionary::Dictionary,
+    footer,
     proto::{Stripe, Type},
     schema, stripe_range,
 };
@@ -146,7 +148,10 @@ impl OrcReader {
         Ok(None)
     }
 
-    fn batch(&mut self) -> Result<Option<RecordBatch>> {
+    fn arrays(
+        &mut self,
+        dictionary: fn(Dictionary, usize) -> Result<ArrayRef>,
+    ) -> Result<Option<Vec<ArrayRef>>> {
         let Some((rows, columns)) = self.next_stripe()? else {
             return Ok(None);
         };
@@ -154,7 +159,13 @@ impl OrcReader {
         let mut remaining_bytes = MAX_STREAM;
         for (column, field) in columns.into_iter().zip(self.schema.fields()) {
             let values = column
-                .array(&mut self.file, &self.streams, rows, field.data_type())
+                .array(
+                    &mut self.file,
+                    &self.streams,
+                    rows,
+                    field.data_type(),
+                    dictionary,
+                )
                 .with_context(|| format!("ORC column {:?}", field.name()))?;
             if !self.proleptic_dates && field.data_type() == &DataType::Date32 {
                 const GREGORIAN_START: i32 = -141_427; // 1582-10-15, days since 1970-01-01
@@ -170,7 +181,33 @@ impl OrcReader {
                 .context("decoded ORC stripe exceeds 512 MiB")?;
             arrays.push(values);
         }
-        Ok(Some(RecordBatch::try_new(self.schema(), arrays)?))
+        Ok(Some(arrays))
+    }
+
+    fn batch(&mut self) -> Result<Option<RecordBatch>> {
+        self.arrays(values::expand)?
+            .map(|arrays| Ok(RecordBatch::try_new(self.schema(), arrays)?))
+            .transpose()
+    }
+
+    // Physical types can vary by stripe, so this is deliberately not the
+    // public RecordBatchReader with its fixed, logical Utf8 schema.
+    #[cfg(feature = "vortex")]
+    pub(crate) fn encoded_stripe(&mut self) -> Result<Option<RecordBatch>> {
+        let index = self.index;
+        let Some(arrays) = self
+            .arrays(Dictionary::into_array)
+            .with_context(|| format!("ORC stripe {index}"))?
+        else {
+            return Ok(None);
+        };
+        let fields = self
+            .schema
+            .fields()
+            .iter()
+            .zip(arrays)
+            .map(|(field, array)| (field.name(), array, field.is_nullable()));
+        Ok(Some(RecordBatch::try_from_iter_with_nullable(fields)?))
     }
 }
 

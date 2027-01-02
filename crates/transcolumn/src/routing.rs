@@ -76,6 +76,8 @@ impl Format {
             (Parquet, Parquet) => (Operation::Pages, Route::ParquetPages),
             #[cfg(feature = "orc")]
             (Orc, Parquet) => (Operation::ReadOrc, Route::OrcStrings),
+            #[cfg(all(feature = "orc", feature = "vortex"))]
+            (Orc, Vortex) => (Operation::OrcToVortex, Route::OrcStrings),
             #[cfg(feature = "vortex")]
             (Parquet, Vortex) => (Operation::VortexColumns, Route::VortexColumns),
             #[cfg(feature = "vortex")]
@@ -152,7 +154,7 @@ impl Route {
                 "copy compatible Parquet chunks and recompress other encoded pages"
             }
             Self::OrcStrings => {
-                "reuse ORC Direct string data and preserve stripe-local dictionaries"
+                "process ORC STRING columns per stripe, retaining local dictionaries when present"
             }
             Self::VortexColumns => {
                 "plan dictionary transfer or Arrow separately per Parquet column and group"
@@ -175,6 +177,8 @@ enum Operation {
     Pages,
     #[cfg(feature = "orc")]
     ReadOrc,
+    #[cfg(all(feature = "orc", feature = "vortex"))]
+    OrcToVortex,
     #[cfg(feature = "vortex")]
     VortexColumns,
     #[cfg(feature = "vortex")]
@@ -268,6 +272,24 @@ impl Conversion {
                     Plan::new(route, move |out| reader.write_strings(out).map(|_| ()))
                 } else {
                     Writer::Parquet.plan(Box::new(reader), false)?
+                }
+            }
+            #[cfg(all(feature = "orc", feature = "vortex"))]
+            Operation::OrcToVortex => {
+                use arrow_array::RecordBatchReader;
+                let reader = crate::open_orc(input)?;
+                let schema = reader.schema();
+                if schema
+                    .fields()
+                    .iter()
+                    .any(|f| f.data_type() == &arrow_schema::DataType::Utf8)
+                {
+                    crate::arrow_stream::Target::Vortex.check_schema(&schema)?;
+                    Plan::new(route, move |out| {
+                        crate::ipc_vortex::write_orc_stripes(reader, out)
+                    })
+                } else {
+                    Writer::Vortex.plan(Box::new(reader), false)?
                 }
             }
             #[cfg(feature = "vortex")]
