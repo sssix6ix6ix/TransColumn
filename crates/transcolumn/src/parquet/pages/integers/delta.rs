@@ -45,6 +45,18 @@ pub(super) fn decode_stream(
     width: usize,
     out: &mut Vec<i64>,
 ) -> Result<()> {
+    visit_stream(data, count, width, |value| {
+        out.push(value);
+        Ok(())
+    })
+}
+
+pub(in crate::parquet::pages) fn visit_stream(
+    data: &mut &[u8],
+    count: usize,
+    width: usize,
+    mut visit: impl FnMut(i64) -> Result<()>,
+) -> Result<()> {
     if count == 0 && data.is_empty() {
         return Ok(());
     }
@@ -65,7 +77,7 @@ pub(super) fn decode_stream(
     );
     let mut value = signed(data, width)?;
     if count != 0 {
-        out.push(value);
+        visit(value)?;
     }
     let mut remaining = count.saturating_sub(1);
     while remaining > 0 {
@@ -81,7 +93,7 @@ pub(super) fn decode_stream(
             for offset in unpack(data, bits, mini, n)? {
                 let delta = min.wrapping_add(offset as i64);
                 value = narrow(value.wrapping_add(delta), width);
-                out.push(value);
+                visit(value)?;
             }
             remaining -= n;
         }

@@ -307,6 +307,8 @@ pub(crate) fn write_checked_ipc(reader: impl RecordBatchReader, output: &Path) -
     arrow_stream::write_file(reader, output, ipc_writer)
 }
 
+mod delta_length;
+
 /// Open a flat Parquet source with the original Arrow schema and metadata.
 /// Batches have at most 8192 rows and never span row groups. Empty groups
 /// are skipped. Read to EOF to verify all values and row counts.
@@ -320,13 +322,14 @@ pub fn open_parquet(input: impl AsRef<Path>) -> Result<impl RecordBatchReader + 
     let schema = metadata.schema().clone();
     let mut index = 0usize;
     let mut remaining = 0usize;
-    let mut current: Option<ParquetRecordBatchReader> = None;
+    let mut current: Option<delta_length::Group> = None;
     let mut next = move || -> Result<Option<RecordBatch>> {
         loop {
             if let Some(reader) = &mut current {
-                if let Some(batch) = reader.next() {
-                    let batch =
-                        batch.with_context(|| format!("reading Parquet group {}", index - 1))?;
+                if let Some(batch) = reader
+                    .next()
+                    .with_context(|| format!("reading Parquet group {}", index - 1))?
+                {
                     remaining = remaining
                         .checked_sub(batch.num_rows())
                         .context("extra Parquet rows")?;
@@ -346,15 +349,7 @@ pub fn open_parquet(input: impl AsRef<Path>) -> Result<impl RecordBatchReader + 
             };
             remaining = usize::try_from(group.num_rows())?;
             if remaining > 0 {
-                current = Some(
-                    ParquetRecordBatchReaderBuilder::new_with_metadata(
-                        file.try_clone()?,
-                        metadata.clone(),
-                    )
-                    .with_row_groups(vec![index])
-                    .with_batch_size(8192)
-                    .build()?,
-                );
+                current = Some(delta_length::Group::new(&file, &metadata, index)?);
             }
             index += 1;
         }

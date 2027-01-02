@@ -158,8 +158,28 @@ fn v1_levels(encoding: Encoding, values: &[u8], count: usize) -> Result<(usize, 
 
 // Count only the actual bits, excluding padding in the final literal byte.
 // No per-row buffer is needed, even for large runs of nulls.
-fn count_nulls(mut bytes: &[u8], mut remaining: usize) -> Result<usize> {
+fn count_nulls(bytes: &[u8], remaining: usize) -> Result<usize> {
     let mut nulls = 0;
+    visit_levels(bytes, remaining, |levels, n| {
+        nulls += match levels {
+            Levels::Run(true) => 0,
+            Levels::Run(false) => n,
+            Levels::Literal(byte) => ((!byte << (8 - n)).count_ones()) as usize,
+        };
+    })?;
+    Ok(nulls)
+}
+
+pub(super) enum Levels {
+    Run(bool),
+    Literal(u8),
+}
+
+pub(super) fn visit_levels(
+    mut bytes: &[u8],
+    mut remaining: usize,
+    mut append: impl FnMut(Levels, usize),
+) -> Result<()> {
     while remaining > 0 {
         let run = run_header(&mut bytes)?;
         let len = (run >> 1) as usize;
@@ -170,22 +190,20 @@ fn count_nulls(mut bytes: &[u8], mut remaining: usize) -> Result<usize> {
                 len <= remaining && *value <= 1,
                 "invalid definition level run"
             );
-            if *value == 0 {
-                nulls += len;
-            }
+            append(Levels::Run(*value != 0), len);
             remaining -= len;
         } else {
             ensure!(len <= remaining.div_ceil(8), "excess definition levels");
             let literal = bytes.split_off(..len).context("truncated level literals")?;
             for &byte in literal {
                 let bits = remaining.min(8);
-                nulls += ((!byte << (8 - bits)).count_ones()) as usize;
+                append(Levels::Literal(byte), bits);
                 remaining -= bits;
             }
         }
     }
     ensure!(bytes.is_empty(), "trailing definition levels");
-    Ok(nulls)
+    Ok(())
 }
 
 fn run_header(bytes: &mut &[u8]) -> Result<u32> {

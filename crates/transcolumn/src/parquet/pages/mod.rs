@@ -1,4 +1,8 @@
 mod compression;
+#[cfg(feature = "ipc")]
+mod delta_length;
+#[cfg(feature = "ipc")]
+pub(crate) use delta_length::delta_length_array;
 mod integers;
 mod split;
 pub(super) use integers::{TrialPages, choose, chunk_bytes};

@@ -1,6 +1,8 @@
 mod bits;
 mod byte_array;
 mod delta;
+#[cfg(feature = "ipc")]
+pub(super) use delta::visit_stream;
 mod dictionary;
 mod sample;
 mod trial;
