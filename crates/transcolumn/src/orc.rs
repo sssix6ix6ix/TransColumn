@@ -4,6 +4,8 @@ mod dictionary;
 mod proto;
 mod reader;
 mod rle;
+#[cfg(all(test, feature = "vortex"))]
+mod vortex_tests;
 mod writer;
 
 pub use reader::{OrcReader, open_orc};

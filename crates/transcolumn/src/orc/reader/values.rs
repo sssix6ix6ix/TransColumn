@@ -3,7 +3,7 @@ use std::{fs::File, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, PrimitiveArray, StringArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, PrimitiveArray,
     builder::StringBuilder,
     types::{
         ArrowPrimitiveType, Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type,
@@ -26,14 +26,13 @@ impl Column {
         streams: &Streams,
         rows: usize,
         ty: &DataType,
+        dictionary: fn(Dictionary, usize) -> Result<ArrayRef>,
     ) -> Result<ArrayRef> {
         if ty == &DataType::Utf8 {
-            return Ok(Arc::new(
-                match self.read(file, streams, rows, &mut OrcStats::default())? {
-                    Values::Direct(strings) => strings,
-                    Values::Dictionary(dict) => expand(dict, rows)?,
-                },
-            ));
+            return match self.read(file, streams, rows, &mut OrcStats::default())? {
+                Values::Direct(strings) => Ok(Arc::new(strings)),
+                Values::Dictionary(dict) => dictionary(dict, rows),
+            };
         }
         ensure!(
             self.length.is_none() || ty == &DataType::Binary,
@@ -67,7 +66,7 @@ impl Column {
     }
 }
 
-fn expand(dict: Dictionary, rows: usize) -> Result<StringArray> {
+pub(super) fn expand(dict: Dictionary, rows: usize) -> Result<ArrayRef> {
     let mut out = StringBuilder::with_capacity(rows, 0);
     let mut ids = Integers::new(&dict.data, dict.v2);
     for row in 0..rows {
@@ -88,7 +87,7 @@ fn expand(dict: Dictionary, rows: usize) -> Result<StringArray> {
         }
     }
     ensure!(ids.exhausted(), "excess ORC dictionary DATA indices");
-    Ok(out.finish())
+    Ok(Arc::new(out.finish()))
 }
 
 struct ValuesReader<'a> {

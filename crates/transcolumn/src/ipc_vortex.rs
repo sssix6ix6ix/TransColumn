@@ -32,6 +32,8 @@ use crate::{
 mod reader;
 mod writer;
 pub use reader::open_vortex;
+#[cfg(feature = "orc")]
+pub(crate) use writer::write_orc_stripes;
 pub use writer::write_vortex;
 
 // A Vortex dtype describes the values, not code widths, offsets or encodings.

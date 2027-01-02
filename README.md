@@ -46,7 +46,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 |-------------------|---------|-----|-----|--------|---------|------|-------------------|-------|-------|------|-----|-------------|------|
 | parquet           |    П    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А   |  А  |      А      |  А   |
 | ipc               |    Ч    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  А   |  А  |      А      |  А   |
-| orc               |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
+| orc               |    Ч    |  А  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
 | vortex            |    А    |  Ч  |  —  |   Ч    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
 | pg-copy           |    А    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
 | avro              |    Ч    |  А  |  —  |   А    |    —    |  А   |         А         |   А   |   А   |  —   |  —  |      —      |  —   |
@@ -76,6 +76,7 @@ transcolumn convert records.copy ids.arrow --schema id:INTEGER,city:TEXT --batch
 - `zarr` работает с одним локальным числовым массивом v3 в порядке C, без шардов. В таблице нужна одна колонка FixedSizeList без NULL.
 - `lance` поддерживает отдельный файл 2.2 с плоскими числами, Utf8 и Binary, без векторов и метаданных схемы.
 - `orc` читает плоские таблицы. Для схем только из STRING сохраняется специальный путь в Parquet с кодировками Direct и Dictionary.
+- Для ORC → Vortex нужны возможности `orc` и `vortex`. В каждой полосе STRING с DICTIONARY или DICTIONARY_V2 сохраняет локальный словарь и коды. Direct, целые, вещественные, Boolean и Binary проходят через Arrow. Даты, временные метки и Decimal не поддерживаются.
 - Vortex требует плоской схемы. При записи через Arrow допускаются числа, Boolean, строки, байты, их словари и серии. Для Parquet → Vortex нужны непустые группы строк. Пример `cargo run -p transcolumn --features vortex --example run_end -- INPUT OUTPUT` показывает решения по колонкам.
 - `pg-copy` требует внешней схемы PostgreSQL Binary COPY в порядке выгрузки. Для обмена с IPC доступны, например, INTEGER, TEXT, UUID и BYTEA.
 - `clickhouse-native` поддерживает ревизию 0 без сжатия, числа, String как Binary и Nullable.

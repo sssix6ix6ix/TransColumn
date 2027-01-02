@@ -123,6 +123,11 @@ impl Display for Capabilities {
             f,
             "- `orc` читает плоские таблицы. Для схем только из STRING сохраняется специальный путь в Parquet с кодировками Direct и Dictionary."
         )?;
+        #[cfg(all(feature = "orc", feature = "vortex"))]
+        writeln!(
+            f,
+            "- Для ORC → Vortex нужны возможности `orc` и `vortex`. В каждой полосе STRING с DICTIONARY или DICTIONARY_V2 сохраняет локальный словарь и коды. Direct, целые, вещественные, Boolean и Binary проходят через Arrow. Даты, временные метки и Decimal не поддерживаются."
+        )?;
         #[cfg(feature = "vortex")]
         writeln!(
             f,
