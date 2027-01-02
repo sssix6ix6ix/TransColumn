@@ -216,3 +216,6 @@ fn utf8_dispatch_is_per_column_and_keeps_null_bytes_out_of_parquet() -> Result<(
     assert_eq!(reader.collect::<Result<Vec<_>, _>>()?, [batch]);
     Ok(())
 }
+
+#[path = "ipc/dictionary.rs"]
+mod dictionary;

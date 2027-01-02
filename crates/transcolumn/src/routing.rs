@@ -142,6 +142,7 @@ pub enum Route {
     VortexColumns,
     VortexEncodings,
     Utf8Buffers,
+    ParquetDictionary,
     Arrow,
 }
 
@@ -159,6 +160,9 @@ impl Route {
             }
             Self::VortexEncodings => {
                 "retain compatible dictionary codes and run ends between IPC and Vortex"
+            }
+            Self::ParquetDictionary => {
+                "write Utf8 and Binary dictionaries and their codes directly to Parquet pages"
             }
             Self::Utf8Buffers => {
                 "reuse contiguous Utf8 buffers per column, encode other values through Arrow"

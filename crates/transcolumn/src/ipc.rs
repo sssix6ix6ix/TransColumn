@@ -1,6 +1,8 @@
 //! Independent Arrow IPC and flat Parquet endpoints for Arrow record batches.
 pub(crate) mod utf8;
 
+mod dictionary;
+
 use std::{
     collections::HashSet,
     fs::File,
@@ -188,7 +190,9 @@ fn until_error(
 
 /// Stream any Arrow reader into a new flat Parquet file.
 /// Each nonempty batch becomes one or more row groups. Compatible Utf8
-/// columns reuse the original value buffer. See [`Target::Parquet`].
+/// columns reuse the original value buffer. Unordered Utf8/Binary dictionaries
+/// keep their entries and codes. Each column must use one dictionary without
+/// NULL or duplicate entries. See [`Target::Parquet`].
 pub fn write_parquet(source: impl RecordBatchReader, output: impl AsRef<Path>) -> Result<()> {
     Target::Parquet.write_file(source, output, ParquetWriter::open)
 }
@@ -219,7 +223,9 @@ impl ParquetWriter {
         let mut group = self.writer.next_row_group()?;
         for (i, mut column) in columns.into_iter().enumerate() {
             let array = batch.column(i);
-            if let Some(strings) = array.as_any().downcast_ref::<StringArray>()
+            if matches!(array.data_type(), DataType::Dictionary(..)) {
+                dictionary::append(array.as_ref(), self.descriptors[i].clone(), &mut group)?;
+            } else if let Some(strings) = array.as_any().downcast_ref::<StringArray>()
                 && let Some(chunk) = utf8::try_encode(strings, self.descriptors[i].clone())?
             {
                 chunk.append(&mut group)?;
@@ -261,6 +267,9 @@ fn check_parquet_types(metadata: &ArrowReaderMetadata) -> Result<()> {
         let compatible = match (ty, field.data_type()) {
             (DataType::Utf8, DataType::LargeUtf8) | (DataType::Binary, DataType::LargeBinary) => {
                 true
+            }
+            (DataType::Utf8 | DataType::Binary, DataType::Dictionary(_, value)) => {
+                field.dict_is_ordered() == Some(false) && ty == value.as_ref()
             }
             (DataType::Timestamp(a, tz), DataType::Timestamp(b, zone)) => {
                 a == b && tz.is_some() == zone.is_some()
@@ -304,6 +313,16 @@ fn ipc_writer(file: File, schema: SchemaRef) -> Result<impl RecordBatchWriter> {
 
 // The flat Parquet reader has already checked schema, row counts and values.
 pub(crate) fn write_checked_ipc(reader: impl RecordBatchReader, output: &Path) -> Result<()> {
+    // External Parquet row groups may use different dictionaries. IPC files
+    // need the same codes to mean the same thing across the entire file.
+    if reader
+        .schema()
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Dictionary(..)))
+    {
+        return write_ipc(reader, output);
+    }
     arrow_stream::write_file(reader, output, ipc_writer)
 }
 
