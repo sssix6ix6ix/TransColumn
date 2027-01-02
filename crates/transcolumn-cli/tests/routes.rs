@@ -239,3 +239,59 @@ fn copy_boundaries_include_empty_input_and_truncated_trailer() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn parquet_to_ipc_shares_delta_values_across_batches() -> Result {
+    use arrow_array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
+    use arrow_ipc::reader::FileReader;
+    use parquet::{
+        arrow::ArrowWriter,
+        basic::Encoding,
+        file::properties::{WriterProperties, WriterVersion},
+    };
+    use std::{fs::File, sync::Arc};
+
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("strings.parquet");
+        let strings =
+            StringArray::from_iter((0..8195).map(|i| [Some(""), None, Some("你好")][i % 3]));
+        let bytes =
+            BinaryArray::from_iter((0..8195).map(|i| (i % 5 != 0).then_some([255, 0, i as u8])));
+        let expected = RecordBatch::try_from_iter([
+            ("text", Arc::new(strings) as ArrayRef),
+            ("raw", Arc::new(bytes) as ArrayRef),
+        ])?;
+        let options = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_LENGTH_BYTE_ARRAY)
+            .set_data_page_row_count_limit(16_384)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&input)?, expected.schema(), Some(options))?;
+        writer.write(&expected)?;
+        writer.close()?;
+
+        // A single page spans both batches. The ordinary decoder would allocate
+        // a separate values buffer for each of them.
+        let batches =
+            transcolumn::open_parquet(&input)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(batches.len(), 2);
+        for i in 0..2 {
+            let values = |batch: &RecordBatch| batch.column(i).to_data().buffers()[1].as_ptr();
+            assert_eq!(values(&batches[0]), values(&batches[1]));
+        }
+        for (name, run) in [
+            ("api", Pair::api as fn(Pair, &Path, &Path) -> Result),
+            ("cli", Pair::cli),
+        ] {
+            let output = dir.path().join(name);
+            run(Pair(Parquet, Ipc), &input, &output)?;
+            let actual = FileReader::try_new(File::open(&output)?, None)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(actual, [expected.slice(0, 8192), expected.slice(8192, 3)]);
+        }
+    }
+    Ok(())
+}

@@ -16,6 +16,8 @@ use transform::{Operation, transform};
 
 pub use input::read_parquet_footer_for_arrow;
 pub use pages::Compression;
+#[cfg(feature = "ipc")]
+pub(crate) use pages::delta_length_array;
 
 /// Change page compression, copying already compatible chunks verbatim.
 pub fn convert(
