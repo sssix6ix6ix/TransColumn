@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from ipaddress import ip_interface
 import json
-import os
 from pathlib import Path
 import platform
 import statistics
@@ -18,6 +17,8 @@ import pyarrow as pa
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
+from benchmark_matrix import CLI, CODECS, encodings, groups
+from benchmark_timer import measure
 from geo_fixtures import check_geo
 from nested_fixtures import check_nested, read_enum
 from orc_fixtures import check_orc_reader
@@ -26,16 +27,6 @@ from parquet_groups import benchmark_data, check, check_copied, check_groups, co
 from parquet_optimizer import check_optimizer
 from sparse_fixtures import check_sparse
 from tensor_fixtures import check_tensors
-
-CLI = Path(__file__).resolve().parents[1] / "target/release/transcolumn"
-# PyArrow calls Parquet LZ4_RAW "LZ4" and writes UNCOMPRESSED as "NONE".
-CODECS = {"uncompressed": "UNCOMPRESSED", "snappy": "SNAPPY", "zstd": "ZSTD",
-          "lz4-raw": "LZ4", "gzip": "GZIP", "brotli": "BROTLI"}
-
-
-def groups(path):
-    meta = pq.read_metadata(path)
-    return [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
 
 
 def check_pg_copy(root):
@@ -705,22 +696,6 @@ def vortex_interoperability(root):
     print("Vortex OK", expected.num_rows, f"rows, {len(CODECS)} codecs, nested schema rejected, empty file, no overwrite")
 
 
-def measure(command, output, *, conversion_timer=False):
-    start = time.perf_counter()
-    with subprocess.Popen(command, stdout=subprocess.PIPE if conversion_timer else None) as child:
-        _, status, usage = os.wait4(child.pid, 0)
-        child.returncode = os.waitstatus_to_exitcode(status)
-        elapsed = time.perf_counter() - start
-        if child.returncode:
-            raise subprocess.CalledProcessError(child.returncode, command)
-        rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-        sample = dict(seconds=elapsed, cpu_seconds=usage.ru_utime + usage.ru_stime,
-                      peak_rss_bytes=rss, output_bytes=output.stat().st_size)
-        if conversion_timer:
-            sample["conversion_seconds"] = float(child.stdout.read())
-        return sample
-
-
 # Run both PyArrow paths in fresh processes so wait4 measures each separately.
 REWRITE = """
 import json
@@ -739,19 +714,6 @@ with pq.ParquetFile(source) as reader:
             writer.write_table(reader.read(use_threads=False), row_group_size=int(size))
 print(time.perf_counter() - start)
 """
-
-
-def encodings(path, codec):
-    meta = pq.read_metadata(path)
-    result = []
-    for i in range(meta.num_row_groups):
-        group = meta.row_group(i)
-        for j in range(group.num_columns):
-            column = group.column(j)
-            if column.compression != codec:
-                raise ValueError(f"{path}: expected {codec} in group {i}, column {j}")
-            result.append((i, column.path_in_schema, column.encodings, column.has_dictionary_page))
-    return result
 
 
 def benchmark(root, runs, rows):
@@ -830,30 +792,6 @@ def check_rewrite_failure(root):
     print("parquet-rs damaged second input, retry and no overwrite OK", flush=True)
 
 
-# Linux wait4 can include the parent's resident set at fork, even after exec.
-# Fork from a fresh, single-threaded interpreter without the Arrow data or imports.
-GROUP_TIMER = """
-import os, sys, time
-start = time.perf_counter()
-pid = os.fork()
-if not pid:
-    os.execv(sys.argv[1], sys.argv[1:])
-_, status, usage = os.wait4(pid, 0)
-elapsed = time.perf_counter() - start
-if status:
-    sys.exit(1)
-print(elapsed, usage.ru_utime + usage.ru_stime, usage.ru_maxrss)
-"""
-
-
-def measure_group(command, output):
-    raw = subprocess.check_output([sys.executable, "-S", "-c", GROUP_TIMER, *command], text=True)
-    elapsed, cpu, rss = raw.split()
-    return dict(seconds=float(elapsed), cpu_seconds=float(cpu),
-                peak_rss_bytes=int(rss) * (1 if sys.platform == "darwin" else 1024),
-                output_bytes=output.stat().st_size)
-
-
 DUCKDB_GROUPS = """
 import sys
 import duckdb
@@ -917,7 +855,7 @@ def benchmark_groups(root, runs, group_rows):
     for i in range(runs + 1):
         for key in order:
             path = parts / "part-00000.parquet" if key == "compact" else output
-            sample = measure_group(commands[key], path)
+            sample = measure(commands[key], path)
             meta = check_groups(path, group_rows, data)
             columns = column_stats([meta])
             if columns != layouts.setdefault(key, columns):

@@ -4,20 +4,18 @@ import base64
 from datetime import datetime
 from decimal import Decimal
 import json
-import os
 from pathlib import Path
 import random
 import statistics
 import subprocess
-import sys
 import tempfile
-import time
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import vortex as vx
 
 from arrow_cases import arrow_cases
+from benchmark_timer import measure
 from packed_cases import packed_cases
 from parquet_fixtures import countries, generate, publish, set_cpp_writer
 
@@ -355,24 +353,6 @@ def benchmark(binary, root, runs):
                                   speedup=medians["arrow"]/medians["auto"])), flush=True)
 
 
-def measure(command, output, decision=None):
-    start = time.perf_counter()
-    # Capture only the single-group packed benchmark. Larger logs can fill a pipe.
-    with subprocess.Popen(command, stdout=subprocess.PIPE if decision else subprocess.DEVNULL,
-                          text=True) as child:
-        _, status, usage = os.wait4(child.pid, 0)
-        elapsed = time.perf_counter() - start
-        child.returncode = os.waitstatus_to_exitcode(status)
-        if child.returncode:
-            raise subprocess.CalledProcessError(child.returncode, command)
-        if decision:
-            lines = child.stdout.read().splitlines()
-            if lines[:-1] != [f"0 country {decision}"]:
-                raise ValueError(f"{command}: unexpected path {lines}")
-    rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return dict(seconds=elapsed, peak_rss_bytes=rss, output_bytes=output.stat().st_size)
-
-
 def packed_benchmark(binary, baseline, root, runs):
     source, output = root / "countries.parquet", root / "countries.vortex"
     values = ["Russia", "China"] * 500_000
@@ -385,9 +365,10 @@ def packed_benchmark(binary, baseline, root, runs):
     modes = [
         ("packed", [binary, source, output], "BitPacked 1"),
         ("u32", [binary, source, output, "--u32"], "Dict u32"),
-        ("baseline", [baseline, source, output], "Arrow bit-packed"),
         ("stock", [binary, source, output, "--stock"], "Arrow forced"),
     ]
+    if baseline:
+        modes.insert(2, ("baseline", [baseline, source, output], "Arrow bit-packed"))
     samples = {name: [] for name, *_ in modes}
     for i in range(runs + 1):
         for name, command, decision in modes:
@@ -439,7 +420,7 @@ def compression_benchmark(binary, inspector, root, runs):
             order = order[1:] + order[:1]
         for mode, results in samples.items():
             median = {key: statistics.median(r[key] for r in results) for key in results[0]}
-            print(json.dumps(dict(case=case, mode=mode, median=median, samples=results)), flush=True)
+            print(json.dumps(dict(case=case, mode=mode, rows=len(expected), median=median, samples=results)), flush=True)
         if case == "table" and max(r["output_bytes"] for r in samples["auto"]) >= min(
                 r["output_bytes"] for r in samples["flat"]):
             raise ValueError("adaptive compression did not reduce the flat file")
@@ -448,7 +429,9 @@ def compression_benchmark(binary, inspector, root, runs):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="check an already built run_end executable without Cargo")
-    parser.add_argument("--runs", type=int, default=0)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runs", type=int, default=0)
+    mode.add_argument("--all-runs", type=int, default=0, help="run all benchmarks with the current binary")
     parser.add_argument("--compression", action="store_true", help="benchmark Arrow compression")
     parser.add_argument("--baseline", type=Path, help="benchmark against a pre-CFF-100 run_end binary")
     args = parser.parse_args()
@@ -456,6 +439,8 @@ if __name__ == "__main__":
         parser.error("--compression requires --runs and excludes --baseline")
     if args.baseline and not args.runs:
         parser.error("--baseline requires --runs")
+    if args.all_runs:
+        args.runs = args.all_runs
     if args.runs < 0:
         parser.error("negative runs")
     if args.binary is not None:
@@ -466,7 +451,7 @@ if __name__ == "__main__":
         cmd = ["cargo", "build", "--locked", "--features", "vortex", "--example", "run_end", "--message-format=json"]
         if args.runs:
             cmd.append("--release")
-        if args.compression:
+        if args.compression or args.all_runs:
             cmd.extend(["--example", "vortex_bytes"])
         events = map(json.loads, subprocess.check_output(cmd, text=True).splitlines())
         binaries = {e["target"]["name"]: e["executable"] for e in events if e.get("executable")}
@@ -494,9 +479,9 @@ if __name__ == "__main__":
         multiple_batches(binary, root)
         wrong_count(binary, root)
         check_publication(root)
-        if args.compression:
+        if args.compression or args.all_runs:
             compression_benchmark(binary, binaries["vortex_bytes"], root, args.runs)
-        elif args.baseline:
+        if args.baseline or args.all_runs:
             packed_benchmark(binary, args.baseline, root, args.runs)
-        elif args.runs:
+        if args.runs and not (args.compression or args.baseline):
             benchmark(binary, root, args.runs)

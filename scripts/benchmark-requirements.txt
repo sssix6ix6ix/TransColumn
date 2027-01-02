@@ -1,0 +1,4 @@
+-r parquet-check-requirements.txt
+# Independent query engines for file-to-file comparisons, not needed by interop checks.
+polars==2.2.0
+datafusion==56.0.0

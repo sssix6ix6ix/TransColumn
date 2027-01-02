@@ -1,5 +1,6 @@
 """Check Lance -> Parquet delta interoperability and optionally measure both paths."""
 import argparse
+import json
 from pathlib import Path
 import resource
 import statistics
@@ -120,6 +121,11 @@ def benchmark(binary, tmp, runs):
     print(source.stat().st_size, "input bytes,", runs, "runs, median wall ms / CPU ms / RSS MiB / output bytes")
     for method, data in samples.items():
         print(method, *(round(statistics.median(c), 2) for c in zip(*data)))
+        measurements = [dict(conversion_seconds=wall / 1000, cpu_seconds=cpu / 1000,
+                             peak_rss_bytes=int(rss * 2**20), output_bytes=size)
+                        for wall, cpu, rss, size in data]
+        print(json.dumps(dict(tool=method, rows=len(expected), input_bytes=source.stat().st_size,
+                              samples=measurements)))
 
 
 def main():
