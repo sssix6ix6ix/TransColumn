@@ -14,7 +14,7 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 
 use crate::orc::{
-    Column, MAX_STREAM, OrcStats, Streams, Values,
+    Column, MAX_STREAM, Streams,
     dictionary::Dictionary,
     rle::{self, Integers},
 };
@@ -23,17 +23,10 @@ impl Column {
     pub(super) fn array(
         mut self,
         file: &mut File,
-        streams: &Streams,
+        streams: &mut Streams,
         rows: usize,
         ty: &DataType,
-        dictionary: fn(Dictionary, usize) -> Result<ArrayRef>,
     ) -> Result<ArrayRef> {
-        if ty == &DataType::Utf8 {
-            return match self.read(file, streams, rows, &mut OrcStats::default())? {
-                Values::Direct(strings) => Ok(Arc::new(strings)),
-                Values::Dictionary(dict) => dictionary(dict, rows),
-            };
-        }
         ensure!(
             self.length.is_none() || ty == &DataType::Binary,
             "unexpected ORC LENGTH for {ty}"

@@ -38,7 +38,7 @@ enum Command {
     Formats,
     /// Write flat Vortex columns to an Arrow IPC file.
     VortexToIpc { input: PathBuf, output: PathBuf },
-    /// Convert flat ORC Direct and Dictionary string columns to Parquet.
+    /// Convert a flat ORC table to Parquet, preserving local STRING dictionaries.
     OrcToParquet { input: PathBuf, output: PathBuf },
     /// Stream PostgreSQL binary COPY into a new Parquet file.
     PgCopyToParquet {
@@ -372,9 +372,12 @@ fn execute(command: Command, timing: bool) -> Result<(), String> {
             transcolumn::orc_to_parquet(input, output).map(|stats| {
                 if timing {
                     eprintln!(
-                        "reused_bytes={} length_seconds={}",
+                        "reused_bytes={} length_seconds={} stripes_read={} stripe_bytes_read={} dictionary_bytes={}",
                         stats.reused_bytes,
-                        stats.length_time.as_secs_f64()
+                        stats.length_time.as_secs_f64(),
+                        stats.stripes_read,
+                        stats.stripe_bytes_read,
+                        stats.dictionary_bytes
                     );
                 }
             })

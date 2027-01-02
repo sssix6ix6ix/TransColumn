@@ -125,7 +125,7 @@ impl Display for Capabilities {
         #[cfg(feature = "orc")]
         writeln!(
             f,
-            "- `orc` читает плоские таблицы. Для схем только из STRING сохраняется специальный путь в Parquet с кодировками Direct и Dictionary."
+            "- `orc` читает плоские таблицы. При записи Parquet каждая колонка STRING использует буфер Direct или словарь своей полосы. Остальные колонки проходят через Arrow."
         )?;
         #[cfg(all(feature = "orc", feature = "vortex"))]
         writeln!(

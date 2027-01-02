@@ -306,12 +306,21 @@ def check_orc(root):
     orc_sample(source, result)
     check(result, empty)
     check_orc_dictionary(root)
+    source, result = root / "with-id.orc", root / "with-id.parquet"
+    table = pa.table({"s": ["repeat"] * 1024, "id": range(1024)})
+    orc.write_table(table, source, dictionary_key_size_threshold=1)
+    orc_sample(source, result)
+    check(result, table)
+    column = pq.read_metadata(result).row_group(0).column(0)
+    if not column.has_dictionary_page or "RLE_DICTIONARY" not in column.encodings:
+        raise ValueError("integer neighbour caused ORC dictionary expansion")
     source, result = root / "unsupported.orc", root / "unsupported.parquet"
-    orc.write_table(pa.table({"s": ["repeat"] * 1024, "id": range(1024)}), source,
-                    dictionary_key_size_threshold=1)
+    orc.write_table(pa.table({"s": ["repeat"], "nested": [[1]]}), source)
     rejected = subprocess.run([CLI, "orc-to-parquet", source, result], capture_output=True)
-    if not rejected.returncode or b"expected flat ORC STRING column 2" not in rejected.stderr or result.exists():
+    if not rejected.returncode or b"flat ORC" not in rejected.stderr or result.exists():
         raise ValueError("unsupported ORC schema was not rejected safely")
+    subprocess.run([sys.executable, Path(__file__).with_name("orc-parquet-check.py"), CLI],
+                   check=True)
 
 
 def check_orc_dictionary(root):

@@ -39,6 +39,7 @@ fn inflate_block(block: &[u8], buf: &mut [u8]) -> Result<usize> {
 pub(super) struct Streams {
     codec: Codec,
     block_size: usize,
+    pub(super) bytes_read: u64,
 }
 
 pub(super) fn read(file: &mut File, range: Range<u64>, limit: usize) -> Result<Vec<u8>> {
@@ -69,15 +70,25 @@ impl Streams {
             matches!(codec, Codec::None) || (1..=1 << 23).contains(&block_size),
             "invalid ORC block size"
         );
-        Ok(Self { codec, block_size })
+        Ok(Self {
+            codec,
+            block_size,
+            bytes_read: 0,
+        })
     }
 
     pub(super) fn uncompressed(&self) -> bool {
         matches!(self.codec, Codec::None)
     }
 
-    pub(super) fn load(&self, file: &mut File, range: Range<u64>, limit: usize) -> Result<Vec<u8>> {
+    pub(super) fn load(
+        &mut self,
+        file: &mut File,
+        range: Range<u64>,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
         let raw = read(file, range, limit)?;
+        self.bytes_read += raw.len() as u64;
         if self.uncompressed() {
             return Ok(raw);
         }
