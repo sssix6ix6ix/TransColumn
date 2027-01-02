@@ -268,8 +268,8 @@ impl Conversion {
             #[cfg(feature = "orc")]
             Operation::ReadOrc => {
                 let reader = crate::open_orc(input)?;
-                if reader.strings_only() {
-                    Plan::new(route, move |out| reader.write_strings(out).map(|_| ()))
+                if reader.has_strings() {
+                    Plan::new(route, move |out| reader.write_parquet(out).map(|_| ()))
                 } else {
                     Writer::Parquet.plan(Box::new(reader), false)?
                 }

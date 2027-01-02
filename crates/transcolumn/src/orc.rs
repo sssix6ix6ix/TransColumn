@@ -1,6 +1,8 @@
 //! Flat Arrow and ORC conversion, plus specialized ORC STRING to Parquet conversion.
 mod blocks;
 mod dictionary;
+#[cfg(test)]
+mod parquet_tests;
 mod proto;
 mod reader;
 mod rle;
@@ -22,12 +24,15 @@ use std::{
 
 use crate::ipc::{staged, utf8};
 use anyhow::{Context, Result, bail, ensure};
-use arrow_array::StringArray;
+use arrow_array::{ArrayRef, StringArray};
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use blocks::Streams;
 use parquet::{
-    arrow::{ArrowWriter, arrow_writer::ArrowRowGroupWriterFactory},
+    arrow::{
+        ArrowWriter,
+        arrow_writer::{ArrowRowGroupWriterFactory, compute_leaves},
+    },
     file::{properties::WriterProperties, writer::SerializedFileWriter},
     schema::types::ColumnDescPtr,
 };
@@ -42,8 +47,14 @@ const MAX_ROWS: usize = 1 << 26;
 /// Per-conversion measurements, excluding command startup.
 #[derive(Debug, Default)]
 pub struct OrcStats {
+    /// Stripe footers read, including empty stripes.
+    pub stripes_read: usize,
+    /// Bytes read from stripe footers and streams on disk, excluding indexes.
+    pub stripe_bytes_read: u64,
     /// Uncompressed Direct DATA bytes used directly by the Parquet page writer.
     pub reused_bytes: u64,
+    /// Decoded DICTIONARY_DATA bytes shared across key batches, counted once per dictionary.
+    pub dictionary_bytes: u64,
     /// LENGTH decoding, offset construction and Direct delta encoding, excluding I/O.
     pub length_time: Duration,
 }
@@ -67,7 +78,7 @@ fn footer(file: &mut File) -> Result<(Footer, Streams, u64)> {
         matches!(ps.version.as_slice(), [] | [0, 11] | [0, 12]),
         "unsupported ORC version"
     );
-    let streams = Streams::new(&ps)?;
+    let mut streams = Streams::new(&ps)?;
     let start = end
         .checked_sub(ps.footer_length.context("missing ORC footer length")?)
         .context("invalid ORC footer size")?;
@@ -80,7 +91,7 @@ fn footer(file: &mut File) -> Result<(Footer, Streams, u64)> {
     Ok((footer, streams, content_end))
 }
 
-fn schema(file: &Footer, strings_only: bool) -> Result<Schema> {
+fn schema(file: &Footer) -> Result<Schema> {
     let (root, fields) = file.types.split_first().context("missing ORC schema")?;
     ensure!(
         root.kind == Some(12)
@@ -95,11 +106,6 @@ fn schema(file: &Footer, strings_only: bool) -> Result<Schema> {
         ensure!(
             root.subtypes[i] as usize == i + 1 && field.subtypes.is_empty(),
             "expected flat ORC column {}",
-            i + 1
-        );
-        ensure!(
-            !strings_only || field.kind == Some(7),
-            "expected flat ORC STRING column {}",
             i + 1
         );
         let name = &root.names[i];
@@ -125,6 +131,7 @@ struct Column {
 enum Values {
     Direct(StringArray),
     Dictionary(dictionary::Dictionary),
+    Arrow(ArrayRef),
 }
 
 impl Column {
@@ -174,7 +181,7 @@ impl Column {
     fn validity(
         &mut self,
         file: &mut File,
-        streams: &Streams,
+        streams: &mut Streams,
         rows: usize,
     ) -> Result<Option<NullBuffer>> {
         self.present
@@ -186,7 +193,7 @@ impl Column {
     fn read(
         mut self,
         file: &mut File,
-        streams: &Streams,
+        streams: &mut Streams,
         rows: usize,
         stats: &mut OrcStats,
     ) -> Result<Values> {
@@ -206,6 +213,10 @@ impl Column {
         if self.dictionary_size.is_some() {
             let payload =
                 streams.load(file, self.dictionary_data.unwrap_or_default(), MAX_STREAM)?;
+            stats.dictionary_bytes = stats
+                .dictionary_bytes
+                .checked_add(payload.len() as u64)
+                .context("ORC dictionary byte count overflow")?;
             let entries =
                 string_view(payload, offsets, None).context("invalid ORC DICTIONARY_DATA")?;
             let data = streams.load(file, self.data.unwrap_or_default(), MAX_STREAM)?;
@@ -303,11 +314,17 @@ impl<'a> ParquetOutput<'a> {
     fn new(out: &'a mut File, schema: Arc<Schema>) -> Result<Self> {
         // A PLAIN dictionary adds one 4-byte length per entry. Keep a complete
         // stripe dictionary even when it exceeds the default 1 MiB threshold.
-        let props = WriterProperties::builder()
-            .set_dictionary_page_size_limit(MAX_STREAM + 4 * MAX_ROWS + 1)
-            .build();
+        let mut props = WriterProperties::builder();
+        for field in schema.fields() {
+            if field.data_type() == &DataType::Utf8 {
+                props = props.set_column_dictionary_page_size_limit(
+                    field.name().as_str().into(),
+                    MAX_STREAM + 4 * MAX_ROWS + 1,
+                );
+            }
+        }
         let (writer, factory) =
-            ArrowWriter::try_new(out, schema, Some(props))?.into_serialized_writer()?;
+            ArrowWriter::try_new(out, schema, Some(props.build()))?.into_serialized_writer()?;
         let descriptors = writer.schema_descr().columns().to_vec();
         Ok(Self {
             writer,
@@ -318,13 +335,18 @@ impl<'a> ParquetOutput<'a> {
 
     fn write_columns(
         &mut self,
-        file: &mut File,
-        streams: &Streams,
+        reader: &mut OrcReader,
         rows: usize,
         columns: Vec<Column>,
         stats: &mut OrcStats,
     ) -> Result<()> {
-        let mut writers = if columns.iter().any(|c| c.dictionary_size.is_some()) {
+        let needs_writers = columns
+            .iter()
+            .zip(reader.schema.fields())
+            .any(|(column, field)| {
+                column.dictionary_size.is_some() || field.data_type() != &DataType::Utf8
+            });
+        let mut writers = if needs_writers {
             self.factory
                 .create_column_writers(self.writer.flushed_row_groups().len())?
         } else {
@@ -334,9 +356,9 @@ impl<'a> ParquetOutput<'a> {
         let mut group = self.writer.next_row_group()?;
         for (i, (column, desc)) in columns.into_iter().zip(&self.descriptors).enumerate() {
             let column_writer = writers.next();
-            let context = || format!("ORC column {}", i + 1);
-            match column
-                .read(file, streams, rows, stats)
+            let context = || format!("ORC column {:?}", desc.name());
+            match reader
+                .read_column(column, rows, i, stats)
                 .with_context(context)?
             {
                 Values::Direct(strings) => {
@@ -351,6 +373,13 @@ impl<'a> ParquetOutput<'a> {
                         .with_context(context)?
                         .append_to_row_group(&mut group)?;
                 }
+                Values::Arrow(array) => {
+                    let mut writer = column_writer.context("missing Parquet column writer")?;
+                    for leaf in compute_leaves(reader.schema.field(i), &array)? {
+                        writer.write(&leaf)?;
+                    }
+                    writer.close()?.append_to_row_group(&mut group)?;
+                }
             }
         }
         group.close()?;
@@ -358,25 +387,32 @@ impl<'a> ParquetOutput<'a> {
     }
 }
 
-/// Convert flat ORC Direct or Dictionary STRING columns, one row group per nonempty stripe.
+/// Convert a flat ORC table, one row group per nonempty stripe. STRING columns
+/// retain Direct buffers or dictionaries. Other columns use the Arrow writer.
 /// Refuse unsupported encodings and preserve any existing destination.
 pub fn orc_to_parquet(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<OrcStats> {
-    OrcReader::open(input.as_ref(), true)?.write_strings(output.as_ref())
+    open_orc(input)?.write_parquet(output.as_ref())
 }
 
 impl OrcReader {
-    pub(crate) fn write_strings(mut self, output: &Path) -> Result<OrcStats> {
+    pub(crate) fn write_parquet(mut self, output: &Path) -> Result<OrcStats> {
+        crate::arrow_stream::Target::Parquet.check_schema(&self.schema)?;
+        let before = self.streams.bytes_read;
         let mut stats = OrcStats::default();
         staged(output, |out| {
-            let mut output = ParquetOutput::new(out, self.schema.clone())?;
-            while let Some((rows, fields)) = self.next_stripe()? {
-                output
-                    .write_columns(&mut self.file, &self.streams, rows, fields, &mut stats)
-                    .with_context(|| format!("ORC stripe {}", self.index - 1))?;
+            {
+                let mut output = ParquetOutput::new(out, self.schema.clone())?;
+                while let Some((rows, fields)) = self.next_stripe()? {
+                    output
+                        .write_columns(&mut self, rows, fields, &mut stats)
+                        .with_context(|| format!("ORC stripe {}", self.index - 1))?;
+                }
+                output.writer.close()?;
             }
-            output.writer.close()?;
-            Ok(())
+            out.sync_all().context("syncing staged Parquet file")
         })?;
+        stats.stripes_read = self.index;
+        stats.stripe_bytes_read = self.streams.bytes_read - before;
         Ok(stats)
     }
 }

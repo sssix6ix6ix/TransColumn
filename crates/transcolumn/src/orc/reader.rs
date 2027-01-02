@@ -14,7 +14,7 @@ use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit};
 use prost::Message;
 
 use super::{
-    Column, MAX_METADATA, MAX_ROWS, MAX_STREAM, Streams, StripeFooter, columns,
+    Column, MAX_METADATA, MAX_ROWS, MAX_STREAM, OrcStats, Streams, StripeFooter, Values, columns,
     dictionary::Dictionary,
     footer,
     proto::{Stripe, Type},
@@ -55,7 +55,7 @@ pub(super) fn data_type(field: &Type, calendar: Option<i32>) -> Result<DataType>
 
 /// A flat ORC file exposed as one Arrow batch per nonempty stripe.
 pub struct OrcReader {
-    pub(super) file: File,
+    file: File,
     pub(super) streams: Streams,
     pub(super) schema: SchemaRef,
     pub(super) index: usize,
@@ -72,14 +72,14 @@ pub struct OrcReader {
 /// Dates before 1582-10-15 require an explicit proleptic Gregorian calendar
 /// or an ORC C++ writer. Stripe contents and counts are checked during iteration.
 pub fn open_orc(input: impl AsRef<Path>) -> Result<OrcReader> {
-    OrcReader::open(input.as_ref(), false)
+    OrcReader::open(input.as_ref())
 }
 
 impl OrcReader {
-    pub(super) fn open(input: &Path, strings_only: bool) -> Result<Self> {
+    fn open(input: &Path) -> Result<Self> {
         let mut file = File::open(input)?;
         let (footer, streams, limit) = footer(&mut file)?;
-        let schema = Arc::new(schema(&footer, strings_only)?);
+        let schema = Arc::new(schema(&footer)?);
         let local_time = schema
             .fields()
             .iter()
@@ -104,11 +104,11 @@ impl OrcReader {
         })
     }
 
-    pub(crate) fn strings_only(&self) -> bool {
+    pub(crate) fn has_strings(&self) -> bool {
         self.schema
             .fields()
             .iter()
-            .all(|f| f.data_type() == &DataType::Utf8)
+            .any(|f| f.data_type() == &DataType::Utf8)
     }
 
     pub(super) fn next_stripe(&mut self) -> Result<Option<(usize, Vec<Column>)>> {
@@ -148,6 +148,32 @@ impl OrcReader {
         Ok(None)
     }
 
+    // Keep STRING physical until the destination decides whether to expand
+    // dictionary keys. All destinations share the scalar and calendar checks.
+    pub(super) fn read_column(
+        &mut self,
+        column: Column,
+        rows: usize,
+        index: usize,
+        stats: &mut OrcStats,
+    ) -> Result<Values> {
+        let field = self.schema.field(index);
+        if field.data_type() == &DataType::Utf8 {
+            return column.read(&mut self.file, &mut self.streams, rows, stats);
+        }
+        let values = column.array(&mut self.file, &mut self.streams, rows, field.data_type())?;
+        if !self.proleptic_dates && field.data_type() == &DataType::Date32 {
+            const GREGORIAN_START: i32 = -141_427; // 1582-10-15, days since 1970-01-01
+            let days = values.as_primitive::<Date32Type>();
+            ensure!(
+                days.iter().flatten().all(|day| day >= GREGORIAN_START),
+                "ambiguous ORC DATE before 1582-10-15 in column {:?} without calendar metadata",
+                field.name()
+            );
+        }
+        Ok(Values::Arrow(values))
+    }
+
     fn arrays(
         &mut self,
         dictionary: fn(Dictionary, usize) -> Result<ArrayRef>,
@@ -157,25 +183,16 @@ impl OrcReader {
         };
         let mut arrays = Vec::with_capacity(columns.len());
         let mut remaining_bytes = MAX_STREAM;
-        for (column, field) in columns.into_iter().zip(self.schema.fields()) {
-            let values = column
-                .array(
-                    &mut self.file,
-                    &self.streams,
-                    rows,
-                    field.data_type(),
-                    dictionary,
-                )
-                .with_context(|| format!("ORC column {:?}", field.name()))?;
-            if !self.proleptic_dates && field.data_type() == &DataType::Date32 {
-                const GREGORIAN_START: i32 = -141_427; // 1582-10-15, days since 1970-01-01
-                let days = values.as_primitive::<Date32Type>();
-                ensure!(
-                    days.iter().flatten().all(|day| day >= GREGORIAN_START),
-                    "ambiguous ORC DATE before 1582-10-15 in column {:?} without calendar metadata",
-                    field.name()
-                );
-            }
+        let mut stats = OrcStats::default();
+        for (i, column) in columns.into_iter().enumerate() {
+            let values = self
+                .read_column(column, rows, i, &mut stats)
+                .and_then(|values| match values {
+                    Values::Direct(strings) => Ok(Arc::new(strings) as ArrayRef),
+                    Values::Dictionary(dict) => dictionary(dict, rows),
+                    Values::Arrow(array) => Ok(array),
+                })
+                .with_context(|| format!("ORC column {:?}", self.schema.field(i).name()))?;
             remaining_bytes = remaining_bytes
                 .checked_sub(values.get_buffer_memory_size())
                 .context("decoded ORC stripe exceeds 512 MiB")?;
